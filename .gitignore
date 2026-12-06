@@ -1,0 +1,10 @@
+target/
+dist/
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
+.DS_Store
+
+# Local data-dir fallback (never commit account/device state)
+.meshrix-entry/

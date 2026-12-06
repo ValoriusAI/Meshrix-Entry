@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-label="Meshrix — Traceable Shared Workspace for AI Agents">
+  <title>Meshrix — Traceable Shared Workspace for AI Agents</title>
+
+  <defs>
+    <!-- Background: deep obsidian with faint blue undertone -->
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%"   stop-color="#0a0a14"/>
+      <stop offset="100%" stop-color="#060610"/>
+    </linearGradient>
+
+    <!-- Prismatic refraction gradient (horizontal spectrum) -->
+    <linearGradient id="prism" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%"    stop-color="#c9a96e" stop-opacity="0.8"/>
+      <stop offset="20%"   stop-color="#f0d28c" stop-opacity="0.6"/>
+      <stop offset="40%"   stop-color="#80deea" stop-opacity="0.7"/>
+      <stop offset="60%"   stop-color="#4fc3f7" stop-opacity="0.8"/>
+      <stop offset="80%"   stop-color="#a78bfa" stop-opacity="0.5"/>
+      <stop offset="100%"  stop-color="#c9a96e" stop-opacity="0.3"/>
+    </linearGradient>
+
+    <!-- Text area subtle glow -->
+    <radialGradient id="textGlow" cx="0.65" cy="0.5" r="0.35">
+      <stop offset="0%"   stop-color="#ffffff" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- ── Background ─────────────────────────────────────────────────────────── -->
+  <rect width="1200" height="400" fill="url(#bg)"/>
+
+  <!-- Ambient glow layers -->
+  <rect width="1200" height="400" fill="url(#textGlow)"/>
+
+  <!-- ── Meshrix-Platform cube gateway mark ────────────────────────────────── -->
+  <svg x="120" y="40" width="320" height="320" viewBox="150 0 320 320" fill="none" shape-rendering="geometricPrecision">
+    <defs>
+      <mask id="banner-outside-gateway" x="190" y="25" width="240" height="270" maskUnits="userSpaceOnUse" style="mask-type:luminance">
+        <rect x="190" y="25" width="240" height="270" fill="#fff"/>
+        <path d="M277.4 272V165A32.6 32.6 0 0 1 342.6 165V272Z" fill="#000"/>
+      </mask>
+    </defs>
+    <rect x="150" y="0" width="320" height="320" fill="#000"/>
+    <g stroke="#fff" stroke-linecap="round" stroke-linejoin="round">
+      <g mask="url(#banner-outside-gateway)">
+        <path d="M214.954 99.875 301.123 50.125M318.877 50.125 405.046 99.875M206.077 115.25V214.75M413.923 115.25V214.75M214.954 230.125 280 267.679M405.046 230.125 340 267.679" stroke-width="3.6"/>
+        <path d="M214.954 110.125 405.046 219.875M405.046 110.125 214.954 219.875" stroke-width="3.4"/>
+      </g>
+      <path d="M280 267.679V165A30 30 0 0 1 340 165V267.679" stroke-width="4.8"/>
+      <path d="M310 34.75 318.877 39.875v10.25L310 55.25l-8.877-5.125v-10.25ZM206.077 94.75 214.954 99.875v10.25l-8.877 5.125-8.877-5.125v-10.25ZM413.923 94.75 422.8 99.875v10.25l-8.877 5.125-8.877-5.125v-10.25ZM206.077 214.75 214.954 219.875v10.25l-8.877 5.125-8.877-5.125v-10.25ZM413.923 214.75 422.8 219.875v10.25l-8.877 5.125-8.877-5.125v-10.25Z" stroke-width="3.6"/>
+    </g>
+  </svg>
+
+  <!-- ── Prismatic separator line ──────────────────────────────────────────── -->
+  <rect x="460" y="158" width="1.5" height="84" fill="url(#prism)" opacity="0.4" rx="0.75"/>
+
+  <!-- ── Wordmark: "MESHRIX" ──────────────────────────────────────────────── -->
+  <text
+    x="500" y="193"
+    dominant-baseline="middle"
+    font-family="'SF Pro Display', 'Helvetica Neue', Helvetica, Arial, sans-serif"
+    font-size="72"
+    font-weight="200"
+    letter-spacing="12"
+    fill="#ede6d6">MESHRIX</text>
+
+  <!-- ── Subtitle ──────────────────────────────────────────────────────────── -->
+  <text
+    x="502" y="242"
+    font-family="'SF Pro Display', 'Helvetica Neue', Helvetica, Arial, sans-serif"
+    font-size="12.5"
+    font-weight="300"
+    letter-spacing="4.5"
+    fill="#5a6a7a">TRACEABLE SHARED WORKSPACE FOR AI AGENTS</text>
+
+  <!-- ── Bottom prismatic accent line ──────────────────────────────────────── -->
+  <rect x="502" y="282" width="360" height="0.5" fill="url(#prism)" opacity="0.25" rx="0.25"/>
+
+</svg>
