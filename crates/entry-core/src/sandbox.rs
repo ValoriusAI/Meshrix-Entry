@@ -343,6 +343,15 @@ impl PreparedSandbox {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if !env.contains_key("GIT_TERMINAL_PROMPT") {
+            command.env("GIT_TERMINAL_PROMPT", "0");
+        }
+        if !env.contains_key("GIT_CONFIG_COUNT") {
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+                .env("GIT_CONFIG_VALUE_0", "/dev/null");
+        }
         command
     }
 
@@ -378,6 +387,22 @@ impl PreparedSandbox {
         set.insert("TMPDIR".to_string(), a4aa::EnvValue::Literal(tmp.clone()));
         set.insert("TMP".to_string(), a4aa::EnvValue::Literal(tmp.clone()));
         set.insert("TEMP".to_string(), a4aa::EnvValue::Literal(tmp));
+        set.entry("GIT_TERMINAL_PROMPT".to_string())
+            .or_insert_with(|| a4aa::EnvValue::Literal("0".to_string()));
+        if !set.contains_key("GIT_CONFIG_COUNT") {
+            set.insert(
+                "GIT_CONFIG_COUNT".to_string(),
+                a4aa::EnvValue::Literal("1".to_string()),
+            );
+            set.insert(
+                "GIT_CONFIG_KEY_0".to_string(),
+                a4aa::EnvValue::Literal("core.hooksPath".to_string()),
+            );
+            set.insert(
+                "GIT_CONFIG_VALUE_0".to_string(),
+                a4aa::EnvValue::Literal("/dev/null".to_string()),
+            );
+        }
     }
 
     pub(crate) fn wrap_program_and_args(
@@ -1313,8 +1338,44 @@ mod tests {
             a4aa::EnvPolicy::Sanitized { inherit, set } => {
                 assert_eq!(inherit, &vec!["CUSTOM_PROXY".to_string()]);
                 assert!(set.contains_key("TMPDIR"));
+                assert_eq!(
+                    set.get("GIT_TERMINAL_PROMPT"),
+                    Some(&a4aa::EnvValue::Literal("0".to_string()))
+                );
+                assert_eq!(
+                    set.get("GIT_CONFIG_COUNT"),
+                    Some(&a4aa::EnvValue::Literal("1".to_string()))
+                );
+                assert_eq!(
+                    set.get("GIT_CONFIG_KEY_0"),
+                    Some(&a4aa::EnvValue::Literal("core.hooksPath".to_string()))
+                );
+                assert_eq!(
+                    set.get("GIT_CONFIG_VALUE_0"),
+                    Some(&a4aa::EnvValue::Literal("/dev/null".to_string()))
+                );
             }
             other => panic!("expected Sanitized preserved, got {other:?}"),
+        }
+
+        // Existing GIT_CONFIG_COUNT set by the caller must not be overwritten.
+        let mut custom_spec = spec.clone();
+        let mut preset = BTreeMap::new();
+        preset.insert(
+            "GIT_CONFIG_COUNT".to_string(),
+            a4aa::EnvValue::Literal("2".to_string()),
+        );
+        custom_spec.command.env = a4aa::EnvPolicy::InheritAll { set: preset };
+        prepared.wrap_a4aa_spec(&mut custom_spec);
+        match &custom_spec.command.env {
+            a4aa::EnvPolicy::InheritAll { set } => {
+                assert_eq!(
+                    set.get("GIT_CONFIG_COUNT"),
+                    Some(&a4aa::EnvValue::Literal("2".to_string()))
+                );
+                assert!(!set.contains_key("GIT_CONFIG_KEY_0"));
+            }
+            other => panic!("expected InheritAll, got {other:?}"),
         }
     }
 

@@ -6550,3 +6550,289 @@ async fn sandbox_auto_denies_external_mcp_server_prompts_without_approving_or_ca
     );
     assert!(requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn managed_recoverable_cache_fast_republish_and_refusal_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RepoRecoveryExecutor {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        plan_branch: String,
+    }
+
+    impl AgentExecutor for RepoRecoveryExecutor {
+        fn summary(&self) -> crate::agent::execution::AgentExecutionSummary {
+            crate::agent::execution::AgentExecutionSummary {
+                id: "profile.fake".to_string(),
+                display_name: "Fake".to_string(),
+                description: None,
+                enabled: true,
+                detected: None,
+                transport: None,
+            }
+        }
+
+        fn start(
+            &self,
+            _operation_id: &str,
+            prompt: &str,
+            _model: Option<String>,
+            _effort: Option<String>,
+            _cwd: Option<PathBuf>,
+            _resume: Option<String>,
+            handlers: ExecutionHandlers,
+        ) -> Execution {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            let work = handlers
+                .security
+                .sandbox_plan
+                .as_ref()
+                .expect("sandbox plan")
+                .scratch_work_dir();
+            let branch = self.plan_branch.clone();
+            let (tx, rx) = oneshot::channel();
+            tokio::task::spawn_local(async move {
+                if (handlers.before_prompt)().await.is_err() {
+                    let _ = tx.send(Err(crate::error::entry_error(
+                        "agent_prompt_denied",
+                        "denied",
+                    )));
+                    return;
+                }
+                let repo = work.join("repo");
+                let run_git = |cwd: &std::path::Path, args: &[&str]| {
+                    assert!(std::process::Command::new("git")
+                        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+                        .arg(cwd)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success());
+                };
+                if !repo.join(".git").exists() {
+                    std::fs::create_dir_all(&repo).unwrap();
+                    run_git(&repo, &["init", "-q", "-b", "main"]);
+                    run_git(&repo, &["config", "user.email", "dev@example.com"]);
+                    run_git(&repo, &["config", "user.name", "dev"]);
+                    run_git(&repo, &["config", "commit.gpgsign", "false"]);
+                    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+                    run_git(&repo, &["add", "README.md"]);
+                    run_git(&repo, &["commit", "-qm", "base"]);
+                    let base = String::from_utf8(
+                        std::process::Command::new("git")
+                            .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"])
+                            .output()
+                            .unwrap()
+                            .stdout,
+                    )
+                    .unwrap();
+                    run_git(
+                        &repo,
+                        &["update-ref", "refs/remotes/origin/main", base.trim()],
+                    );
+                    run_git(&repo, &["checkout", "-qb", &branch]);
+                    std::fs::write(repo.join("work.txt"), "bad-draft\n").unwrap();
+                    run_git(&repo, &["add", "work.txt"]);
+                    run_git(&repo, &["commit", "-qm", "work commit"]);
+                } else {
+                    std::fs::write(repo.join("work.txt"), "fixed-draft\n").unwrap();
+                    run_git(&repo, &["add", "work.txt"]);
+                    run_git(&repo, &["commit", "-qm", "fix commit"]);
+                }
+                let _ = tx.send(Ok(ExecutionResult {
+                    stop_reason: "end_turn".to_string(),
+                    text: "committed cleanly".to_string(),
+                    cleanup_complete: true,
+                    session_id: None,
+                }));
+            });
+            Execution {
+                cancel: Rc::new(|| Box::pin(async {})),
+                result: rx,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pub_mode_file = dir.path().join("pub-mode");
+    std::fs::write(&pub_mode_file, "push_failed").unwrap();
+    let pub_script = dir.path().join("publisher.sh");
+    std::fs::write(
+        &pub_script,
+        format!(
+            r#"#!/bin/sh
+mode="$(cat "{}")"
+if [ "$mode" = "push_failed" ]; then
+  printf '{{"status":"failed","errorCode":"publication_push_failed","detail":"ssh denied"}}\n'
+  exit 1
+elif [ "$mode" = "audit_refused" ]; then
+  if grep -q "fixed-draft" "$MESHRIX_PUBLICATION_REPO_DIR/work.txt" 2>/dev/null; then
+    printf '{{"status":"published","commitSha":"%s"}}\n' "$MESHRIX_PUBLICATION_COMMIT_SHA"
+    exit 0
+  fi
+  printf '{{"status":"failed","errorCode":"publication_audit_refused","detail":"work.txt:1 contains bad-draft"}}\n'
+  exit 1
+fi
+printf '{{"status":"published","commitSha":"%s"}}\n' "$MESHRIX_PUBLICATION_COMMIT_SHA"
+"#,
+            pub_mode_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pub_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let executor = Rc::new(RepoRecoveryExecutor {
+        calls: calls.clone(),
+        prompts: prompts.clone(),
+        plan_branch: "feat/recovery-test".to_string(),
+    });
+
+    let base_prompt = "Repository: https://github.com/example-org/sample-repo.git\n\
+Plan branch: feat/recovery-test\n\
+Batch: batch_1\n\n\
+[task_t1] Do work\n";
+
+    let queue = Arc::new(Mutex::new(Vec::<ManagedTaskAssignment>::new()));
+    let queue_h = queue.clone();
+    let completed = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let completed_h = completed.clone();
+
+    let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let next = {
+                let mut q = queue_h.lock().unwrap();
+                if q.is_empty() {
+                    vec![]
+                } else {
+                    vec![serde_json::to_value(q.remove(0)).unwrap()]
+                }
+            };
+            (200, poll_body(json!(next), json!([]), json!([])))
+        }
+        "/api/endpoints/worker/start" => {
+            let tid = body["taskId"].as_str().unwrap_or("task_00000000000000000001");
+            (200, start_ok(tid))
+        }
+        "/api/endpoints/worker/event" => (200, json!({"taskId": "mtask", "accepted": 1, "lastSeq": 1})),
+        "/api/endpoints/worker/complete" => {
+            completed_h.lock().unwrap().push(body.clone());
+            (200, ack_view(body, "cap.agent"))
+        }
+        _ => (404, json!({"ok": false})),
+    }));
+
+    let mut config = config_at(dir.path(), &server.origin);
+    config.concurrency = Some(1);
+    config.agent_profiles = vec![ManagedAgentSpec {
+        capability_id: "cap.agent".to_string(),
+        profile_id: "profile.fake".to_string(),
+        label: "Fake Agent".to_string(),
+        revision: 1,
+        enabled: true,
+    }];
+    config.publication = super::config::PublicationBridgeSettings {
+        enabled: true,
+        command: Some(pub_script.to_str().unwrap().to_string()),
+        ..Default::default()
+    };
+
+    let make_task = |id: &str, p: &str| {
+        let mut a = assignment(json!({"prompt": p}));
+        a.task_id = id.to_string();
+        a.capability_id = "cap.agent".to_string();
+        a
+    };
+
+    // Enqueue 1st run (will invoke executor once, commit clean, fail with publication_push_failed)
+    queue
+        .lock()
+        .unwrap()
+        .push(make_task("task_00000000000000000101", base_prompt));
+
+    let rt = runtime(dir.path(), &config).with_agent_directory(Rc::new(FakeDirectory {
+        executor: executor.clone(),
+    }));
+    let stop = rt.stop_handle();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let handle = tokio::task::spawn_local(async move { rt.run().await });
+            let wait_count = |n: usize| {
+                let completed = completed.clone();
+                async move {
+                    for _ in 0..800 {
+                        if completed.lock().unwrap().len() >= n {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    panic!("timed out waiting for {n} completions");
+                }
+            };
+
+            // 1. Run 1 fails push -> saved to recoverable cache
+            wait_count(1).await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(completed.lock().unwrap()[0]["state"], json!("failed"));
+            assert_eq!(
+                completed.lock().unwrap()[0]["errorCode"],
+                json!("publication_push_failed")
+            );
+
+            // 2. Retry same tasks with working publisher -> zero-token fast republish (calls stays 1!)
+            std::fs::write(&pub_mode_file, "ok").unwrap();
+            queue
+                .lock()
+                .unwrap()
+                .push(make_task("task_00000000000000000102", base_prompt));
+            wait_count(2).await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(completed.lock().unwrap()[1]["state"], json!("succeeded"));
+            assert_eq!(
+                completed.lock().unwrap()[1]["result"]["publication"]["status"],
+                json!("published")
+            );
+
+            // 3. Seed an audit_refused run -> retry invokes executor ONCE with pre-populated ./repo & refusal detail
+            std::fs::write(&pub_mode_file, "audit_refused").unwrap();
+            let prompt_audit = "Repository: https://github.com/example-org/sample-repo.git\n\
+Plan branch: feat/recovery-test\n\
+Batch: batch_2\n\n\
+[task_t2] Audit test\n";
+            queue
+                .lock()
+                .unwrap()
+                .push(make_task("task_00000000000000000103", prompt_audit));
+            wait_count(3).await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(
+                completed.lock().unwrap()[2]["errorCode"],
+                json!("publication_audit_refused")
+            );
+
+            // Retry after audit_refused: executor runs on pre-populated ./repo, sees hint, fixes, and publishes!
+            queue
+                .lock()
+                .unwrap()
+                .push(make_task("task_00000000000000000104", prompt_audit));
+            wait_count(4).await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+            assert_eq!(completed.lock().unwrap()[3]["state"], json!("succeeded"));
+            let seen = prompts.lock().unwrap();
+            assert!(
+                seen[2].contains("[Recovery Context]")
+                    && seen[2].contains("work.txt:1 contains bad-draft"),
+                "expected recovery context + audit refusal in retry prompt, got: {}",
+                seen[2]
+            );
+
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            handle.await.unwrap().unwrap();
+        })
+        .await;
+}

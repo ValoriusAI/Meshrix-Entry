@@ -120,18 +120,22 @@ fn iso8601_utc(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// One timeline event under the task's device-owned sequence — every
-/// `worker.event` call also renews the server-side lease.
-pub(super) fn task_event(seq: &Cell<u64>, kind: &str, payload: Value) -> ManagedTaskEvent {
-    seq.set(seq.get() + 1);
+pub(super) fn now_iso8601_utc() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    iso8601_utc(secs)
+}
+
+/// One timeline event under the task's device-owned sequence — every
+/// `worker.event` call also renews the server-side lease.
+pub(super) fn task_event(seq: &Cell<u64>, kind: &str, payload: Value) -> ManagedTaskEvent {
+    seq.set(seq.get() + 1);
     ManagedTaskEvent {
         seq: seq.get(),
         kind: kind.to_string(),
-        at: iso8601_utc(secs),
+        at: now_iso8601_utc(),
         payload,
     }
 }
@@ -1732,6 +1736,76 @@ impl Lane {
         })
     }
 
+    async fn spool_agent_stdout(&self, task_id: &str, text: &std::sync::Arc<String>) {
+        let stdout_path = spool_dir(&self.data_dir, task_id).join("agent.stdout");
+        loop {
+            let stdout_path = stdout_path.clone();
+            let text = text.clone();
+            #[cfg(test)]
+            let output_hooks = super::test_hooks::get(&self.data_dir, task_id);
+            let written = self
+                .blocking(move || {
+                    #[cfg(test)]
+                    if output_hooks.is_some_and(|hooks| hooks.agent_spool_write.take()) {
+                        return Err(entry_error(
+                            "managed_output_write_failed",
+                            "The managed output could not be written.",
+                        ));
+                    }
+                    if let Some(parent) = stdout_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    crate::private_fs::private_write_atomic(&stdout_path, text.as_bytes())
+                })
+                .await;
+            if written.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.config.upload_retry_ms(),
+            ))
+            .await;
+        }
+    }
+
+    async fn persist_recoverable_if_header(
+        &self,
+        header: Option<&super::publication::DispatchRepoHeader>,
+        repo_state: super::publication::ScratchRepoState,
+        outcome: &super::publication::PublicationOutcome,
+    ) {
+        let Some(hdr) = header.cloned() else {
+            return;
+        };
+        let dd = self.data_dir.clone();
+        if outcome.status == "published" {
+            let _ = self
+                .blocking(move || {
+                    super::publication::clear_recoverable_commit(&dd, &hdr);
+                    Ok(())
+                })
+                .await;
+        } else if outcome.status == "failed" {
+            let code = outcome
+                .error_code
+                .clone()
+                .unwrap_or_else(|| "publication_command_failed".to_string());
+            let detail = outcome.detail.clone();
+            let _ = self
+                .blocking(move || {
+                    let _ = super::publication::save_recoverable_commit(
+                        &dd,
+                        &hdr,
+                        &repo_state,
+                        &code,
+                        detail.as_deref(),
+                    );
+                    Ok(())
+                })
+                .await;
+        }
+    }
+
     /// Agent capability through the neutral `AgentExecutor`/`AgentDirectory`
     /// contract: explicit profile selection only, closed input, A4AA
     /// supervision, a live `worker/start` gate at every actual prompt
@@ -1762,7 +1836,7 @@ impl Lane {
             )
         })?;
         let input = &assignment.input;
-        let prompt = input["prompt"].as_str().unwrap_or_default().to_string();
+        let mut prompt = input["prompt"].as_str().unwrap_or_default().to_string();
         let model = input
             .get("model")
             .and_then(|v| v.as_str())
@@ -1862,6 +1936,155 @@ impl Lane {
             let dd = self.data_dir.clone();
             self.blocking(move || crate::private_fs::ensure_owned_dir(&dd, &spool))
                 .await?;
+        }
+        let pub_eligible = workspace_unbound
+            && self.config.publication.enabled
+            && !super::schema::is_evaluator_capability(&assignment.capability_id);
+        let dispatch_header = pub_eligible
+            .then(|| super::publication::parse_dispatch_repo_header(&prompt))
+            .flatten();
+        if let Some(ref header) = dispatch_header {
+            let dd = self.data_dir.clone();
+            let work = agent_spool.join("work");
+            let hdr = header.clone();
+            if let Ok(Some(meta)) = self
+                .blocking(move || {
+                    Ok(super::publication::materialize_recoverable_commit(
+                        &dd, &hdr, &work,
+                    ))
+                })
+                .await
+            {
+                let mut prepended_detail: Option<String> = None;
+                let fast_republish = !header.is_repair
+                    && header.task_ids == meta.task_ids
+                    && super::publication::is_wait_or_transport_publication_error(
+                        &meta.last_error_code,
+                    );
+                if fast_republish {
+                    let work_dir = agent_spool.join("work");
+                    if let Ok(Some(repo_state)) = self
+                        .blocking(move || Ok(super::publication::inspect_scratch_repo(&work_dir)))
+                        .await
+                    {
+                        let _ = progress_tx.send(Some((
+                            "state",
+                            format!(
+                                "Republishing recovered commit {} on {}",
+                                repo_state.commit_sha, repo_state.branch
+                            ),
+                        )));
+                        let outcome = super::publication::publish_scratch_repo(
+                            &self.config.publication,
+                            &repo_state,
+                            self.transport.device_credential(),
+                        )
+                        .await;
+                        self.persist_recoverable_if_header(
+                            dispatch_header.as_ref(),
+                            repo_state.clone(),
+                            &outcome,
+                        )
+                        .await;
+
+                        if outcome.status == "published"
+                            || (outcome.status == "failed"
+                                && outcome
+                                    .error_code
+                                    .as_deref()
+                                    .is_some_and(
+                                        super::publication::is_wait_or_transport_publication_error,
+                                    ))
+                        {
+                            let summary_text = if outcome.status == "published" {
+                                format!(
+                                    "Recovered clean local commit {} on branch {} and published without re-running agent.\n",
+                                    repo_state.commit_sha, repo_state.branch
+                                )
+                            } else {
+                                format!(
+                                    "Recovered clean local commit {} on branch {}, but publication failed ({}): {}.\n",
+                                    repo_state.commit_sha,
+                                    repo_state.branch,
+                                    outcome
+                                        .error_code
+                                        .as_deref()
+                                        .unwrap_or("publication_command_failed"),
+                                    outcome.detail.as_deref().unwrap_or("republish retry failed"),
+                                )
+                            };
+                            let text = std::sync::Arc::new(summary_text);
+                            self.spool_agent_stdout(&assignment.task_id, &text).await;
+                            let bytes = text.len() as u64;
+                            let preview = text_prefix(&text, PREVIEW_BYTES).to_string();
+                            let mut outcome_result = json!({
+                                "stopReason": if outcome.status == "published" { "end_turn" } else { "publication_failed" },
+                                "outputRef": format!("task.{}", b64u_encode(assignment.task_id.as_bytes())),
+                                "stdout": { "bytes": bytes, "preview": preview, "truncated": bytes > PREVIEW_BYTES as u64 },
+                                "commitSha": repo_state.commit_sha,
+                                "branch": repo_state.branch,
+                            });
+                            let state = if outcome.status == "published" {
+                                ManagedTaskOutcomeState::Succeeded
+                            } else {
+                                ManagedTaskOutcomeState::Failed
+                            };
+                            let error_code = if outcome.status == "failed" {
+                                outcome.error_code.clone()
+                            } else {
+                                None
+                            };
+                            if let Some(obj) = outcome_result.as_object_mut() {
+                                if let Ok(val) = serde_json::to_value(&outcome) {
+                                    obj.insert("publication".to_string(), val);
+                                }
+                                if outcome.status == "published" {
+                                    if let Some(pr_num) = outcome.pr_number {
+                                        obj.insert("prNumber".to_string(), json!(pr_num));
+                                    }
+                                    if let Some(ref pr_url) = outcome.pr_url {
+                                        obj.insert(
+                                            "prUrl".to_string(),
+                                            Value::String(pr_url.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                            drop(progress_tx);
+                            return Ok((
+                                ManagedTaskOutcome {
+                                    task_id: assignment.task_id.clone(),
+                                    lease_id: assignment.lease_id.clone(),
+                                    lease_seq: assignment.lease_seq,
+                                    state,
+                                    result: outcome_result,
+                                    error_code,
+                                },
+                                Some(progress_lane),
+                            ));
+                        }
+                        if outcome.error_code.as_deref() == Some("publication_audit_refused") {
+                            prepended_detail = outcome.detail.clone();
+                        }
+                    }
+                }
+                let audit_note = prepended_detail
+                    .as_deref()
+                    .or_else(|| {
+                        (meta.last_error_code == "publication_audit_refused")
+                            .then_some(meta.last_error_detail.as_deref())
+                            .flatten()
+                    });
+                let mut note = format!(
+                    "[Recovery Context] The repository is already pre-populated in ./repo on branch `{}` at commit `{}` (base `{}` on `{}`). Inspect the existing changes in ./repo instead of re-cloning from scratch, apply any needed fixes or updates, and commit cleanly before finishing.",
+                    meta.branch, meta.commit_sha, meta.base_sha, meta.default_branch
+                );
+                if let Some(detail) = audit_note {
+                    note.push_str("\n[Prior Publication Audit Refusal]: ");
+                    note.push_str(detail);
+                }
+                prompt = format!("{note}\n\n{prompt}");
+            }
         }
         let handlers = ExecutionHandlers {
             // Every actual prompt boundary re-runs the exact start gate —
@@ -2040,35 +2263,7 @@ impl Lane {
         let final_session_id = result_session_id.or_else(|| observed_session_id.borrow().clone());
         let text = std::sync::Arc::new(text);
         // Full Agent text is spooled privately like command output.
-        let stdout_path = spool_dir(&self.data_dir, &assignment.task_id).join("agent.stdout");
-        loop {
-            let stdout_path = stdout_path.clone();
-            let text = text.clone();
-            #[cfg(test)]
-            let output_hooks = super::test_hooks::get(&self.data_dir, &assignment.task_id);
-            let written = self
-                .blocking(move || {
-                    #[cfg(test)]
-                    if output_hooks.is_some_and(|hooks| hooks.agent_spool_write.take()) {
-                        return Err(entry_error(
-                            "managed_output_write_failed",
-                            "The managed output could not be written.",
-                        ));
-                    }
-                    if let Some(parent) = stdout_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    crate::private_fs::private_write_atomic(&stdout_path, text.as_bytes())
-                })
-                .await;
-            if written.is_ok() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(
-                self.config.upload_retry_ms(),
-            ))
-            .await;
-        }
+        self.spool_agent_stdout(&assignment.task_id, &text).await;
         let bytes = text.len() as u64;
         let preview = text_prefix(&text, PREVIEW_BYTES).to_string();
         let mut outcome_result = json!({
@@ -2107,6 +2302,12 @@ impl Lane {
                         &self.config.publication,
                         &repo_state,
                         self.transport.device_credential(),
+                    )
+                    .await;
+                    self.persist_recoverable_if_header(
+                        dispatch_header.as_ref(),
+                        repo_state,
+                        &outcome,
                     )
                     .await;
                     if let Some(obj) = outcome_result.as_object_mut() {
