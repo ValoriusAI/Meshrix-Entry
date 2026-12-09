@@ -1941,7 +1941,7 @@ impl Lane {
             && self.config.publication.enabled
             && !super::schema::is_evaluator_capability(&assignment.capability_id);
         let dispatch_header = pub_eligible
-            .then(|| super::publication::parse_dispatch_repo_header(&prompt))
+            .then(|| super::publication::parse_dispatch_repo_header_from_input(&assignment.input))
             .flatten();
         if let Some(ref header) = dispatch_header {
             let dd = self.data_dir.clone();

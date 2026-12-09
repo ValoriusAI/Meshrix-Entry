@@ -530,6 +530,8 @@ pub struct RecoverableCommitMeta {
     pub last_error_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_branch_sha: Option<String>,
     pub saved_at: String,
 }
 
@@ -623,6 +625,58 @@ pub fn parse_dispatch_repo_header(prompt: &str) -> Option<DispatchRepoHeader> {
     })
 }
 
+/// Extract the repository dispatch header from structured `input.dispatch` when
+/// present, falling back to the legacy prompt header only when it is absent.
+pub fn parse_dispatch_repo_header_from_input(input: &serde_json::Value) -> Option<DispatchRepoHeader> {
+    let Some(dispatch) = input.get("dispatch") else {
+        return input
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_dispatch_repo_header);
+    };
+    let object = dispatch.as_object()?;
+    match object.get("kind").and_then(serde_json::Value::as_str) {
+        Some("worker") => {}
+        Some("repair") => {}
+        Some("verifier") | Some("observation") => return None,
+        _ => return None,
+    }
+    let is_repair = object.get("kind").and_then(serde_json::Value::as_str) == Some("repair");
+    let repo_url = object
+        .get("repositories")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|repos| repos.first())
+        .and_then(|repo| repo.get("url"))
+        .and_then(serde_json::Value::as_str)?;
+    if !valid_remote_repo_url(repo_url) {
+        return None;
+    }
+    let plan_branch = object.get("branch").and_then(serde_json::Value::as_str)?;
+    if !valid_git_branch_name(plan_branch) {
+        return None;
+    }
+    let mut task_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(tasks) = object.get("tasks").and_then(serde_json::Value::as_array) {
+        for task in tasks {
+            if let Some(id) = task.get("id").and_then(serde_json::Value::as_str) {
+                if !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    task_ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    Some(DispatchRepoHeader {
+        repo_url: repo_url.to_owned(),
+        plan_branch: plan_branch.to_owned(),
+        is_repair,
+        task_ids: task_ids.into_iter().collect(),
+    })
+}
+
 pub fn is_wait_or_transport_publication_error(code: &str) -> bool {
     matches!(
         code,
@@ -668,6 +722,18 @@ pub fn save_recoverable_commit(
 
     let entry_dir = recoverable_entry_dir(data_dir, header);
     crate::private_fs::ensure_owned_dir(data_dir, &entry_dir)?;
+
+    let remote_branch_sha = git_trim(
+        &repo.repo_dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/origin/{}^{{commit}}", repo.branch),
+        ],
+    )
+    .filter(|sha| is_hex40(sha))
+    .map(|sha| sha.to_ascii_lowercase());
 
     let bundle_tmp = entry_dir.join(format!(
         "repo.bundle.tmp.{}",
@@ -729,6 +795,7 @@ pub fn save_recoverable_commit(
         task_ids: header.task_ids.clone(),
         last_error_code: error_code.to_owned(),
         last_error_detail: detail,
+        remote_branch_sha,
         saved_at: super::runtime::now_iso8601_utc(),
     };
     let encoded = serde_json::to_vec_pretty(&meta).map_err(|e| {
@@ -800,6 +867,30 @@ pub fn materialize_recoverable_commit(
         return None;
     }
 
+    let preserved_default = format!("refs/remotes/origin/{}", meta.default_branch);
+    if let Some(remote_refs) = git_trim(
+        &repo_dst,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/remotes/origin",
+        ],
+    ) {
+        for remote_ref in remote_refs.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if remote_ref != "refs/remotes/origin/HEAD" && remote_ref != preserved_default {
+                let ok = bundle_git(&["-C"])
+                    .arg(&repo_dst)
+                    .args(["update-ref", "-d", remote_ref])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !ok {
+                    let _ = std::fs::remove_dir_all(&repo_dst);
+                    return None;
+                }
+            }
+        }
+    }
+
     let origin_ref = format!("refs/remotes/origin/{}", meta.default_branch);
     let head_symref = format!("refs/remotes/origin/{}", meta.default_branch);
     let steps: [&[&str]; 4] = [
@@ -817,6 +908,20 @@ pub fn materialize_recoverable_commit(
         if !ok {
             let _ = std::fs::remove_dir_all(&repo_dst);
             return None;
+        }
+    }
+    if let Some(remote_branch_sha) = meta.remote_branch_sha.as_deref() {
+        if is_hex40(remote_branch_sha) && meta.branch != meta.default_branch {
+            let branch_ref = format!("refs/remotes/origin/{}", meta.branch);
+            let ok = bundle_git(&["-C"])
+                .arg(&repo_dst)
+                .args(["update-ref", &branch_ref, remote_branch_sha])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !ok {
+                let _ = std::fs::remove_dir_all(&repo_dst);
+                return None;
+            }
         }
     }
 
@@ -1136,6 +1241,27 @@ Batch: batch_123\n\
         assert_eq!(meta.base_sha, base);
         assert_eq!(meta.default_branch, "release");
         assert_eq!(meta.last_error_code, "publication_push_failed");
+        assert_eq!(meta.remote_branch_sha, None);
+
+        let restored_repo = restore_work.join("repo");
+        assert!(git_trim(
+            &restored_repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/origin/{}^{{commit}}", header.plan_branch),
+            ],
+        )
+        .is_none());
+        assert_eq!(
+            git_trim(
+                &restored_repo,
+                &["rev-parse", "refs/remotes/origin/release"],
+            )
+            .as_deref(),
+            Some(base.as_str())
+        );
 
         let restored = inspect_scratch_repo(&restore_work).unwrap();
         assert_eq!(restored.commit_sha, state.commit_sha);
@@ -1147,4 +1273,108 @@ Batch: batch_123\n\
         clear_recoverable_commit(data_dir.path(), &header);
         assert!(materialize_recoverable_commit(data_dir.path(), &header, &restore_work).is_none());
     }
+    #[test]
+    fn recoverable_commit_restores_existing_remote_branch_sha() {
+        let header = DispatchRepoHeader {
+            repo_url: "https://github.com/example-org/sample-repo.git".to_owned(),
+            plan_branch: "feature/existing-remote".to_owned(),
+            is_repair: false,
+            task_ids: vec!["task_existing".to_owned()],
+        };
+        let data_dir = tempfile::tempdir().unwrap();
+        let (src, _repo) = make_scratch_repo(&header.plan_branch, true);
+        let state = inspect_scratch_repo(src.path()).unwrap();
+        let base = state.base_sha.clone().unwrap();
+        run_git(
+            &state.repo_dir,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{}", header.plan_branch),
+                &base,
+            ],
+        );
+
+        assert!(save_recoverable_commit(
+            data_dir.path(),
+            &header,
+            &state,
+            "publication_push_failed",
+            None,
+        )
+        .unwrap());
+
+        let restore_work = data_dir.path().join("managed/spool/t_restore_existing/work");
+        let meta = materialize_recoverable_commit(data_dir.path(), &header, &restore_work)
+            .expect("materialized");
+        assert_eq!(meta.remote_branch_sha.as_deref(), Some(base.as_str()));
+        let restored_repo = restore_work.join("repo");
+        assert_eq!(
+            git_trim(
+                &restored_repo,
+                &[
+                    "rev-parse",
+                    &format!("refs/remotes/origin/{}", header.plan_branch),
+                ],
+            )
+            .as_deref(),
+            Some(base.as_str())
+        );
+        assert_eq!(
+            git_trim(&restored_repo, &["rev-parse", "HEAD"]).as_deref(),
+            Some(state.commit_sha.as_str())
+        );
+    }
+
+    #[test]
+    fn parses_structured_dispatch_input_before_legacy_prompt_header() {
+        let input = serde_json::json!({
+            "prompt": "Repository: https://github.com/example-org/legacy.git\nPlan branch: feature/legacy\n",
+            "dispatch": {
+                "schemaVersion": 1,
+                "kind": "repair",
+                "projectKey": "example",
+                "branch": "feature/structured",
+                "attempt": 2,
+                "repairAttempt": 1,
+                "repositories": [{
+                    "provider": "github",
+                    "owner": "example-org",
+                    "name": "sample-repo",
+                    "slug": "example-org/sample-repo",
+                    "url": "https://github.com/example-org/sample-repo.git"
+                }],
+                "tasks": [
+                    { "id": "task_b", "title": "B" },
+                    { "id": "task_a", "title": "A" }
+                ],
+                "executionPolicy": {
+                    "readOnly": false,
+                    "pushPolicy": "endpoint_gate",
+                    "sandboxScope": "scratch_repo"
+                }
+            }
+        });
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+        assert_eq!(header.repo_url, "https://github.com/example-org/sample-repo.git");
+        assert_eq!(header.plan_branch, "feature/structured");
+        assert!(header.is_repair);
+        assert_eq!(header.task_ids, vec!["task_a", "task_b"]);
+
+        let legacy = serde_json::json!({
+            "prompt": "Repository: https://github.com/example-org/legacy.git\nPlan branch: feature/legacy\n[task_1] Legacy\n"
+        });
+        let header = parse_dispatch_repo_header_from_input(&legacy).unwrap();
+        assert_eq!(header.repo_url, "https://github.com/example-org/legacy.git");
+        assert_eq!(header.plan_branch, "feature/legacy");
+        assert!(!header.is_repair);
+        assert_eq!(header.task_ids, vec!["task_1"]);
+
+        let mut verifier = input.clone();
+        verifier["dispatch"]["kind"] = serde_json::json!("verifier");
+        assert!(parse_dispatch_repo_header_from_input(&verifier).is_none());
+        let mut observation = input.clone();
+        observation["dispatch"]["kind"] = serde_json::json!("observation");
+        assert!(parse_dispatch_repo_header_from_input(&observation).is_none());
+    }
+
 }

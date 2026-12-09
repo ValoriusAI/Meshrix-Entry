@@ -533,6 +533,87 @@ pub fn is_evaluator_capability(capability_id: &str) -> bool {
     capability_id.ends_with(".evaluator.verify") || capability_id.ends_with(".evaluator.review")
 }
 
+fn dispatch_input_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "required": [
+            "schemaVersion",
+            "kind",
+            "projectKey",
+            "attempt",
+            "repairAttempt",
+            "repositories",
+            "tasks",
+            "executionPolicy"
+        ],
+        "properties": {
+            "schemaVersion": { "type": "integer", "const": 1 },
+            "kind": { "type": "string", "enum": ["worker", "repair", "verifier", "observation"] },
+            "projectKey": { "type": "string", "minLength": 1 },
+            "projectName": { "type": "string" },
+            "planId": { "type": "string" },
+            "batchId": { "type": "string" },
+            "runId": { "type": "string" },
+            "branch": { "type": "string" },
+            "workspaceRef": { "type": "string" },
+            "attempt": { "type": "integer", "minimum": 1 },
+            "repairAttempt": { "type": "integer", "minimum": 0 },
+            "goal": { "type": "string" },
+            "repositories": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["provider", "owner", "name", "slug", "url"],
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "owner": { "type": "string" },
+                        "name": { "type": "string" },
+                        "slug": { "type": "string" },
+                        "url": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "tasks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["id", "title"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "detail": { "type": "string" },
+                        "acceptanceCriteria": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "verifierFindings": { "type": "string" },
+                        "workerSummary": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "executionPolicy": {
+                "type": "object",
+                "required": ["readOnly", "pushPolicy", "sandboxScope"],
+                "properties": {
+                    "readOnly": { "type": "boolean" },
+                    "pushPolicy": {
+                        "type": "string",
+                        "enum": ["endpoint_gate", "forbid_remote_push", "local_only"]
+                    },
+                    "sandboxScope": {
+                        "type": "string",
+                        "enum": ["scratch_repo", "bound_workspace"]
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
 /// The closed input contract for Agent capabilities: `prompt` required,
 /// `model`/`effort`/`resume` optional, nothing else.
 pub fn agent_input_schema() -> Value {
@@ -544,6 +625,7 @@ pub fn agent_input_schema() -> Value {
             "model": { "type": "string" },
             "effort": { "type": "string" },
             "resume": { "type": "string" },
+            "dispatch": dispatch_input_schema(),
         },
         "additionalProperties": false,
     })
@@ -567,6 +649,7 @@ pub fn evaluator_input_schema() -> Value {
                 "type": "array",
                 "items": { "type": "object" },
             },
+            "dispatch": dispatch_input_schema(),
         },
         "additionalProperties": false,
     })
@@ -631,4 +714,90 @@ mod tests {
         extra["resume"] = serde_json::json!("sess_1");
         assert!(validate_agent_input_for("example.evaluator.verify", &extra).is_err());
     }
+    fn structured_dispatch() -> Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "kind": "worker",
+            "projectKey": "example-project",
+            "projectName": "Example Project",
+            "planId": "plan_1",
+            "batchId": "batch_1",
+            "runId": "run_1",
+            "branch": "feature/example",
+            "workspaceRef": "",
+            "attempt": 1,
+            "repairAttempt": 0,
+            "goal": "Implement the example batch",
+            "repositories": [{
+                "provider": "github",
+                "owner": "example-org",
+                "name": "example-repo",
+                "slug": "example-org/example-repo",
+                "url": "https://github.com/example-org/example-repo.git"
+            }],
+            "tasks": [{
+                "id": "task_1",
+                "title": "Implement example",
+                "detail": "Task body",
+                "acceptanceCriteria": ["criterion 1"]
+            }],
+            "executionPolicy": {
+                "readOnly": false,
+                "pushPolicy": "endpoint_gate",
+                "sandboxScope": "scratch_repo"
+            }
+        })
+    }
+
+    #[test]
+    fn agent_and_evaluator_schemas_accept_optional_structured_dispatch() {
+        let agent = serde_json::json!({
+            "prompt": "Implement the batch.",
+            "dispatch": structured_dispatch(),
+        });
+        assert!(validate_agent_input_for("example.agent.dispatch", &agent).is_ok());
+
+        let legacy_agent = serde_json::json!({ "prompt": "Implement the batch." });
+        assert!(validate_agent_input_for("example.agent.dispatch", &legacy_agent).is_ok());
+
+        let evaluator = serde_json::json!({
+            "prompt": "Verify the candidate branch.",
+            "readOnly": true,
+            "pushPolicy": "forbid_remote_push",
+            "evaluationRole": "verifier",
+            "projectKey": "example-project",
+            "candidates": [{"branch": "feature/example"}],
+            "dispatch": structured_dispatch(),
+        });
+        assert!(validate_agent_input_for("example.evaluator.verify", &evaluator).is_ok());
+
+        let mut legacy_evaluator = evaluator.clone();
+        legacy_evaluator.as_object_mut().unwrap().remove("dispatch");
+        assert!(validate_agent_input_for("example.evaluator.verify", &legacy_evaluator).is_ok());
+    }
+
+    #[test]
+    fn structured_dispatch_rejects_unknown_nested_keys() {
+        let mut input = serde_json::json!({
+            "prompt": "Implement the batch.",
+            "dispatch": structured_dispatch(),
+        });
+        input["dispatch"]["unexpected"] = serde_json::json!(true);
+        assert!(validate_agent_input_for("example.agent.dispatch", &input).is_err());
+
+        let mut input = serde_json::json!({
+            "prompt": "Implement the batch.",
+            "dispatch": structured_dispatch(),
+        });
+        input["dispatch"]["tasks"][0]["unexpected"] = serde_json::json!(true);
+        assert!(validate_agent_input_for("example.agent.dispatch", &input).is_err());
+
+        let mut input = serde_json::json!({
+            "prompt": "Implement the batch.",
+            "dispatch": structured_dispatch(),
+        });
+        input["dispatch"]["executionPolicy"]["unexpected"] = serde_json::json!(true);
+        assert!(validate_agent_input_for("example.agent.dispatch", &input).is_err());
+    }
+
 }
