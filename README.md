@@ -18,6 +18,105 @@ history intact.
 | `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle |
 | `meshrix-entry-gui` | `meshrix-entry-gui` | GPUI desktop shell (tasks, Agent profiles, OS sandbox boundary, endpoint enrollment) |
 
+## Managed Agent tasks
+
+`agent.task.dispatch`, `agent.task.verify` and `agent.task.review` require a
+trusted Ed25519 signature over exactly six string claims: `taskId`,
+`organizationId`, `endpointId`, `capabilityId`, `workspaceId` (empty when
+unbound) and `inputDigest` (unpadded base64url of SHA-256 over the canonical
+JSON input). Raw `input` and extra claims are not accepted.
+
+An ordinary `agent.task.dispatch` accepts a nonblank prompt and optional `model`, `effort`, `resume`
+and `workContext` fields. To continue a native conversation, submit a new
+authorized task with the previous `sessionId` as `resume`. For example:
+
+```json
+{
+  "prompt": "Continue the implementation.",
+  "resume": "native-session-1",
+  "workContext": {
+    "schemaVersion": 1,
+    "bindingId": "bind_example",
+    "generation": 1,
+    "resource": {
+      "type": "git",
+      "url": "https://example.org/org/repo.git",
+      "branch": "feature/example",
+      "baseCommit": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "workIds": ["task_1", "task_2"]
+  }
+}
+```
+
+The workspace binding selects the local checkout. Without a binding, the task
+uses isolated scratch space. For an unbound Git task, the sandboxed Agent
+receives the signed resource separately from untrusted task text and prepares
+`./repo` using permitted access only. A matching native session on the same
+device, profile and work context reuses its original scratch directory without
+resetting local work. The client does not fetch from the supplied URL.
+
+Local publication after a turn requires `end_turn`. With a Git resource,
+the checkout's origin (fetch and push) and branch must match exactly, and
+the specified `baseCommit`, if any, must be an ancestor of HEAD. These
+checks also apply to a publication-only retry. A saved clean
+commit can be restored only for the same binding ID, generation, Git resource
+and set of work IDs. Binding and work IDs must be nonblank, contain at most
+256 Unicode characters and have no Unicode control or format characters.
+Supply 1–128 unique work IDs. Recovery compares them in UTF-8 byte order;
+signatures cover the original input array order.
+`baseCommit` is optional. Git URLs must start with `http://` or `https://`
+and have a host, no credentials, backslashes, whitespace or ASCII controls.
+An explicit `resume` requests a native turn rather than a publication-only
+retry. Redelivery of a launched task never repeats the turn or publication.
+
+If a requested session cannot be attached before the turn, the failed result
+sets `nativeResumeFailed: true` and reports `agent_session_resume_failed` in
+both `errorCode` and `result.stopReason` (`agent_session_resume_unsupported`
+if the adapter cannot resume). Only a confirmed attach failure is a reason to
+retry attachment. A turn failure or `unknown` result is not.
+
+To publish **only** a saved commit, send a new signed `agent.task.dispatch`
+with exactly three input fields: a nonblank `prompt`, the original `workContext`
+and `publicationOnlyCommit` (a nonzero, lowercase 40- or 64-digit hexadecimal
+Git object ID). The input digest covers all three fields. The commit selects
+the exact saved branch tip; it does not change the recovery key. Prompt text
+cannot select this mode or override the target. Do not send `model`, `effort`,
+`resume` or `candidate`.
+
+Publication requires an unbound workspace, write permission, an enabled
+publisher and a matching clean bundle from a confirmed no-write failure.
+The client can establish `publication_spawn_failed`, `publication_auth_required`
+or `publication_config_invalid` before launch. A trusted publisher can instead
+return `{"status":"failed","errorCode":"publication_not_applied"}` only
+when no remote write took effect. Missing, mismatched or ineligible recovery
+state returns `unknown` with `result.stopReason: "publication_unresolved"`.
+Publication-only dispatch never starts an Agent, even if the publisher refuses
+the commit. An ordinary dispatch can still republish eligible work or request
+a correction for a pre-write `publication_audit_refused` without `publishedSha`.
+
+If a push succeeded but a later PR operation failed or was refused, the
+publisher must return `status: "failed"`, `errorCode: "publication_pr_failed"`
+or `"publication_audit_refused"`, and `publishedSha` with the exact full
+lowercase SHA of the pushed HEAD. The client accepts this evidence even on
+nonzero exit and reports it only as `result.publication.publishedSha`. It
+never derives a pushed SHA from a local commit. Partial writes, conflicting
+or malformed evidence, ambiguous failures, timeouts and lost replies leave
+the task `unknown` and block that context, including `resume`.
+Reconcile the remote state before submitting work with a new generation.
+`result.bundleSaved: true` confirms only a successful local recovery save,
+not a remote write. Only `result.publication.status: "published"` confirms
+publication.
+
+`agent.task.verify` and `agent.task.review` require a nonblank `prompt` and
+accept optional `model`, `effort` and `candidate`. A candidate requires a
+lowercase 40- or 64-digit hexadecimal `commitSha` and either `pullRequestUrl`
+or both `repositoryUrl` and `branch`. An optional `evidenceSummary` is limited
+to 4096 UTF-8 bytes. These tasks reject `workContext` and `resume`, run
+read-only and never invoke the publisher. The Agent receives the signed
+candidate separately and must inspect the exact commit, not a moving branch
+tip or the evidence summary. It must report if that commit is inaccessible.
+
 ## Build
 
 ```sh
@@ -211,6 +310,38 @@ meshrix-entry managed output --task-id <id> [--stream stderr] [--offset N]
 `managed run` holds a kernel-owned lock for the device state — a second
 concurrent launch, CLI or GUI, refuses to start a competing owner. `init`
 and `enroll` serialize under the same owner identity.
+
+### Live managed settings
+
+Desktop applies saved settings to its running worker. For external edits,
+atomically replace `managed/managed.config.json` under the data directory
+with a complete, owner-only JSON file. On Unix, send `SIGHUP` to the
+`managed run` process. Embedded callers can use `ManagedService::save_config`
+then `ManagedRuntimeControl::reload_config()`. The worker also checks file
+metadata when polling wakes; there is no separate file timer. Signal the
+worker for immediate changes while it is parked on a WebSocket.
+
+| Optional setting | Default | Range or behavior |
+|---|---:|---|
+| `maxConcurrentTasks` | 2 | 1–8; original `concurrency` is also accepted, not both |
+| `pollWaitMs` | 30000 | 0–60000; server wait hint |
+| `mailbox.pollIntervalMs` | 30000 | 1000–3600000; without an explicit interval or wait, idle backoff starts at 15000 |
+| `mailbox.maxIdlePollIntervalMs` | 60000 | At least the mailbox interval, up to 3600000; an explicit short interval or wait also limits the default backoff |
+| `mailbox.maxRetainedTasks` | 64 | 1–4096; active and pending work is protected |
+| `mailbox.quarantineSuspicious` | true | Local mailbox quarantine |
+| `heartbeatMs` | 45000 | Positive; choose an interval shorter than the lease. The default adapts to short leases |
+| `leaseTimeoutMs` | 120000 | 5000–300000; requested for new leases |
+| `progressFlushMs` | 2000 | 0–60000 |
+| `uploadRetryMs` | 5000 | Positive base retry delay |
+| `outputPreviewBytes` | 16384 | 1–65536 per stream; full output stays in the private spool |
+
+`security`, `commands`, `agentProfiles` (also accepted as `agents`) and
+`workspaces` can change without restarting. Published catalog changes are
+sent automatically. Running tasks keep their executable, workspace and
+sandbox; lowering capacity limits new admissions rather than stopping work.
+Malformed settings, unknown fields and changes to `serverOrigin`, `endpointId`,
+`organizationId`, `tenantId`, `credentialRef`, `allowInsecureLoopbackHttp`
+or `privateCaPem` leave the last valid live configuration in effect.
 
 ## Account portal sign-in
 

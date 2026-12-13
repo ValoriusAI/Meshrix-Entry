@@ -28,6 +28,8 @@ pub const MIN_POLL_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_HEARTBEAT_MS: u64 = 45_000;
 pub const DEFAULT_LEASE_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_PROGRESS_FLUSH_MS: u64 = 2_000;
+pub const DEFAULT_OUTPUT_PREVIEW_BYTES: usize = 16_384;
+const MAX_OUTPUT_PREVIEW_BYTES: usize = 65_536;
 const MAX_POLL_INTERVAL_MS: u64 = 3_600_000;
 
 fn default_true() -> bool {
@@ -303,7 +305,7 @@ pub struct ManagedConfig {
     #[serde(default)]
     pub commands: Vec<ManagedCommandSpec>,
     /// Explicitly enabled AwP profile capabilities.
-    #[serde(default)]
+    #[serde(default, alias = "agents")]
     pub agent_profiles: Vec<ManagedAgentSpec>,
     /// Logical workspaces published to the organization. Task inputs
     /// reference `workspaceId`; this binding stays local.
@@ -311,8 +313,14 @@ pub struct ManagedConfig {
     pub workspaces: Vec<ManagedWorkspaceSpec>,
     /// Maximum concurrent local executions; polling switches to
     /// control-only (batchSize 0) at capacity.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_tasks: Option<u32>,
+    /// Original configuration spelling. Do not combine with `maxConcurrentTasks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
+    /// Rendered UTF-8 bytes per output stream, independent of the private spool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview_bytes: Option<usize>,
     /// Long-poll wait hint in milliseconds.
     #[serde(default)]
     pub poll_wait_ms: Option<u64>,
@@ -353,7 +361,9 @@ impl Default for ManagedConfig {
             commands: Vec::new(),
             agent_profiles: Vec::new(),
             workspaces: Vec::new(),
+            max_concurrent_tasks: None,
             concurrency: None,
+            output_preview_bytes: None,
             poll_wait_ms: None,
             heartbeat_ms: None,
             lease_timeout_ms: None,
@@ -387,7 +397,22 @@ impl ManagedConfig {
     }
 
     pub fn concurrency(&self) -> usize {
-        self.concurrency.unwrap_or(2) as usize
+        self.max_concurrent_tasks.or(self.concurrency).unwrap_or(2) as usize
+    }
+
+    pub fn output_preview_bytes(&self) -> usize {
+        self.output_preview_bytes
+            .unwrap_or(DEFAULT_OUTPUT_PREVIEW_BYTES)
+    }
+
+    pub(super) fn same_enrollment(&self, other: &Self) -> bool {
+        self.server_origin == other.server_origin
+            && self.endpoint_id == other.endpoint_id
+            && self.organization_id == other.organization_id
+            && self.tenant_id == other.tenant_id
+            && self.credential_ref == other.credential_ref
+            && self.allow_insecure_loopback_http == other.allow_insecure_loopback_http
+            && self.private_ca_pem == other.private_ca_pem
     }
 
     pub fn poll_wait_ms(&self) -> u64 {
@@ -462,7 +487,7 @@ pub fn default_data_dir() -> Option<PathBuf> {
         .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".meshrix-entry")))
 }
 
-fn config_path(data_dir: &Path) -> PathBuf {
+pub(super) fn config_path(data_dir: &Path) -> PathBuf {
     managed_dir(data_dir).join("managed.config.json")
 }
 
@@ -511,10 +536,29 @@ pub fn load_managed_config(data_dir: &Path) -> Result<Option<ManagedConfig>> {
 }
 
 pub fn save_managed_config(data_dir: &Path, config: &ManagedConfig) -> Result<()> {
+    save_config_checked(data_dir, config, false)
+}
+
+pub(super) fn save_config_checked(
+    data_dir: &Path,
+    config: &ManagedConfig,
+    runtime_running: bool,
+) -> Result<()> {
     validate_managed_config(config)?;
+    let existing = load_managed_config(data_dir)?;
+    if runtime_running
+        && !existing
+            .as_ref()
+            .is_some_and(|current| current.configured() && current.same_enrollment(config))
+    {
+        return Err(entry_error(
+            "managed_runtime_busy",
+            "Enrollment and transport settings cannot change while the runtime is running.",
+        ));
+    }
     // A persisted origin, credential reference or bound enrollment cannot
     // be changed in place — another server uses an independent data root.
-    if let Some(existing) = load_managed_config(data_dir)? {
+    if let Some(existing) = existing {
         if (!existing.server_origin.is_empty() && existing.server_origin != config.server_origin)
             || (existing.credential_ref.is_some()
                 && existing.credential_ref != config.credential_ref)
@@ -640,8 +684,16 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
     if config.publication.enabled {
         super::publication::validate_settings(&config.publication).map_err(invalid)?;
     }
+    if config.concurrency.is_some() && config.max_concurrent_tasks.is_some() {
+        return Err(invalid(
+            "set only one of concurrency and maxConcurrentTasks",
+        ));
+    }
     if !(1..=8).contains(&config.concurrency()) {
         return Err(invalid("concurrency must be within 1..=8"));
+    }
+    if !(1..=MAX_OUTPUT_PREVIEW_BYTES).contains(&config.output_preview_bytes()) {
+        return Err(invalid("outputPreviewBytes must be within 1..=65536"));
     }
     if config.poll_wait_ms() > 60_000 {
         return Err(invalid("pollWaitMs must be within 0..=60000"));

@@ -246,7 +246,10 @@ mod gui_cli_tests {
     fn cli_ignores_macos_psn_and_parses_explicit_options() {
         let mut key_bytes = [0u8; 32];
         rand::TryRngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut key_bytes).unwrap();
-        let hex = key_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let hex = key_bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let parsed = parse_cli_args_from(
             [
                 "-psn_0_424242",

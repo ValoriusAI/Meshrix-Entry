@@ -2,8 +2,7 @@
 //! enrollment, capability configuration, durable task visibility and
 //! exclusive runtime ownership. Read-only views never take the owner
 //! lock — a runtime running elsewhere still serves status and task
-//! inspection. Mutations and execution serialize under the same owner
-//! identity.
+//! inspection. Only operational edits may coexist with execution.
 
 use std::path::{Path, PathBuf};
 
@@ -74,11 +73,13 @@ impl ManagedService {
         load_managed_config(&self.data_dir)
     }
 
-    /// Save configuration behind the owner lock — mutation never runs
-    /// beside a live runtime.
+    /// Serialize all writers, but allow operational changes alongside the
+    /// runtime. Registration holds both locks across its read/modify/write.
     pub fn save_config(&self, config: &ManagedConfig) -> Result<()> {
-        let _owner = self.config_lock()?;
-        save_managed_config(&self.data_dir, config)
+        let _writer = self.writer_lock()?;
+        let owner =
+            KernelFileLock::try_acquire(&managed_dir(&self.data_dir), "runtime.owner.lock")?;
+        super::config::save_config_checked(&self.data_dir, config, owner.is_none())
     }
 
     /// Read-only status for UI surfaces — safe while a runtime owns the
@@ -133,7 +134,7 @@ impl ManagedService {
         custody: &dyn CustodyAdapter,
         token: &str,
     ) -> Result<ManagedEnrollReceipt> {
-        let _owner = self.config_lock()?;
+        let _owner = self.registration_lock()?;
         let mut config = self.config()?.ok_or_else(|| {
             entry_error(
                 "managed_not_configured",
@@ -172,7 +173,7 @@ impl ManagedService {
                 "Unexpected enrollment response.",
             )
         };
-        let _owner = self.config_lock()?;
+        let _owner = self.registration_lock()?;
         let mut config = self.config()?.unwrap_or_default();
         if config.server_origin.is_empty() {
             set_server_origin(&mut config, DEFAULT_HOSTED_SERVER_ORIGIN)?;
@@ -248,7 +249,7 @@ impl ManagedService {
         custody: &dyn CustodyAdapter,
         code: &str,
     ) -> Result<ManagedEnrollReceipt> {
-        let _owner = self.config_lock()?;
+        let _owner = self.registration_lock()?;
         let config = self.config()?.ok_or_else(|| {
             entry_error(
                 "managed_login_missing",
@@ -416,19 +417,29 @@ impl ManagedService {
         Ok(response.policy)
     }
 
-    /// Configuration/registration mutation serializes under the same
-    /// runtime owner identity — a held lock refuses mutation rather than
-    /// waiting behind a running service.
-    fn config_lock(&self) -> Result<KernelFileLock> {
+    fn writer_lock(&self) -> Result<KernelFileLock> {
         ensure_managed_root(&self.data_dir)?;
-        KernelFileLock::try_acquire(&managed_dir(&self.data_dir), "runtime.owner.lock")?.ok_or_else(
+        KernelFileLock::try_acquire(&managed_dir(&self.data_dir), "config.writer.lock")?.ok_or_else(
             || {
                 entry_error(
-                    "managed_runtime_busy",
-                    "Another managed runtime already owns this device state.",
+                    "managed_config_busy",
+                    "Another configuration update is in progress.",
                 )
             },
         )
+    }
+
+    pub fn registration_lock(&self) -> Result<(KernelFileLock, KernelFileLock)> {
+        let writer = self.writer_lock()?;
+        let owner =
+            KernelFileLock::try_acquire(&managed_dir(&self.data_dir), "runtime.owner.lock")?
+                .ok_or_else(|| {
+                    entry_error(
+                        "managed_runtime_busy",
+                        "Another managed runtime already owns this device state.",
+                    )
+                })?;
+        Ok((writer, owner))
     }
 }
 

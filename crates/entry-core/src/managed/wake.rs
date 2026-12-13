@@ -124,7 +124,10 @@ fn bypasses_proxy(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
         if ip.is_loopback() {
             return true;
         }
@@ -138,7 +141,9 @@ fn bypasses_proxy(host: &str) -> bool {
         }
         let suffix = entry.strip_prefix('.').unwrap_or(entry);
         if host.len() > suffix.len()
-            && host.to_ascii_lowercase().ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
+            && host
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
         {
             return true;
         }
@@ -284,7 +289,7 @@ fn connect_via_http_proxy(proxy_url: &Url, host: &str, port: u16) -> io::Result<
 }
 
 fn socks5_error(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, message.into())
+    io::Error::other(message.into())
 }
 
 fn connect_via_socks5_proxy(proxy_url: &Url, host: &str, port: u16) -> io::Result<TcpStream> {
@@ -451,10 +456,10 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -502,7 +507,11 @@ fn expected_accept(ws_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(sha1_digest(&input))
 }
 
-fn write_masked_frame(stream: &mut dyn ReadWriteTimeout, opcode: u8, payload: &[u8]) -> io::Result<()> {
+fn write_masked_frame(
+    stream: &mut dyn ReadWriteTimeout,
+    opcode: u8,
+    payload: &[u8],
+) -> io::Result<()> {
     let mut header = Vec::with_capacity(14 + payload.len());
     header.push(0x80 | (opcode & 0x0f));
     if payload.len() < 126 {
@@ -540,7 +549,10 @@ impl BufferedSocket {
             let mut chunk = [0u8; 1024];
             let n = self.stream.read(&mut chunk)?;
             if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "socket closed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "socket closed",
+                ));
             }
             self.buf.extend_from_slice(&chunk[..n]);
         }
@@ -561,15 +573,19 @@ impl BufferedSocket {
         if payload_len == 126 {
             header_len += 2;
             self.fill_at_least(header_len)?;
-            payload_len = u16::from_be_bytes([
-                self.buf[self.pos + 2],
-                self.buf[self.pos + 3],
-            ]) as usize;
+            payload_len =
+                u16::from_be_bytes([self.buf[self.pos + 2], self.buf[self.pos + 3]]) as usize;
         } else if payload_len == 127 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized frame"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized frame",
+            ));
         }
         if payload_len > MAX_FRAME_PAYLOAD {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "frame exceeds cap"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame exceeds cap",
+            ));
         }
         let mask_len = if masked { 4 } else { 0 };
         let total = header_len + mask_len + payload_len;
@@ -587,7 +603,10 @@ impl BufferedSocket {
     }
 }
 
-pub(crate) fn wait_for_wake_blocking(cfg: &WakeConfig, stop: &AtomicBool) -> Result<WakeWaitOutcome> {
+pub(crate) fn wait_for_wake_blocking(
+    cfg: &WakeConfig,
+    stop: &AtomicBool,
+) -> Result<WakeWaitOutcome> {
     if stop.load(Ordering::SeqCst) {
         return Ok(WakeWaitOutcome::Stopped);
     }
@@ -597,12 +616,12 @@ pub(crate) fn wait_for_wake_blocking(cfg: &WakeConfig, stop: &AtomicBool) -> Res
     let parsed = Url::parse(&cfg.origin).map_err(|e| {
         entry_error("managed_origin_invalid", "Invalid managed origin.").caused_by(e)
     })?;
-    let host = parsed.host_str().ok_or_else(|| {
-        entry_error("managed_origin_invalid", "Managed origin has no host.")
-    })?;
-    let port = parsed.port_or_known_default().ok_or_else(|| {
-        entry_error("managed_origin_invalid", "Managed origin has no port.")
-    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| entry_error("managed_origin_invalid", "Managed origin has no host."))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| entry_error("managed_origin_invalid", "Managed origin has no port."))?;
 
     let mut stream: Box<dyn ReadWriteTimeout> = match parsed.scheme() {
         "https" => {
@@ -619,10 +638,15 @@ pub(crate) fn wait_for_wake_blocking(cfg: &WakeConfig, stop: &AtomicBool) -> Res
             let server_name = ServerName::try_from(clean_host).map_err(|e| {
                 entry_error("managed_origin_invalid", "Invalid TLS server name.").caused_by(e)
             })?;
-            let conn = rustls::ClientConnection::new(cfg.tls_config.clone(), server_name).map_err(|e| {
-                entry_error("managed_transport_unavailable", "TLS initialization failed.")
+            let conn = rustls::ClientConnection::new(cfg.tls_config.clone(), server_name).map_err(
+                |e| {
+                    entry_error(
+                        "managed_transport_unavailable",
+                        "TLS initialization failed.",
+                    )
                     .caused_by(e)
-            })?;
+                },
+            )?;
             Box::new(rustls::StreamOwned::new(conn, tcp))
         }
         "http" if cfg.allow_loopback_http => {
@@ -658,18 +682,29 @@ pub(crate) fn wait_for_wake_blocking(cfg: &WakeConfig, stop: &AtomicBool) -> Res
          {DEVICE_CREDENTIAL_HEADER}: {credential}\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).map_err(|e| {
-        entry_error("managed_transport_unavailable", "Failed to send wake upgrade.").caused_by(e)
+        entry_error(
+            "managed_transport_unavailable",
+            "Failed to send wake upgrade.",
+        )
+        .caused_by(e)
     })?;
     stream.flush().map_err(|e| {
-        entry_error("managed_transport_unavailable", "Failed to flush wake upgrade.").caused_by(e)
+        entry_error(
+            "managed_transport_unavailable",
+            "Failed to flush wake upgrade.",
+        )
+        .caused_by(e)
     })?;
 
     let mut raw = Vec::with_capacity(512);
     let header_end = loop {
         let mut chunk = [0u8; 512];
         let n = stream.read(&mut chunk).map_err(|e| {
-            entry_error("managed_transport_unavailable", "Failed reading wake upgrade.")
-                .caused_by(e)
+            entry_error(
+                "managed_transport_unavailable",
+                "Failed reading wake upgrade.",
+            )
+            .caused_by(e)
         })?;
         if n == 0 {
             return Err(entry_error(
@@ -801,7 +836,8 @@ pub(crate) fn wait_for_wake_blocking(cfg: &WakeConfig, stop: &AtomicBool) -> Res
                             ));
                         }
                         if text.contains("\"wake\"") {
-                            let _ = write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes());
+                            let _ =
+                                write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes());
                             return Ok(WakeWaitOutcome::Woken);
                         }
                     }

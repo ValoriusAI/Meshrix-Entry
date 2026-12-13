@@ -1,9 +1,9 @@
 # Meshrix Entry portable Windows artifact
 
-Version: `{{version}}`  
-Component: `{{component}}`  
-Architecture: `{{arch}}`  
-Rust target: `{{rustTarget}}` (`{{libc}}`)  
+Version: `{{version}}`\
+Component: `{{component}}`\
+Architecture: `{{arch}}`\
+Rust target: `{{rustTarget}}` (`{{libc}}`)\
 Build source qualification: `{{buildSource}}`
 
 Extract the archive into a directory you can write to, then launch the PE

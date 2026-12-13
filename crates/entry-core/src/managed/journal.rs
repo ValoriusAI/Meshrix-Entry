@@ -299,7 +299,10 @@ pub fn accept(data_dir: &Path, assignment: &ManagedTaskAssignment) -> Result<Man
     with_journal_lock(data_dir, || accept_inner(data_dir, assignment))
 }
 
-fn accept_inner(data_dir: &Path, assignment: &ManagedTaskAssignment) -> Result<ManagedJournalRecord> {
+fn accept_inner(
+    data_dir: &Path,
+    assignment: &ManagedTaskAssignment,
+) -> Result<ManagedJournalRecord> {
     {
         if let Some(existing) = load_assignment(data_dir, assignment)? {
             return Ok(existing);
@@ -475,10 +478,14 @@ pub fn mark_launched(data_dir: &Path, task_id: &str) -> Result<ManagedJournalRec
                 "The managed task journal record does not exist.",
             )
         })?;
-        if record.state == "accepted" {
-            record.state = "launched".to_string();
-            write_record(data_dir, &record)?;
+        if record.state != "accepted" || record.outcome.is_some() || record.upload_complete {
+            return Err(entry_error(
+                "managed_journal_conflict",
+                "The managed task is no longer awaiting launch.",
+            ));
         }
+        record.state = "launched".to_string();
+        write_record(data_dir, &record)?;
         Ok(record)
     })
 }
@@ -770,8 +777,7 @@ pub fn pending_uploads(data_dir: &Path) -> Result<Vec<ManagedJournalRecord>> {
     Ok(all_records(data_dir)?
         .into_iter()
         .filter(|record| {
-            record.state == "resolved"
-                || (record.state == "quarantined" && !record.upload_complete)
+            record.state == "resolved" || (record.state == "quarantined" && !record.upload_complete)
         })
         .collect())
 }

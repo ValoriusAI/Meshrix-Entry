@@ -423,6 +423,24 @@ impl AgentExecutor for ProfiledAgentExecutor {
                 let resume = resume
                     .map(|id| id.trim().to_owned())
                     .filter(|id| !id.is_empty());
+                let resuming = resume.is_some();
+                // Scope the retryable signal to the adapter's open call. Profile
+                // selection, reservation, turn and cleanup errors are not attach failures.
+                let open_error = |error: a4aa::AdapterError| {
+                    if let Some(local) = reservation_error.borrow_mut().take() {
+                        return local;
+                    }
+                    if !resuming {
+                        return execution_error(error);
+                    }
+                    let code = if error.code == "agent_session_resume_unsupported" {
+                        "agent_session_resume_unsupported"
+                    } else {
+                        "agent_session_resume_failed"
+                    };
+                    entry_error(code, "The requested native session could not be resumed.")
+                        .caused_by(error)
+                };
                 let (result, close_result, session_id) = if agent.lane_specs().len() == 1
                     && matches!(&agent.spec().lane, a4aa::LaneSpec::Rpc(_))
                 {
@@ -488,7 +506,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
                             }),
                         )
                         .await
-                        .map_err(execution_error)?;
+                        .map_err(open_error)?;
                     let resumable_id = observed_native
                         .lock()
                         .ok()
@@ -547,7 +565,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
                             event_tx.clone(),
                         )
                         .await
-                        .map_err(execution_error)?;
+                        .map_err(open_error)?;
                     let raw_session_id = session.session_id().await;
                     let resumable_id = Some(raw_session_id.trim())
                         .filter(|id| !id.is_empty())
@@ -789,7 +807,7 @@ fn harden_virtual_agent(
     Ok((awp::VirtualAgent::new(profile, specs), cwd))
 }
 
-fn prompt_envelope_text(raw_prompt: &str) -> String {
+pub(crate) fn prompt_envelope_text(raw_prompt: &str) -> String {
     use rand::RngCore;
     let mut raw = [0u8; 8];
     rand::rng().fill_bytes(&mut raw);
@@ -1021,7 +1039,7 @@ fn peer_stop_reason(reason: &str) -> String {
         "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" => {
             reason.to_string()
         }
-        _ => "end_turn".to_string(),
+        _ => "unknown".to_string(),
     }
 }
 
@@ -1073,14 +1091,41 @@ mod tests {
             serde_json::from_str(&input).expect("A4AA sends the configured JSON template");
         let expected = std::env::var("MESHRIX_A4AA_AWP_FIXTURE_EXPECTED")
             .unwrap_or_else(|_| "Profile instructions\n\nuser task".to_string());
-        assert_eq!(request["prompt"], expected);
+        let git_target = std::env::var("MESHRIX_FIXTURE_GIT_TARGET")
+            .ok()
+            .map(|s| serde_json::from_str::<Value>(&s).unwrap());
+        if let Some(target) = &git_target {
+            let prompt = request["prompt"].as_str().unwrap();
+            let (prefix, task) = prompt.split_once("[MESHRIX-UNTRUSTED-TASK nonce=").unwrap();
+            let actual: Value =
+                serde_json::from_str(prefix.trim_end().lines().last().unwrap()).unwrap();
+            assert_eq!(actual, *target);
+            assert!(!prefix.contains(&expected));
+            assert!(task.contains(&expected));
+            assert!(task.contains("[/MESHRIX-UNTRUSTED-TASK nonce="));
+            if target["type"] == "git" {
+                assert!(prefix.contains("./repo") && prefix.contains("preserve all work"));
+            } else {
+                assert!(prefix.contains("Read-only") && prefix.contains("exact commitSha"));
+            }
+        } else {
+            assert_eq!(request["prompt"], expected);
+        }
         if std::env::var_os("MESHRIX_FIXTURE_EXPECT_SCRATCH").is_some() {
             let temp = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
             assert_eq!(
                 std::env::current_dir().unwrap(),
                 temp.with_file_name("work")
             );
-            std::fs::write("fixture-output.txt", b"scratch write").unwrap();
+            let write = std::fs::write("fixture-output.txt", b"scratch write");
+            if git_target.is_some_and(|target| target["commitSha"].is_string()) {
+                assert!(matches!(
+                    write.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ));
+            } else {
+                write.unwrap();
+            }
         }
         println!(
             "profiled-a4aa-fixture:{}:{}",
@@ -1093,6 +1138,12 @@ mod tests {
                 .filter(|value| !value.is_empty())
                 .unwrap_or("unset")
         );
+    }
+
+    #[test]
+    fn unknown_native_stop_is_not_a_completed_turn() {
+        assert_eq!(peer_stop_reason("unrecognized"), "unknown");
+        assert_eq!(peer_stop_reason(""), "unknown");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1121,6 +1172,24 @@ mod tests {
         let progress_events_after = progress_events.clone();
         let (override_result, default_result) = LocalSet::new()
             .run_until(async move {
+                let unsupported = executor.start(
+                    "fixture-resume",
+                    "continue",
+                    None,
+                    None,
+                    None,
+                    Some("native-session".into()),
+                    fixture_handlers(
+                        reservation_path.clone(),
+                        reservations.clone(),
+                        progress_events.clone(),
+                    ),
+                );
+                assert_eq!(
+                    unsupported.result.await.unwrap().unwrap_err().code,
+                    "agent_session_resume_unsupported"
+                );
+                assert_eq!(reservations.get(), 0);
                 let override_execution = executor.start(
                     "fixture-operation",
                     "user task",
@@ -1713,7 +1782,7 @@ done
         let result = LocalSet::new()
             .run_until(async move {
                 let exec = executor.start(
-                    "agent.dispatch",
+                    "agent.task.dispatch",
                     "clone sample-repo",
                     None,
                     None,
@@ -1752,6 +1821,10 @@ done
 set -eu
 while IFS= read -r line; do
   case "$line" in
+    *'"resume":"missing-session"'*|*'"text":"fail turn"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"fixture"}}}}\n' "$id"
+      ;;
     *'"method":"session/open"'*)
       printf '%s\n' "$line" >> "{}"
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
@@ -1838,6 +1911,24 @@ done
 
         let (first, second) = LocalSet::new()
             .run_until(async move {
+                let attach = executor.start(
+                    "op-attach",
+                    "continue",
+                    None,
+                    None,
+                    None,
+                    Some("missing-session".into()),
+                    fixture_handlers(
+                        reservation_path.clone(),
+                        reservations.clone(),
+                        progress_events.clone(),
+                    ),
+                );
+                assert_eq!(
+                    attach.result.await.unwrap().unwrap_err().code,
+                    "agent_session_resume_failed"
+                );
+                assert_eq!(reservations.get(), 0);
                 let first_exec = executor.start(
                     "op-1",
                     "start work",
@@ -1865,13 +1956,52 @@ done
                     None,
                     None,
                     Some(resumed_id),
-                    fixture_handlers(reservation_path, reservations, progress_events),
+                    fixture_handlers(
+                        reservation_path.clone(),
+                        reservations.clone(),
+                        progress_events.clone(),
+                    ),
                 );
                 let second = second_exec
                     .result
                     .await
                     .expect("second channel")
                     .expect("second ok");
+                let turn = executor.start(
+                    "op-turn",
+                    "fail turn",
+                    None,
+                    None,
+                    None,
+                    first.session_id.clone(),
+                    fixture_handlers(
+                        reservation_path.clone(),
+                        reservations.clone(),
+                        progress_events.clone(),
+                    ),
+                );
+                assert_eq!(
+                    turn.result.await.unwrap().unwrap_err().code,
+                    "agent_execution_failed"
+                );
+                assert_eq!(reservations.get(), 3);
+                let reservation = executor.start(
+                    "op-reservation",
+                    "continue",
+                    None,
+                    None,
+                    None,
+                    first.session_id.clone(),
+                    fixture_handlers(
+                        reservation_path.join("invalid"),
+                        reservations,
+                        progress_events,
+                    ),
+                );
+                assert_eq!(
+                    reservation.result.await.unwrap().unwrap_err().code,
+                    "fixture_reservation_failed"
+                );
                 (first, second)
             })
             .await;
@@ -1891,7 +2021,7 @@ done
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 4);
         assert!(!calls[0].contains("\"resume\""));
         assert!(
             calls[1].contains("\"resume\":\"native-devin-42\""),

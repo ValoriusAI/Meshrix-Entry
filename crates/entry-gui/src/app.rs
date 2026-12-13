@@ -158,7 +158,7 @@ impl WorkspaceInputs {
             prof_perm: TextInput::new(cx, "", "可选代理权限预设", true, false),
             prof_instructions: TextInput::new(cx, "", "可选固定附加指令", false, false),
 
-            cap_id: TextInput::new(cx, "", "例如 agent.codex", true, false),
+            cap_id: TextInput::new(cx, "", "例如 agent.task.dispatch", true, false),
             cap_label: TextInput::new(cx, "", "例如 Codex 研发代理", false, false),
 
             secret_ref: TextInput::new(cx, "", "例如 openai.api_key", true, false),
@@ -184,11 +184,17 @@ impl WorkspaceInputs {
             private_ca_path: TextInput::new(cx, "", "/optional/path/to/ca.pem", true, false),
             completion_code: TextInput::new(cx, "", "XXXX-XXXX", true, true),
             login_org: TextInput::new(cx, "", "org_…", true, false),
-            login_cap: TextInput::new(cx, "", "例如 org.example.review", true, false),
+            login_cap: TextInput::new(cx, "", "例如 agent.task.review", true, false),
             login_label: TextInput::new(cx, "", "此设备的显示名称", false, false),
             enroll_token: TextInput::new(cx, "", "met_...", true, true),
 
-            key_id: TextInput::new(cx, "", "例如 org.signing.2026", true, false),
+            key_id: TextInput::new(
+                cx,
+                "",
+                "例如 agent.task.signer:0123456789abcdef",
+                true,
+                false,
+            ),
             key_pub: TextInput::new(cx, "", "Base64URL 或 64 位 Hex 公钥", true, false),
             key_label: TextInput::new(cx, "", "例如 组织生产签名密钥", false, false),
 

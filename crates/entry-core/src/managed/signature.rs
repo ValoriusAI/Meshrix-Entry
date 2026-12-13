@@ -220,6 +220,8 @@ fn write_canonical_json(value: &Value, out: &mut String) {
 /// authorized to launch. Organization policy participates only when the local
 /// operator explicitly accepts it as advisory input.
 ///
+/// Canonical Agent tasks always require a trusted signature over all six
+/// claims, even if local policy permits unsigned custom capabilities.
 /// With advisory org policy enabled, fails closed when no authenticated
 /// organization signature policy has been synced yet unless the device
 /// explicitly opted into local unsigned-dev mode or the task carries a valid
@@ -253,8 +255,12 @@ pub fn verify_assignment_signature(
             },
         }
     };
-    let must_verify =
-        local_security.require_signature || capability_requires_signature || org_requires;
+    let agent_task = assignment.capability_id == "agent.task.dispatch"
+        || super::schema::is_evaluator_capability(&assignment.capability_id);
+    let must_verify = agent_task
+        || local_security.require_signature
+        || capability_requires_signature
+        || org_requires;
     let unsynced_blocks_unsigned = policy_missing && !local_security.allow_unsigned_without_policy;
 
     let trusted_keys = collect_trusted_keys(org_policy, local_security)?;
@@ -307,7 +313,7 @@ pub fn verify_assignment_signature(
         }
         // Even with no configured key table yet, validate payload binding so a
         // mismatched envelope never passes structural inspection.
-        validate_payload_claims(&sig.payload, assignment)?;
+        validate_legacy_payload_claims(&sig.payload, assignment)?;
         return Ok(SignatureVerificationStatus::UnsignedAllowed);
     };
 
@@ -320,10 +326,16 @@ pub fn verify_assignment_signature(
     })?;
 
     let canonical_bytes = canonical_json_bytes(&sig.payload);
-    let exact_bytes = serde_json::to_vec(&sig.payload).unwrap_or_default();
-    let verified = verifying_key.verify(&canonical_bytes, &signature).is_ok()
-        || (exact_bytes != canonical_bytes
-            && verifying_key.verify(&exact_bytes, &signature).is_ok());
+    let verified = if agent_task {
+        verifying_key
+            .verify_strict(&canonical_bytes, &signature)
+            .is_ok()
+    } else {
+        verifying_key.verify(&canonical_bytes, &signature).is_ok() || {
+            let exact_bytes = serde_json::to_vec(&sig.payload).unwrap_or_default();
+            exact_bytes != canonical_bytes && verifying_key.verify(&exact_bytes, &signature).is_ok()
+        }
+    };
 
     if !verified {
         return Err(entry_error(
@@ -332,7 +344,16 @@ pub fn verify_assignment_signature(
         ));
     }
 
-    validate_payload_claims(&sig.payload, assignment)?;
+    if agent_task {
+        if sig.payload != agent_task_payload(assignment) {
+            return Err(entry_error(
+                "managed_signature_invalid",
+                "Signed Agent task payload must match the six canonical assignment claims.",
+            ));
+        }
+    } else {
+        validate_legacy_payload_claims(&sig.payload, assignment)?;
+    }
 
     Ok(SignatureVerificationStatus::Verified {
         key_id: sig.key_id.clone(),
@@ -424,7 +445,21 @@ fn validate_signature_envelope(sig: &ManagedSignature) -> Result<()> {
     Ok(())
 }
 
-fn validate_payload_claims(payload: &Value, assignment: &ManagedTaskAssignment) -> Result<()> {
+pub(super) fn agent_task_payload(assignment: &ManagedTaskAssignment) -> Value {
+    serde_json::json!({
+        "taskId": assignment.task_id,
+        "organizationId": assignment.organization_id,
+        "endpointId": assignment.endpoint_id,
+        "capabilityId": assignment.capability_id,
+        "workspaceId": assignment.workspace_id.as_deref().unwrap_or_default(),
+        "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input))),
+    })
+}
+
+fn validate_legacy_payload_claims(
+    payload: &Value,
+    assignment: &ManagedTaskAssignment,
+) -> Result<()> {
     let obj = payload.as_object().ok_or_else(|| {
         entry_error(
             "managed_signature_invalid",
@@ -628,24 +663,278 @@ fn collect_trusted_keys(
 mod tests {
     use super::*;
     use crate::b64::b64u_encode;
+    use crate::managed::tests::{agent_signer_key, fixture_signature, work_context, SIGNER_KEY_ID};
     use crate::managed::wire::MANAGED_ENDPOINT_PROTOCOL;
     use ed25519_dalek::{Signer, SigningKey};
     use rand::TryRngCore;
     use serde_json::json;
 
-    fn sample_assignment(sig: Option<ManagedSignature>) -> ManagedTaskAssignment {
+    fn sample_assignment(capability: &str) -> ManagedTaskAssignment {
         ManagedTaskAssignment {
             protocol: MANAGED_ENDPOINT_PROTOCOL.to_string(),
             task_id: "task_sig_01".to_string(),
             endpoint_id: "end_01".to_string(),
             organization_id: "org_01".to_string(),
-            capability_id: "agent.codex".to_string(),
+            capability_id: capability.to_string(),
             capability_revision: 2,
             workspace_id: Some("repo.main".to_string()),
-            input: json!({ "prompt": "run cargo check" }),
+            input: json!({
+                "prompt": "Continue work.",
+                "workContext": work_context(),
+                "resume": "native-session-1",
+            }),
             lease_id: "lease_00000001".to_string(),
             lease_seq: 1,
-            signature: sig,
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn signed_dispatch_work_context_ed25519_golden_vector() {
+        const PUBLIC_KEY_HEX: &str =
+            "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+        const KEY_ID: &str = "agent.task.signer:65b60673d6ed884b";
+        const TASK_ID: &str =
+            "mtask_bdeb05c82ea99332f321d32490ea0ee81af6c7fa3494a63fa5cf1246958459b1";
+        const INPUT_DIGEST: &str = "t0Pr9KIybdKw26uCeiJ4QS8GnY4LxSC4KDL7jiWbW4o";
+        let seed = std::array::from_fn(|i| (i + 1) as u8);
+        let signer = SigningKey::from_bytes(&seed);
+        assert_eq!(
+            signer.verifying_key(),
+            parse_verifying_key(PUBLIC_KEY_HEX).unwrap()
+        );
+        let input = json!({
+            "prompt": "修复跨仓恢复与验证闭环 <check>&\u{2028}line\u{2029}sep",
+            "resume": "sess_orig_conversation_42",
+            "workContext": {
+                "schemaVersion": 1,
+                "bindingId": "bind:proj-alpha:batch-7",
+                "generation": 3,
+                "resource": {
+                    "type": "git",
+                    "url": "https://example.invalid/org/repo.git",
+                    "branch": "feature/kanban-loop",
+                    "baseCommit": "0123456789abcdef0123456789abcdef01234567"
+                },
+                "workIds": ["TASK-101", "TASK-102"]
+            }
+        });
+        crate::managed::schema::validate_agent_input_for("agent.task.dispatch", &input).unwrap();
+        assert_eq!(
+            b64u_encode(&Sha256::digest(canonical_json_bytes(&input))),
+            INPUT_DIGEST
+        );
+        assert_eq!(
+            b64u_encode(parse_verifying_key(PUBLIC_KEY_HEX).unwrap().as_bytes()),
+            "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ"
+        );
+        let assignment = ManagedTaskAssignment {
+            protocol: MANAGED_ENDPOINT_PROTOCOL.to_owned(),
+            task_id: TASK_ID.to_owned(),
+            organization_id: "org_fixture_kanban".to_owned(),
+            endpoint_id: "ep_fixture_worker".to_owned(),
+            workspace_id: Some("ws_fixture_repo".to_owned()),
+            capability_id: "agent.task.dispatch".to_owned(),
+            capability_revision: 1,
+            lease_id: "lease_fixture".to_owned(),
+            lease_seq: 1,
+            input,
+            signature: Some(ManagedSignature {
+                algorithm: "ed25519".to_owned(),
+                key_id: KEY_ID.to_owned(),
+                payload: json!({
+                    "capabilityId": "agent.task.dispatch",
+                    "endpointId": "ep_fixture_worker",
+                    "inputDigest": INPUT_DIGEST,
+                    "organizationId": "org_fixture_kanban",
+                    "taskId": TASK_ID,
+                    "workspaceId": "ws_fixture_repo"
+                }),
+                signature: "JzfQoUY0uIe0F-lo7X3o4IzNK8Wxml3ZKGusuIg2FvxVCpgKVr--PM5pJ7WwNxmoXEcj_WMIp_uQxURquevfDQ".to_owned(),
+            }),
+        };
+        let signature = assignment.signature.as_ref().unwrap();
+        assert_eq!(signature.payload, agent_task_payload(&assignment));
+        assert_eq!(signature.payload.as_object().unwrap().len(), 6);
+        assert_eq!(
+            b64u_encode(
+                &signer
+                    .sign(&canonical_json_bytes(&signature.payload))
+                    .to_bytes()
+            ),
+            signature.signature
+        );
+        let security = ManagedSecuritySettings {
+            require_signature: true,
+            trusted_keys: vec![TrustedSigningKey {
+                key_id: KEY_ID.to_owned(),
+                public_key: PUBLIC_KEY_HEX.to_owned(),
+                label: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_assignment_signature(
+                &assignment,
+                &PolicyCacheState::Missing,
+                &security,
+                true,
+                true
+            )
+            .unwrap(),
+            SignatureVerificationStatus::Verified {
+                key_id: KEY_ID.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn canonical_agent_tasks_require_exact_trusted_claims_even_under_optional_policy() {
+        let security = ManagedSecuritySettings {
+            trusted_keys: vec![agent_signer_key()],
+            allow_unsigned_without_policy: true,
+            ..Default::default()
+        };
+        let verify = |task: &ManagedTaskAssignment| {
+            verify_assignment_signature(task, &PolicyCacheState::Missing, &security, false, false)
+        };
+        for capability in [
+            "agent.task.dispatch",
+            "agent.task.verify",
+            "agent.task.review",
+        ] {
+            let mut task = sample_assignment(capability);
+            task.workspace_id = None;
+            if capability != "agent.task.dispatch" {
+                task.input = json!({"prompt": "Review"});
+            }
+            assert_eq!(
+                verify(&task).unwrap_err().code,
+                "managed_signature_required"
+            );
+            let claims = json!({
+                "taskId": task.task_id,
+                "organizationId": task.organization_id,
+                "endpointId": task.endpoint_id,
+                "capabilityId": capability,
+                "workspaceId": "",
+                "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&task.input))),
+            });
+            task.signature = Some(fixture_signature(claims.clone()));
+            assert_eq!(
+                verify(&task).unwrap(),
+                SignatureVerificationStatus::Verified {
+                    key_id: SIGNER_KEY_ID.to_string()
+                }
+            );
+            assert_eq!(
+                verify_assignment_signature(
+                    &task,
+                    &PolicyCacheState::Missing,
+                    &ManagedSecuritySettings::default(),
+                    false,
+                    false
+                )
+                .unwrap_err()
+                .code,
+                "managed_signature_untrusted"
+            );
+
+            // Re-sign each malformed payload so a cryptographic mismatch cannot mask a claim bug.
+            let reject = |payload: Value| {
+                let mut invalid = task.clone();
+                invalid.signature = Some(fixture_signature(payload.clone()));
+                assert_eq!(
+                    verify(&invalid).unwrap_err().code,
+                    "managed_signature_invalid",
+                    "{capability}: {payload}"
+                );
+            };
+            for key in claims.as_object().unwrap().keys() {
+                let mut missing = claims.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                reject(missing);
+                let mut wrong = claims.clone();
+                wrong[key] = json!("other");
+                reject(wrong);
+            }
+            for (key, value) in [
+                ("workspaceId", Value::Null),
+                ("endpointId", json!("")),
+                ("organizationId", json!(42)),
+                ("capabilityRevision", json!(task.capability_revision)),
+                ("unexpected", json!("extra")),
+            ] {
+                let mut changed = claims.clone();
+                changed[key] = value;
+                reject(changed);
+            }
+            let mut raw = claims;
+            raw.as_object_mut().unwrap().remove("inputDigest");
+            raw["input"] = task.input.clone();
+            reject(raw);
+        }
+    }
+
+    #[test]
+    fn publication_only_commit_is_bound_by_the_dispatch_input_digest() {
+        let security = ManagedSecuritySettings {
+            trusted_keys: vec![agent_signer_key()],
+            allow_unsigned_without_policy: true,
+            ..Default::default()
+        };
+        let verify = |task: &ManagedTaskAssignment| {
+            verify_assignment_signature(task, &PolicyCacheState::Missing, &security, false, false)
+        };
+        let mut task = sample_assignment("agent.task.dispatch");
+        task.workspace_id = None;
+        task.input.as_object_mut().unwrap().remove("resume");
+        task.signature = Some(fixture_signature(agent_task_payload(&task)));
+        task.input["publicationOnlyCommit"] = json!("a".repeat(40));
+        assert_eq!(verify(&task).unwrap_err().code, "managed_signature_invalid");
+        task.signature = Some(fixture_signature(agent_task_payload(&task)));
+        verify(&task).unwrap();
+        task.input["publicationOnlyCommit"] = json!("b".repeat(40));
+        assert_eq!(verify(&task).unwrap_err().code, "managed_signature_invalid");
+        task.input
+            .as_object_mut()
+            .unwrap()
+            .remove("publicationOnlyCommit");
+        assert_eq!(verify(&task).unwrap_err().code, "managed_signature_invalid");
+    }
+
+    #[test]
+    fn legacy_capabilities_still_accept_raw_input_and_optional_scope_claims() {
+        let mut task = sample_assignment("custom.agent");
+        task.workspace_id = None;
+        let security = ManagedSecuritySettings {
+            trusted_keys: vec![agent_signer_key()],
+            require_signature: true,
+            ..Default::default()
+        };
+        for payload in [
+            json!({"taskId": task.task_id, "capabilityId": task.capability_id, "input": task.input}),
+            json!({
+                "taskId": task.task_id,
+                "capabilityId": task.capability_id,
+                "capabilityRevision": task.capability_revision,
+                "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&task.input))),
+            }),
+        ] {
+            task.signature = Some(fixture_signature(payload));
+            assert_eq!(
+                verify_assignment_signature(
+                    &task,
+                    &PolicyCacheState::Missing,
+                    &security,
+                    false,
+                    true
+                )
+                .unwrap(),
+                SignatureVerificationStatus::Verified {
+                    key_id: SIGNER_KEY_ID.to_string()
+                }
+            );
         }
     }
 
@@ -656,90 +945,81 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&seed);
         let pub_b64 = b64u_encode(signing_key.verifying_key().as_bytes());
 
+        let mut assignment = sample_assignment("agent.task.dispatch");
         let payload = json!({
             "taskId": "task_sig_01",
             "organizationId": "org_01",
             "endpointId": "end_01",
-            "capabilityId": "agent.codex",
-            "capabilityRevision": 2,
+            "capabilityId": "agent.task.dispatch",
             "workspaceId": "repo.main",
-            "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&json!({ "prompt": "run cargo check" })))),
+            "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input))),
         });
         let sig_bytes = signing_key.sign(&canonical_json_bytes(&payload));
-        let sig = ManagedSignature {
+        assignment.signature = Some(ManagedSignature {
             algorithm: "ed25519".to_string(),
-            key_id: "org.key.1".to_string(),
+            key_id: SIGNER_KEY_ID.to_string(),
             payload,
             signature: b64u_encode(&sig_bytes.to_bytes()),
-        };
+        });
 
         let policy = PolicyCacheState::Present(Some(json!({
             "mode": "required",
-            "trustedKeys": [{ "keyId": "org.key.1", "publicKey": pub_b64 }]
+            "trustedKeys": [{ "keyId": SIGNER_KEY_ID, "publicKey": pub_b64 }]
         })));
         let advisory_security = ManagedSecuritySettings {
             accept_advisory_org_policy: true,
             ..Default::default()
         };
-        let assignment = sample_assignment(Some(sig));
-        let status = verify_assignment_signature(
-            &assignment,
-            &policy,
-            &advisory_security,
-            false,
-            true,
-        )
-        .unwrap();
+        let status =
+            verify_assignment_signature(&assignment, &policy, &advisory_security, false, true)
+                .unwrap();
         assert_eq!(
             status,
             SignatureVerificationStatus::Verified {
-                key_id: "org.key.1".to_string()
+                key_id: SIGNER_KEY_ID.to_string()
             }
         );
 
-        // Tamper with input: must fail closed.
-        let mut tampered = assignment.clone();
-        tampered.input = json!({ "prompt": "rm -rf ." });
-        let err = verify_assignment_signature(
-            &tampered,
-            &policy,
-            &advisory_security,
-            false,
-            true,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "managed_signature_invalid");
+        for (pointer, value) in [
+            ("/prompt", json!("Different prompt.")),
+            ("/resume", json!("native-session-2")),
+            ("/workContext/generation", json!(2)),
+            ("/workContext/resource/branch", json!("feature/other")),
+            ("/workContext/workIds/0", json!("other")),
+        ] {
+            let mut tampered = assignment.clone();
+            *tampered.input.pointer_mut(pointer).unwrap() = value;
+            let err =
+                verify_assignment_signature(&tampered, &policy, &advisory_security, false, true)
+                    .unwrap_err();
+            assert_eq!(err.code, "managed_signature_invalid");
+        }
+        let mut unbound = assignment.clone();
+        unbound.workspace_id = None;
+        assert!(
+            verify_assignment_signature(&unbound, &policy, &advisory_security, false, true)
+                .is_err()
+        );
 
         // Tamper with the admitted task identity: must fail closed.
         let mut wrong_task = assignment.clone();
         wrong_task.task_id = "task_other".to_string();
-        let err = verify_assignment_signature(
-            &wrong_task,
-            &policy,
-            &advisory_security,
-            false,
-            true,
-        )
-        .unwrap_err();
+        let err =
+            verify_assignment_signature(&wrong_task, &policy, &advisory_security, false, true)
+                .unwrap_err();
         assert_eq!(err.code, "managed_signature_invalid");
 
         // Missing signature under required policy: must fail closed.
-        let unsigned = sample_assignment(None);
-        let err = verify_assignment_signature(
-            &unsigned,
-            &policy,
-            &advisory_security,
-            false,
-            true,
-        )
-        .unwrap_err();
+        let unsigned = sample_assignment("agent.task.dispatch");
+        let err = verify_assignment_signature(&unsigned, &policy, &advisory_security, false, true)
+            .unwrap_err();
         assert_eq!(err.code, "managed_signature_required");
     }
 
     #[test]
     fn missing_policy_cache_fails_closed_while_persisted_optional_allows_unsigned() {
         let dir = tempfile::tempdir().unwrap();
-        let unsigned = sample_assignment(None);
+        let unsigned = sample_assignment("custom.agent");
 
         // Fresh device with no persisted policy file reports Missing and
         // refuses unsigned work by default.
@@ -749,14 +1029,8 @@ mod tests {
             accept_advisory_org_policy: true,
             ..Default::default()
         };
-        let err = verify_assignment_signature(
-            &unsigned,
-            &state,
-            &advisory_security,
-            false,
-            true,
-        )
-        .unwrap_err();
+        let err = verify_assignment_signature(&unsigned, &state, &advisory_security, false, true)
+            .unwrap_err();
         assert_eq!(err.code, "managed_signature_policy_unsynced");
 
         // Explicit local unsigned-dev opt-in permits unsigned work when unsynced,
@@ -789,14 +1063,8 @@ mod tests {
         let persisted = load_signature_policy_state(dir.path()).unwrap();
         assert_eq!(persisted, PolicyCacheState::Present(Some(optional_doc)));
         assert_eq!(
-            verify_assignment_signature(
-                &unsigned,
-                &persisted,
-                &advisory_security,
-                false,
-                true,
-            )
-            .unwrap(),
+            verify_assignment_signature(&unsigned, &persisted, &advisory_security, false, true,)
+                .unwrap(),
             SignatureVerificationStatus::UnsignedAllowed
         );
 
@@ -820,22 +1088,16 @@ mod tests {
         // Unrecognized enforcement mode fails closed instead of falling back to optional.
         let unknown_mode = PolicyCacheState::Present(Some(json!({ "mode": "hardware-only" })));
         assert_eq!(
-            verify_assignment_signature(
-                &unsigned,
-                &unknown_mode,
-                &advisory_security,
-                false,
-                true,
-            )
-            .unwrap_err()
-            .code,
+            verify_assignment_signature(&unsigned, &unknown_mode, &advisory_security, false, true,)
+                .unwrap_err()
+                .code,
             "managed_signature_required"
         );
     }
 
     #[test]
     fn local_sovereignty_ignores_cloud_policy_and_cloud_cannot_weaken_local_requirement() {
-        let unsigned = sample_assignment(None);
+        let unsigned = sample_assignment("custom.agent");
         let cloud_required = PolicyCacheState::Present(Some(json!({
             "mode": "required",
             "trustedKeys": []
@@ -870,5 +1132,4 @@ mod tests {
             "managed_signature_required"
         );
     }
-
 }

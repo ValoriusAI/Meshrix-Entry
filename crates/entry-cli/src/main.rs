@@ -128,12 +128,12 @@ mod managed_ops {
     use anyhow::{bail, Context};
     use serde_json::{json, Value};
 
-    use meshrix_entry_core::custody::lock::KernelFileLock;
     use meshrix_entry_core::managed::config::{
         device_credential, load_managed_config, managed_dir, save_managed_config,
         select_managed_custody, set_server_origin, ManagedConfig,
     };
     use meshrix_entry_core::managed::runtime::{published_capabilities, ManagedRuntime};
+    use meshrix_entry_core::managed::service::ManagedService;
     use meshrix_entry_core::managed::transport::ManagedTransport;
 
     use super::ManagedCommand;
@@ -216,13 +216,7 @@ mod managed_ops {
                 // Configuration/registration mutation serializes under the
                 // same runtime owner identity — a held lock refuses
                 // mutation rather than waiting behind a running service.
-                let _owner =
-                    KernelFileLock::try_acquire(&managed_dir(data_dir), "runtime.owner.lock")?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "managed_runtime_busy: a managed runtime owns this device state"
-                            )
-                        })?;
+                let _owner = ManagedService::open(data_dir.to_path_buf()).registration_lock()?;
                 let mut config = load_managed_config(data_dir)?.unwrap_or_default();
                 config.allow_insecure_loopback_http = *allow_loopback_http;
                 // An existing configured origin cannot be changed in place.
@@ -245,7 +239,6 @@ mod managed_ops {
                 capability,
                 label,
             } => {
-                use meshrix_entry_core::managed::service::ManagedService;
                 let service = ManagedService::open(data_dir.to_path_buf());
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
                 let result = service.login(custody.as_ref(),organization,capability,label,|prompt| {
@@ -277,13 +270,7 @@ mod managed_ops {
                 Ok(())
             }
             ManagedCommand::Enroll => {
-                let _owner =
-                    KernelFileLock::try_acquire(&managed_dir(data_dir), "runtime.owner.lock")?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "managed_runtime_busy: a managed runtime owns this device state"
-                            )
-                        })?;
+                let _owner = ManagedService::open(data_dir.to_path_buf()).registration_lock()?;
                 let mut config = load_managed_config(data_dir)?
                     .context("run `managed init --origin <https://...>` first")?;
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
@@ -380,12 +367,26 @@ mod managed_ops {
                     ManagedRuntime::new(data_dir, config, &credential)?
                 }
                 .with_agent_directory(registry);
+                #[cfg(unix)]
+                let reload = {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut hangup = signal(SignalKind::hangup())?;
+                    let control = runtime.control_handle();
+                    tokio::spawn(async move {
+                        while hangup.recv().await.is_some() {
+                            control.reload_config();
+                        }
+                    })
+                };
                 let stop = runtime.stop_handle();
                 tokio::spawn(async move {
                     let _ = tokio::signal::ctrl_c().await;
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 });
-                runtime.run().await?;
+                let result = runtime.run().await;
+                #[cfg(unix)]
+                reload.abort();
+                result?;
                 Ok(())
             }
         }

@@ -22,7 +22,7 @@ use meshrix_entry_core::managed::config::{
     ExecutionSecurityPolicy, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig,
     ManagedWorkspaceSpec,
 };
-use meshrix_entry_core::managed::journal::{self, ManagedJournalRecord};
+use meshrix_entry_core::managed::journal::ManagedJournalRecord;
 use meshrix_entry_core::managed::runtime::{
     LivePermissionRequest, ManagedOutputChunk, ManagedOutputStream, ManagedRuntimeControl,
     ManagedRuntimeEvent,
@@ -473,45 +473,18 @@ fn start_runtime_slot(
     })
 }
 
-/// Safely apply a `ManagedConfig` mutation:
-/// - When no GUI runtime is running, saves directly under `runtime.owner.lock`.
-/// - When THIS GUI owns an idle runtime (0 live tasks, 0 pending uploads),
-///   cleanly cycles the runtime around the atomic save so `publish_catalog`
-///   updates the Meshrix server immediately without requiring manual stop/start.
-/// - When live tasks or pending uploads exist, refuses without interrupting
-///   paid/in-flight work.
-async fn mutate_managed_config(
+fn mutate_managed_config(
     service: &ManagedService,
-    custody: &dyn CustodyAdapter,
-    registry: &Rc<FileAgentProfileRegistry>,
-    runtime_slot: &mut Option<ActiveRuntimeSlot>,
-    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    runtime_slot: &Option<ActiveRuntimeSlot>,
     f: impl FnOnce(&mut ManagedConfig) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut config = service.config()?.unwrap_or_default();
     f(&mut config)?;
-
-    if let Some(slot) = runtime_slot.as_ref() {
-        let active = slot.control.active_task_ids();
-        let pending_up = journal::pending_uploads(service.data_dir()).unwrap_or_default();
-        if !active.is_empty() || !pending_up.is_empty() || slot.stopping {
-            anyhow::bail!("当前有任务正在执行或待上报结果，待任务完成后再变更受管配置");
-        }
-        if let Some(old_slot) = runtime_slot.take() {
-            old_slot.control.set_ui_attached(false);
-            old_slot.stop.store(true, Ordering::SeqCst);
-            old_slot.forwarder.abort();
-            old_slot.handle.abort();
-            let _ = old_slot.handle.await;
-        }
-        service.save_config(&config)?;
-        let restarted = start_runtime_slot(service, custody, registry, event_tx)?;
-        *runtime_slot = Some(restarted);
-        Ok(())
-    } else {
-        service.save_config(&config)?;
-        Ok(())
+    service.save_config(&config)?;
+    if let Some(slot) = runtime_slot {
+        slot.control.reload_config();
     }
+    Ok(())
 }
 
 type DesktopLoginTask = tokio::task::JoinHandle<
@@ -618,26 +591,18 @@ async fn handle_command(
             allow_loopback,
             private_ca_pem_path,
         } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config.allow_insecure_loopback_http = allow_loopback;
-                    set_server_origin(config, origin.trim())?;
-                    if let Some(ca_path) = private_ca_pem_path
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
-                        let pem = std::fs::read_to_string(&ca_path)?;
-                        config.private_ca_pem = Some(pem);
-                    }
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config.allow_insecure_loopback_http = allow_loopback;
+                set_server_origin(config, origin.trim())?;
+                if let Some(ca_path) = private_ca_pem_path
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let pem = std::fs::read_to_string(&ca_path)?;
+                    config.private_ca_pem = Some(pem);
+                }
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(event_tx, NoticeTone::Success, "服务端地址已保存"),
                 Err(e) => send_notice(
@@ -1020,39 +985,31 @@ async fn handle_command(
             } else {
                 label.trim().to_string()
             };
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    if let Some(existing) = config
-                        .agent_profiles
-                        .iter_mut()
-                        .find(|a| a.capability_id == cap_id)
-                    {
-                        existing.profile_id = prof_id;
-                        existing.label = lbl;
-                        existing.enabled = enabled;
-                        existing.revision = existing.revision.saturating_add(1);
-                    } else {
-                        config.agent_profiles.push(ManagedAgentSpec {
-                            capability_id: cap_id.clone(),
-                            profile_id: prof_id,
-                            label: lbl,
-                            revision: 1,
-                            enabled,
-                        });
-                    }
-                    config
-                        .security
-                        .capability_policies
-                        .insert(cap_id.clone(), policy);
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                if let Some(existing) = config
+                    .agent_profiles
+                    .iter_mut()
+                    .find(|a| a.capability_id == cap_id)
+                {
+                    existing.profile_id = prof_id;
+                    existing.label = lbl;
+                    existing.enabled = enabled;
+                    existing.revision = existing.revision.saturating_add(1);
+                } else {
+                    config.agent_profiles.push(ManagedAgentSpec {
+                        capability_id: cap_id.clone(),
+                        profile_id: prof_id,
+                        label: lbl,
+                        revision: 1,
+                        enabled,
+                    });
+                }
+                config
+                    .security
+                    .capability_policies
+                    .insert(cap_id.clone(), policy);
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(
                     event_tx,
@@ -1070,24 +1027,16 @@ async fn handle_command(
             capability_id,
             enabled,
         } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    if let Some(existing) = config
-                        .agent_profiles
-                        .iter_mut()
-                        .find(|a| a.capability_id == capability_id)
-                    {
-                        existing.enabled = enabled;
-                    }
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                if let Some(existing) = config
+                    .agent_profiles
+                    .iter_mut()
+                    .find(|a| a.capability_id == capability_id)
+                {
+                    existing.enabled = enabled;
+                }
+                Ok(())
+            });
             if let Err(e) = res {
                 send_notice(
                     event_tx,
@@ -1097,21 +1046,13 @@ async fn handle_command(
             }
         }
         WorkerCommand::RemoveAgentCapability { capability_id } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config
-                        .agent_profiles
-                        .retain(|a| a.capability_id != capability_id);
-                    config.security.capability_policies.remove(&capability_id);
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config
+                    .agent_profiles
+                    .retain(|a| a.capability_id != capability_id);
+                config.security.capability_policies.remove(&capability_id);
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(event_tx, NoticeTone::Success, "已移除受管代理能力"),
                 Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除失败: {e}")),
@@ -1133,49 +1074,41 @@ async fn handle_command(
             } else {
                 label.trim().to_string()
             };
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    let wd = clean_opt(working_dir);
-                    if let Some(existing) = config
-                        .commands
-                        .iter_mut()
-                        .find(|c| c.capability_id == cap_id)
-                    {
-                        existing.label = lbl;
-                        existing.executable = exe;
-                        existing.argv = argv;
-                        existing.working_dir = wd;
-                        existing.enabled = enabled;
-                        existing.revision = existing.revision.saturating_add(1);
-                    } else {
-                        config.commands.push(ManagedCommandSpec {
-                            capability_id: cap_id.clone(),
-                            label: lbl,
-                            executable: exe,
-                            argv,
-                            working_dir: wd,
-                            env: Default::default(),
-                            input_schema: serde_json::json!({
-                                "type": "object",
-                                "additionalProperties": true
-                            }),
-                            revision: 1,
-                            enabled,
-                        });
-                    }
-                    config
-                        .security
-                        .capability_policies
-                        .insert(cap_id.clone(), policy);
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                let wd = clean_opt(working_dir);
+                if let Some(existing) = config
+                    .commands
+                    .iter_mut()
+                    .find(|c| c.capability_id == cap_id)
+                {
+                    existing.label = lbl;
+                    existing.executable = exe;
+                    existing.argv = argv;
+                    existing.working_dir = wd;
+                    existing.enabled = enabled;
+                    existing.revision = existing.revision.saturating_add(1);
+                } else {
+                    config.commands.push(ManagedCommandSpec {
+                        capability_id: cap_id.clone(),
+                        label: lbl,
+                        executable: exe,
+                        argv,
+                        working_dir: wd,
+                        env: Default::default(),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "additionalProperties": true
+                        }),
+                        revision: 1,
+                        enabled,
+                    });
+                }
+                config
+                    .security
+                    .capability_policies
+                    .insert(cap_id.clone(), policy);
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(
                     event_tx,
@@ -1193,24 +1126,16 @@ async fn handle_command(
             capability_id,
             enabled,
         } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    if let Some(existing) = config
-                        .commands
-                        .iter_mut()
-                        .find(|c| c.capability_id == capability_id)
-                    {
-                        existing.enabled = enabled;
-                    }
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                if let Some(existing) = config
+                    .commands
+                    .iter_mut()
+                    .find(|c| c.capability_id == capability_id)
+                {
+                    existing.enabled = enabled;
+                }
+                Ok(())
+            });
             if let Err(e) = res {
                 send_notice(
                     event_tx,
@@ -1220,19 +1145,11 @@ async fn handle_command(
             }
         }
         WorkerCommand::RemoveCommandCapability { capability_id } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config.commands.retain(|c| c.capability_id != capability_id);
-                    config.security.capability_policies.remove(&capability_id);
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config.commands.retain(|c| c.capability_id != capability_id);
+                config.security.capability_policies.remove(&capability_id);
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(event_tx, NoticeTone::Success, "已移除受管命令能力"),
                 Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除失败: {e}")),
@@ -1250,36 +1167,28 @@ async fn handle_command(
             } else {
                 label.trim().to_string()
             };
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    let p = PathBuf::from(&ws_path);
-                    if !p.is_absolute() || !p.is_dir() {
-                        anyhow::bail!("工作区路径必须是本机已存在的绝对目录");
-                    }
-                    if let Some(existing) = config
-                        .workspaces
-                        .iter_mut()
-                        .find(|w| w.workspace_id == ws_id)
-                    {
-                        existing.label = lbl;
-                        existing.path = ws_path;
-                    } else {
-                        config.workspaces.push(ManagedWorkspaceSpec {
-                            workspace_id: ws_id.clone(),
-                            label: lbl,
-                            path: ws_path,
-                            hint: None,
-                        });
-                    }
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                let p = PathBuf::from(&ws_path);
+                if !p.is_absolute() || !p.is_dir() {
+                    anyhow::bail!("工作区路径必须是本机已存在的绝对目录");
+                }
+                if let Some(existing) = config
+                    .workspaces
+                    .iter_mut()
+                    .find(|w| w.workspace_id == ws_id)
+                {
+                    existing.label = lbl;
+                    existing.path = ws_path;
+                } else {
+                    config.workspaces.push(ManagedWorkspaceSpec {
+                        workspace_id: ws_id.clone(),
+                        label: lbl,
+                        path: ws_path,
+                        hint: None,
+                    });
+                }
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(
                     event_tx,
@@ -1290,36 +1199,20 @@ async fn handle_command(
             }
         }
         WorkerCommand::RemoveWorkspace { workspace_id } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config.workspaces.retain(|w| w.workspace_id != workspace_id);
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config.workspaces.retain(|w| w.workspace_id != workspace_id);
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(event_tx, NoticeTone::Success, "工作区声明已移除"),
                 Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除工作区失败: {e}")),
             }
         }
         WorkerCommand::SetGlobalRequireSignature { required } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config.security.require_signature = required;
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config.security.require_signature = required;
+                Ok(())
+            });
             if let Err(e) = res {
                 send_notice(
                     event_tx,
@@ -1329,22 +1222,14 @@ async fn handle_command(
             }
         }
         WorkerCommand::AddTrustedKey { key } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config
-                        .security
-                        .trusted_keys
-                        .retain(|k| k.key_id != key.key_id);
-                    config.security.trusted_keys.push(key);
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config
+                    .security
+                    .trusted_keys
+                    .retain(|k| k.key_id != key.key_id);
+                config.security.trusted_keys.push(key);
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(event_tx, NoticeTone::Success, "可信 Ed25519 公钥已固定"),
                 Err(e) => send_notice(
@@ -1355,18 +1240,10 @@ async fn handle_command(
             }
         }
         WorkerCommand::RemoveTrustedKey { key_id } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config.security.trusted_keys.retain(|k| k.key_id != key_id);
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config.security.trusted_keys.retain(|k| k.key_id != key_id);
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(event_tx, NoticeTone::Success, "已移除固定公钥"),
                 Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除公钥失败: {e}")),
@@ -1377,20 +1254,13 @@ async fn handle_command(
             poll_wait_ms,
             heartbeat_ms,
         } => {
-            let res = mutate_managed_config(
-                service,
-                custody,
-                registry,
-                runtime_slot,
-                event_tx,
-                |config| {
-                    config.concurrency = concurrency;
-                    config.poll_wait_ms = poll_wait_ms;
-                    config.heartbeat_ms = heartbeat_ms;
-                    Ok(())
-                },
-            )
-            .await;
+            let res = mutate_managed_config(service, runtime_slot, |config| {
+                config.concurrency = None;
+                config.max_concurrent_tasks = concurrency;
+                config.poll_wait_ms = poll_wait_ms;
+                config.heartbeat_ms = heartbeat_ms;
+                Ok(())
+            });
             match res {
                 Ok(()) => send_notice(event_tx, NoticeTone::Success, "运行调度参数已更新"),
                 Err(e) => send_notice(

@@ -68,7 +68,12 @@ const MAX_ENUM_VALUES: usize = 128;
 const MAX_COMBINATOR_BRANCHES: usize = 32;
 const MAX_PATTERN_LENGTH: usize = 160;
 const MAX_PROPERTY_NAME_LENGTH: usize = 256;
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub(super) const MAX_WORK_ID_CHARS: usize = 256;
+pub(super) const MAX_WORK_IDS: usize = 128;
+const COMMIT_PATTERN: &str = "^[0-9a-f]{40}([0-9a-f]{24})?$";
+const INVALID_BRANCH_PATTERN: &str =
+    r"^(@|HEAD)$|^-|\.\.|@\{|\.$|[\x00-\x20\x7f~^:?*\[\\]|(^|/)(\.|/|$)|\.lock(/|$)";
 
 fn schema_error(reason: &str) -> crate::error::EntryError {
     entry_error(
@@ -487,11 +492,7 @@ pub fn compile_managed_schema(schema: &Value) -> Result<CompiledManagedSchema> {
     let normalized = Walker { nodes: 0 }.walk(schema, 0, false, None)?;
     let validator = jsonschema::options()
         .with_draft(jsonschema::Draft::Draft7)
-        .with_format("url", |value: &str| {
-            url::Url::parse(value)
-                .map(|parsed| matches!(parsed.scheme(), "http" | "https"))
-                .unwrap_or(false)
-        })
+        .with_format("url", super::publication::valid_remote_repo_url)
         .build(&normalized)
         .map_err(|_| schema_error("the schema does not compile."))?;
     Ok(CompiledManagedSchema {
@@ -527,277 +528,307 @@ pub fn default_object_schema() -> Value {
     serde_json::json!({ "type": "object" })
 }
 
-/// Returns true for signed evaluator/verifier capabilities whose closed
-/// contract requires read-only remote-push-forbidden metadata alongside prompt.
+/// Verification and review share a closed, read-only input contract.
 pub fn is_evaluator_capability(capability_id: &str) -> bool {
-    capability_id.ends_with(".evaluator.verify") || capability_id.ends_with(".evaluator.review")
+    matches!(capability_id, "agent.task.verify" | "agent.task.review")
 }
 
-fn dispatch_input_schema() -> Value {
+fn work_context_schema() -> Value {
+    let identifier = serde_json::json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": MAX_WORK_ID_CHARS,
+        "pattern": r"[^\s\uFEFF]",
+        "not": { "pattern": r"[\x00-\x1f\x7f]" }
+    });
     serde_json::json!({
         "type": "object",
-        "required": [
-            "schemaVersion",
-            "kind",
-            "projectKey",
-            "attempt",
-            "repairAttempt",
-            "repositories",
-            "tasks",
-            "executionPolicy"
-        ],
+        "required": ["schemaVersion", "bindingId", "generation", "resource", "workIds"],
         "properties": {
             "schemaVersion": { "type": "integer", "const": 1 },
-            "kind": { "type": "string", "enum": ["worker", "repair", "verifier", "observation"] },
-            "projectKey": { "type": "string", "minLength": 1 },
-            "projectName": { "type": "string" },
-            "planId": { "type": "string" },
-            "batchId": { "type": "string" },
-            "runId": { "type": "string" },
-            "branch": { "type": "string" },
-            "workspaceRef": { "type": "string" },
-            "attempt": { "type": "integer", "minimum": 1 },
-            "repairAttempt": { "type": "integer", "minimum": 0 },
-            "goal": { "type": "string" },
-            "repositories": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["provider", "owner", "name", "slug", "url"],
-                    "properties": {
-                        "provider": { "type": "string" },
-                        "owner": { "type": "string" },
-                        "name": { "type": "string" },
-                        "slug": { "type": "string" },
-                        "url": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }
-            },
-            "tasks": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["id", "title"],
-                    "properties": {
-                        "id": { "type": "string" },
-                        "title": { "type": "string" },
-                        "detail": { "type": "string" },
-                        "acceptanceCriteria": {
-                            "type": "array",
-                            "items": { "type": "string" }
-                        },
-                        "verifierFindings": { "type": "string" },
-                        "workerSummary": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }
-            },
-            "executionPolicy": {
+            "bindingId": identifier,
+            "generation": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_INTEGER },
+            "resource": {
                 "type": "object",
-                "required": ["readOnly", "pushPolicy", "sandboxScope"],
+                "required": ["type", "url", "branch"],
                 "properties": {
-                    "readOnly": { "type": "boolean" },
-                    "pushPolicy": {
+                    "type": { "type": "string", "const": "git" },
+                    "url": {
                         "type": "string",
-                        "enum": ["endpoint_gate", "forbid_remote_push", "local_only"]
+                        "format": "url",
+                        "pattern": r"^https?://[^\x00-\x20\x7f\s\uFEFF\\/?#@]+([/?#][^\x00-\x20\x7f\s\uFEFF\\]*)?$"
                     },
-                    "sandboxScope": {
+                    "branch": {
                         "type": "string",
-                        "enum": ["scratch_repo", "bound_workspace"]
-                    }
+                        "minLength": 1,
+                        "not": { "pattern": INVALID_BRANCH_PATTERN }
+                    },
+                    "baseCommit": { "type": "string", "pattern": COMMIT_PATTERN }
                 },
                 "additionalProperties": false
+            },
+            "workIds": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_WORK_IDS,
+                "uniqueItems": true,
+                "items": identifier
             }
         },
         "additionalProperties": false
     })
 }
 
-/// The closed input contract for Agent capabilities: `prompt` required,
-/// `model`/`effort`/`resume` optional, nothing else.
-pub fn agent_input_schema() -> Value {
+fn common_agent_input_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "required": ["prompt"],
         "properties": {
-            "prompt": { "type": "string" },
+            "prompt": { "type": "string", "pattern": "\\S" },
             "model": { "type": "string" },
             "effort": { "type": "string" },
-            "resume": { "type": "string" },
-            "dispatch": dispatch_input_schema(),
         },
         "additionalProperties": false,
     })
 }
 
-/// The closed input contract for signed evaluator verification and review
-/// capabilities, matching the signed-dispatch edge validator.
+/// Verification and review derive their read-only policy from the capability ID.
 pub fn evaluator_input_schema() -> Value {
-    serde_json::json!({
+    let mut schema = common_agent_input_schema();
+    let url = serde_json::json!({
+        "type": "string", "maxLength": 2048,
+        "pattern": r"^https?://[^:/@?#\\\s]+(?:/[^\\\s?#]*)?$"
+    });
+    schema["properties"]["candidate"] = serde_json::json!({
         "type": "object",
-        "required": ["prompt", "readOnly", "pushPolicy", "evaluationRole", "projectKey", "candidates"],
-        "properties": {
-            "prompt": { "type": "string" },
-            "model": { "type": "string" },
-            "effort": { "type": "string" },
-            "readOnly": { "type": "boolean", "const": true },
-            "pushPolicy": { "type": "string", "const": "forbid_remote_push" },
-            "evaluationRole": { "type": "string", "minLength": 1 },
-            "projectKey": { "type": "string", "minLength": 1 },
-            "candidates": {
-                "type": "array",
-                "items": { "type": "object" },
-            },
-            "dispatch": dispatch_input_schema(),
-        },
         "additionalProperties": false,
+        "required": ["commitSha"],
+        "anyOf": [{"required": ["pullRequestUrl"]}, {"required": ["repositoryUrl", "branch"]}],
+        "properties": {
+            "repositoryUrl": url,
+            "pullRequestUrl": url,
+            "commitSha": {"type": "string", "pattern": COMMIT_PATTERN},
+            "branch": {
+                "type": "string", "minLength": 1, "maxLength": 256,
+                "not": {"pattern": INVALID_BRANCH_PATTERN}
+            },
+            "evidenceSummary": {"type": "string", "pattern": r"\S", "maxLength": 4096}
+        }
+    });
+    schema
+}
+
+pub(super) fn control_or_format(ch: char) -> bool {
+    // Rust's is_control covers Cc but not Unicode format characters (Cf).
+    ch.is_control()
+        || matches!(ch as u32,
+            0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 |
+            0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff |
+            0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 |
+            0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f
+        )
+}
+
+fn decode_candidate_url(value: &str) -> Option<String> {
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn valid_candidate_url(value: &str) -> bool {
+    if value.len() > 2048 || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return false;
+    };
+    let host = domain.trim_end_matches('.');
+    if !host.contains('.')
+        || ["localhost", "local", "internal", "home.arpa", "lan"]
+            .iter()
+            .any(|suffix| {
+                host == *suffix || host.strip_suffix(suffix).is_some_and(|s| s.ends_with('.'))
+            })
+    {
+        return false;
+    }
+    // URL normalization can discard both format characters in the host
+    // and entire dot segments in the path.
+    decode_candidate_url(value)
+        .is_some_and(|decoded| !decoded.contains('\\') && !decoded.chars().any(control_or_format))
+}
+
+fn valid_candidate(candidate: &Value) -> bool {
+    candidate.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            value.as_str().is_some_and(|text| {
+                !text.trim().is_empty()
+                    && !text.chars().any(control_or_format)
+                    && match key.as_str() {
+                        "repositoryUrl" | "pullRequestUrl" => valid_candidate_url(text),
+                        "branch" => super::publication::valid_git_branch_name(text),
+                        "evidenceSummary" => text.len() <= 4096,
+                        "commitSha" => true,
+                        _ => false,
+                    }
+            })
+        })
     })
+}
+
+fn native_agent_input_schema() -> Value {
+    let mut schema = common_agent_input_schema();
+    schema["properties"]["resume"] = serde_json::json!({ "type": "string", "pattern": "\\S" });
+    schema["properties"]["workContext"] = work_context_schema();
+    schema
+}
+
+/// Only the signed dispatch capability can request publication without a turn.
+pub fn agent_input_schema() -> Value {
+    let mut schema = native_agent_input_schema();
+    schema["properties"]["publicationOnlyCommit"] = serde_json::json!({
+        "type": "string", "pattern": COMMIT_PATTERN, "not": {"pattern": "^0+$"}
+    });
+    schema["anyOf"] = serde_json::json!([
+        {"not": {"required": ["publicationOnlyCommit"]}},
+        {"required": ["prompt", "workContext", "publicationOnlyCommit"], "maxProperties": 3}
+    ]);
+    schema
 }
 
 /// Return the published closed input schema for an Agent capability.
 pub fn agent_input_schema_for(capability_id: &str) -> Value {
-    if is_evaluator_capability(capability_id) {
+    if capability_id == "agent.task.dispatch" {
+        agent_input_schema()
+    } else if is_evaluator_capability(capability_id) {
         evaluator_input_schema()
     } else {
-        agent_input_schema()
+        native_agent_input_schema()
     }
 }
 
 /// Validate Agent task input against the closed contract — no arbitrary
 /// profile, path or environment selection.
 pub fn validate_agent_input(input: &Value) -> Result<()> {
-    validate_agent_input_for("agent.dispatch", input)
+    validate_agent_input_for("agent.task.dispatch", input)
 }
 
 /// Validate Agent task input against the closed contract for `capability_id`.
 pub fn validate_agent_input_for(capability_id: &str, input: &Value) -> Result<()> {
-    let schema = agent_input_schema_for(capability_id);
-    let compiled = compile_managed_schema(&schema)?;
-    compiled.validate(input).map_err(|_| {
-        entry_error(
+    validated_work_context(capability_id, input).map(drop)
+}
+
+pub(super) fn validated_work_context(
+    capability_id: &str,
+    input: &Value,
+) -> Result<Option<super::publication::DispatchRepoHeader>> {
+    use std::sync::LazyLock;
+
+    static DISPATCH: LazyLock<Result<CompiledManagedSchema>> =
+        LazyLock::new(|| compile_managed_schema(&agent_input_schema()));
+    static EVALUATOR: LazyLock<Result<CompiledManagedSchema>> =
+        LazyLock::new(|| compile_managed_schema(&evaluator_input_schema()));
+    static NATIVE: LazyLock<Result<CompiledManagedSchema>> =
+        LazyLock::new(|| compile_managed_schema(&native_agent_input_schema()));
+    let schema = if capability_id == "agent.task.dispatch" {
+        &DISPATCH
+    } else if is_evaluator_capability(capability_id) {
+        &EVALUATOR
+    } else {
+        &NATIVE
+    };
+    schema.as_ref().map_err(Clone::clone)?.validate(input)?;
+    if input
+        .get("candidate")
+        .is_some_and(|value| !valid_candidate(value))
+    {
+        return Err(entry_error(
             "managed_input_invalid",
-            if is_evaluator_capability(capability_id) {
-                "The managed evaluator input must match the closed read-only verification schema."
-            } else {
-                "The managed Agent input must be an object with a string 'prompt' and optional 'model'/'effort'/'resume' strings."
-            },
-        )
-    })
+            "The managed task candidate must identify a valid Git target.",
+        ));
+    }
+    if input.get("workContext").is_none() {
+        return Ok(None);
+    }
+    super::publication::parse_dispatch_repo_header_from_input(input)
+        .map(Some)
+        .ok_or_else(|| {
+            entry_error(
+                "managed_input_invalid",
+                "The managed task workContext must identify a valid Git resource and work IDs.",
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed::tests::{evaluation_input, work_context};
+    use serde_json::json;
 
     #[test]
-    fn evaluator_input_schema_enforces_closed_read_only_contract() {
-        let valid = serde_json::json!({
-            "prompt": "Verify the candidate branch.",
-            "readOnly": true,
-            "pushPolicy": "forbid_remote_push",
-            "evaluationRole": "verifier",
-            "projectKey": "example-project",
-            "candidates": [{"branch": "refactor/test"}],
-        });
-        assert!(validate_agent_input_for("example.evaluator.verify", &valid).is_ok());
-
-        let mut bad_ro = valid.clone();
-        bad_ro["readOnly"] = serde_json::json!(false);
-        assert!(validate_agent_input_for("example.evaluator.verify", &bad_ro).is_err());
-
-        let mut bad_push = valid.clone();
-        bad_push["pushPolicy"] = serde_json::json!("allow");
-        assert!(validate_agent_input_for("example.evaluator.verify", &bad_push).is_err());
-
-        let mut extra = valid.clone();
-        extra["resume"] = serde_json::json!("sess_1");
-        assert!(validate_agent_input_for("example.evaluator.verify", &extra).is_err());
-    }
-    fn structured_dispatch() -> Value {
-        serde_json::json!({
-            "schemaVersion": 1,
-            "kind": "worker",
-            "projectKey": "example-project",
-            "projectName": "Example Project",
-            "planId": "plan_1",
-            "batchId": "batch_1",
-            "runId": "run_1",
-            "branch": "feature/example",
-            "workspaceRef": "",
-            "attempt": 1,
-            "repairAttempt": 0,
-            "goal": "Implement the example batch",
-            "repositories": [{
-                "provider": "github",
-                "owner": "example-org",
-                "name": "example-repo",
-                "slug": "example-org/example-repo",
-                "url": "https://github.com/example-org/example-repo.git"
-            }],
-            "tasks": [{
-                "id": "task_1",
-                "title": "Implement example",
-                "detail": "Task body",
-                "acceptanceCriteria": ["criterion 1"]
-            }],
-            "executionPolicy": {
-                "readOnly": false,
-                "pushPolicy": "endpoint_gate",
-                "sandboxScope": "scratch_repo"
+    fn verification_and_review_accept_selectors_but_not_dispatch_fields() {
+        for capability in ["agent.task.verify", "agent.task.review"] {
+            let mut input = evaluation_input();
+            validate_agent_input_for(capability, &input).unwrap();
+            input["model"] = json!("example-model");
+            input["effort"] = json!("high");
+            validate_agent_input_for(capability, &input).unwrap();
+            for (key, value) in [
+                ("workContext", work_context()),
+                ("resume", json!("sess_1")),
+                ("unexpected", json!(true)),
+                ("model", json!(123)),
+                ("effort", json!(false)),
+            ] {
+                let mut invalid = input.clone();
+                invalid[key] = value;
+                assert!(validate_agent_input_for(capability, &invalid).is_err());
             }
-        })
+        }
     }
 
     #[test]
-    fn agent_and_evaluator_schemas_accept_optional_structured_dispatch() {
-        let agent = serde_json::json!({
-            "prompt": "Implement the batch.",
-            "dispatch": structured_dispatch(),
-        });
-        assert!(validate_agent_input_for("example.agent.dispatch", &agent).is_ok());
-
-        let legacy_agent = serde_json::json!({ "prompt": "Implement the batch." });
-        assert!(validate_agent_input_for("example.agent.dispatch", &legacy_agent).is_ok());
-
-        let evaluator = serde_json::json!({
-            "prompt": "Verify the candidate branch.",
-            "readOnly": true,
-            "pushPolicy": "forbid_remote_push",
-            "evaluationRole": "verifier",
-            "projectKey": "example-project",
-            "candidates": [{"branch": "feature/example"}],
-            "dispatch": structured_dispatch(),
-        });
-        assert!(validate_agent_input_for("example.evaluator.verify", &evaluator).is_ok());
-
-        let mut legacy_evaluator = evaluator.clone();
-        legacy_evaluator.as_object_mut().unwrap().remove("dispatch");
-        assert!(validate_agent_input_for("example.evaluator.verify", &legacy_evaluator).is_ok());
+    fn all_agent_tasks_require_a_nonblank_prompt() {
+        for capability in [
+            "agent.task.dispatch",
+            "agent.task.verify",
+            "agent.task.review",
+        ] {
+            for input in [json!({}), json!({"prompt": ""}), json!({"prompt": " \t\n"})] {
+                assert!(validate_agent_input_for(capability, &input).is_err());
+            }
+        }
     }
 
     #[test]
-    fn structured_dispatch_rejects_unknown_nested_keys() {
-        let mut input = serde_json::json!({
-            "prompt": "Implement the batch.",
-            "dispatch": structured_dispatch(),
+    fn dispatch_validates_work_context_even_without_publication() {
+        validate_agent_input(&json!({"prompt": "Start work."})).unwrap();
+        let mut input = json!({
+            "prompt": "Continue work.",
+            "workContext": work_context(),
+            "resume": "native-session-1",
         });
-        input["dispatch"]["unexpected"] = serde_json::json!(true);
-        assert!(validate_agent_input_for("example.agent.dispatch", &input).is_err());
-
-        let mut input = serde_json::json!({
-            "prompt": "Implement the batch.",
-            "dispatch": structured_dispatch(),
-        });
-        input["dispatch"]["tasks"][0]["unexpected"] = serde_json::json!(true);
-        assert!(validate_agent_input_for("example.agent.dispatch", &input).is_err());
-
-        let mut input = serde_json::json!({
-            "prompt": "Implement the batch.",
-            "dispatch": structured_dispatch(),
-        });
-        input["dispatch"]["executionPolicy"]["unexpected"] = serde_json::json!(true);
-        assert!(validate_agent_input_for("example.agent.dispatch", &input).is_err());
+        validate_agent_input_for("agent.task.dispatch", &input).unwrap();
+        let mut invalid = input.clone();
+        invalid["resume"] = json!(" ");
+        assert!(validate_agent_input(&invalid).is_err());
+        input["workContext"]["resource"]["branch"] = json!("invalid..branch");
+        assert_eq!(
+            validate_agent_input(&input).unwrap_err().code,
+            "managed_input_invalid"
+        );
     }
-
 }

@@ -384,7 +384,7 @@ impl ManagedTransport {
     /// server wake frame arrives, `stop` is requested, or the connection drops.
     pub async fn wait_for_wake(
         &self,
-        stop: &std::sync::Arc< std::sync::atomic::AtomicBool >,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<super::wake::WakeWaitOutcome> {
         let cfg = self.wake_config.clone();
         let stop = stop.clone();

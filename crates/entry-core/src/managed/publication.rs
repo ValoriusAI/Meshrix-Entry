@@ -11,6 +11,10 @@
 //! `errorCode`, and `detail`. Only exit zero with a valid `published` object
 //! counts as publication. Structured fields are sent upstream, so the publisher
 //! must not put secrets or local diagnostics in them. Stderr is discarded.
+//! `publication_not_applied` asserts that no remote write took effect;
+//! `publication_audit_refused` is pre-write only without `publishedSha`.
+//! A failed PR or audit after a push must report the exact pushed HEAD in
+//! `publishedSha`, even on nonzero exit. This requires reconciliation.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -58,6 +62,8 @@ pub struct PublicationOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
     pub commit_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_sha: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,9 +80,40 @@ fn is_protected_branch(branch: &str) -> bool {
     PROTECTED_BRANCHES.contains(&branch)
 }
 
+// Inspection and bundle recovery are strictly local. In particular a missing
+// object in a partial clone must never trigger a fetch using host credentials.
+fn local_git() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.args([
+        "--no-optional-locks",
+        "--no-replace-objects",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ])
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env("GIT_ALLOW_PROTOCOL", "")
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(Stdio::null());
+    cmd
+}
+
 fn git_trim(repo: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+    let out = local_git()
+        .env("GIT_CEILING_DIRECTORIES", repo.parent()?)
+        .arg("-C")
         .arg(repo)
         .args(args)
         .output()
@@ -84,11 +121,76 @@ fn git_trim(repo: &Path, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let mut value = String::from_utf8(out.stdout).ok()?;
+    if value.ends_with('\n') {
+        value.pop();
+    }
+    Some(value)
 }
 
-fn is_hex40(sha: &str) -> bool {
-    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+fn standalone_scratch_repo(repo: &Path) -> bool {
+    let git = repo.join(".git");
+    if !git.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !git.join("config").symlink_metadata().is_ok_and(|m| m.is_file())
+        || ["commondir", "info/grafts", "objects/info/alternates", "config.worktree", "refs/replace"]
+            .iter()
+            .any(|name| !matches!(git.join(name).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+    {
+        return false;
+    }
+    // Read the standalone file without evaluating includes before asking Git
+    // to walk the worktree. Even `status` can otherwise run a clean filter.
+    let Ok(output) = local_git()
+        .args(["config", "--no-includes", "--null", "--list", "--file"])
+        .arg(git.join("config"))
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && output.stdout.split(|b| *b == 0).all(|entry| {
+            let Ok(entry) = std::str::from_utf8(entry) else {
+                return false;
+            };
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            if key == "core.hookspath" {
+                return value == "/dev/null";
+            }
+            if key == "core.fsmonitor" {
+                return value.eq_ignore_ascii_case("false");
+            }
+            !matches!(
+                key,
+                "core.worktree"
+                    | "core.sshcommand"
+                    | "core.gitproxy"
+                    | "core.alternaterefscommand"
+                    | "remote.origin.push"
+                    | "remote.origin.mirror"
+                    | "remote.origin.receivepack"
+                    | "remote.origin.uploadpack"
+                    | "remote.origin.vcs"
+                    | "remote.pushdefault"
+            ) && ![
+                "include.",
+                "includeif.",
+                "filter.",
+                "credential.",
+                "url.",
+                "http.",
+                "submodule.",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+                && !key.ends_with(".pushremote")
+        })
+}
+
+fn valid_commit_id(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64)
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 fn resolve_default_branch(repo: &Path, current_branch: &str) -> Option<String> {
@@ -119,7 +221,11 @@ fn resolve_default_branch(repo: &Path, current_branch: &str) -> Option<String> {
     }
     let refs = git_trim(
         repo,
-        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"],
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/remotes/origin",
+        ],
     )?;
     let current_remote = (!current_branch.is_empty()).then(|| format!("origin/{current_branch}"));
     let mut remaining = Vec::new();
@@ -147,13 +253,17 @@ fn resolve_default_branch(repo: &Path, current_branch: &str) -> Option<String> {
 /// repository and capture its HEAD commit, branch, base commit, and cleanliness.
 /// Never touches host checkouts or credentials; returns `None` if absent or ambiguous.
 pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
-    let repo_dir = if work_dir.join(".git").exists() {
+    if !work_dir.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let repo_dir = if work_dir.join(".git").try_exists().ok()? {
         work_dir.to_path_buf()
     } else {
         let mut found = Vec::new();
-        for entry in std::fs::read_dir(work_dir).ok()?.flatten() {
+        for entry in std::fs::read_dir(work_dir).ok()? {
+            let entry = entry.ok()?;
             let path = entry.path();
-            if path.is_dir() && path.join(".git").exists() {
+            if entry.file_type().ok()?.is_dir() && path.join(".git").try_exists().ok()? {
                 found.push(path);
             }
         }
@@ -163,13 +273,13 @@ pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
         found.pop()?
     };
 
-    let sha = git_trim(&repo_dir, &["rev-parse", "HEAD"])?;
-    if !is_hex40(&sha) {
+    if !standalone_scratch_repo(&repo_dir) {
         return None;
     }
-    let commit_sha = sha.to_ascii_lowercase();
-    let branch = git_trim(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .filter(|s| !s.is_empty() && s != "HEAD")
+    let commit_sha = git_trim(&repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .filter(|sha| valid_commit_id(sha))?;
+    let branch = git_trim(&repo_dir, &["symbolic-ref", "--quiet", "HEAD"])
+        .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_owned))
         .unwrap_or_default();
     let dirty = git_trim(
         &repo_dir,
@@ -181,11 +291,7 @@ pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
     let base_sha = default_branch.as_deref().and_then(|def| {
         let remote_ref = format!("refs/remotes/origin/{def}");
         let base = git_trim(&repo_dir, &["merge-base", &remote_ref, &commit_sha])?;
-        if !is_hex40(&base) {
-            return None;
-        }
-        let base = base.to_ascii_lowercase();
-        (base != commit_sha).then_some(base)
+        (valid_commit_id(&base) && base != commit_sha).then_some(base)
     });
 
     Some(ScratchRepoState {
@@ -198,12 +304,38 @@ pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
     })
 }
 
-fn failed(repo: &ScratchRepoState, code: &str, detail: impl Into<String>) -> PublicationOutcome {
+pub(super) fn matches_resource(repo: &ScratchRepoState, header: &DispatchRepoHeader) -> bool {
+    let origin = Some(header.repo_url.as_str());
+    repo.branch == header.plan_branch
+        && git_trim(&repo.repo_dir, &["remote", "get-url", "--all", "origin"]).as_deref() == origin
+        && git_trim(
+            &repo.repo_dir,
+            &["remote", "get-url", "--push", "--all", "origin"],
+        )
+        .as_deref()
+            == origin
+        && header.base_commit.as_deref().is_none_or(|base| {
+            valid_commit_id(base)
+                && git_trim(&repo.repo_dir, &["cat-file", "-t", base]).as_deref() == Some("commit")
+                && git_trim(
+                    &repo.repo_dir,
+                    &["merge-base", "--is-ancestor", base, &repo.commit_sha],
+                )
+                .is_some()
+        })
+}
+
+pub(super) fn failed(
+    repo: &ScratchRepoState,
+    code: &str,
+    detail: impl Into<String>,
+) -> PublicationOutcome {
     PublicationOutcome {
         status: "failed".to_owned(),
         base_branch: repo.default_branch.clone(),
         base_sha: repo.base_sha.clone(),
         commit_sha: repo.commit_sha.clone(),
+        published_sha: None,
         branch: repo.branch.clone(),
         pr_number: None,
         pr_url: None,
@@ -218,6 +350,7 @@ fn skipped(repo: &ScratchRepoState, detail: impl Into<String>) -> PublicationOut
         base_branch: repo.default_branch.clone(),
         base_sha: repo.base_sha.clone(),
         commit_sha: repo.commit_sha.clone(),
+        published_sha: None,
         branch: repo.branch.clone(),
         pr_number: None,
         pr_url: None,
@@ -293,10 +426,19 @@ async fn load_publication_credential(reference: String) -> Option<String> {
 struct PublisherReply {
     status: String,
     commit_sha: Option<String>,
+    #[serde(default, deserialize_with = "explicit_published_sha")]
+    published_sha: Option<String>,
     pr_number: Option<u64>,
     pr_url: Option<String>,
     error_code: Option<String>,
     detail: Option<String>,
+}
+
+// Explicit null is malformed evidence, not an omitted pre-write claim.
+fn explicit_published_sha<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 fn decode_reply(
@@ -333,13 +475,17 @@ fn decode_reply(
         .commit_sha
         .as_deref()
         .is_some_and(|sha| !sha.eq_ignore_ascii_case(&repo.commit_sha))
+        || reply.published_sha.as_deref().is_some_and(|sha| {
+            !valid_commit_id(sha) || sha != repo.commit_sha || contains_credential(sha)
+        })
     {
         return invalid();
     }
     let detail = reply.detail.filter(|value| !contains_credential(value));
     match reply.status.as_str() {
         "published" if success => {
-            if reply.pr_number == Some(0)
+            if reply.error_code.is_some()
+                || reply.pr_number == Some(0)
                 || reply.pr_url.as_deref().is_some_and(|value| {
                     contains_credential(value)
                         || !url::Url::parse(value).is_ok_and(|url| {
@@ -359,6 +505,7 @@ fn decode_reply(
                 base_branch: repo.default_branch.clone(),
                 base_sha: repo.base_sha.clone(),
                 commit_sha: repo.commit_sha.clone(),
+                published_sha: None,
                 branch: repo.branch.clone(),
                 pr_number: reply.pr_number,
                 pr_url: reply.pr_url,
@@ -367,6 +514,9 @@ fn decode_reply(
             }
         }
         "failed" => {
+            if reply.pr_number.is_some() || reply.pr_url.is_some() {
+                return invalid();
+            }
             let mut outcome = command_failed();
             if let Some(code) = reply.error_code.filter(|value| {
                 !contains_credential(value)
@@ -376,10 +526,26 @@ fn decode_reply(
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             }) {
-                outcome.error_code = Some(code);
+                // The child cannot attest to failures that only occur before its launch.
+                if matches!(
+                    code.as_str(),
+                    "publication_not_applied" | "publication_audit_refused"
+                ) || recovery_action(&code) == RecoveryAction::Reconcile
+                {
+                    outcome.error_code = Some(code);
+                }
             }
             if detail.is_some() {
                 outcome.detail = detail;
+            }
+            if let Some(sha) = reply.published_sha {
+                if !matches!(
+                    outcome.error_code.as_deref(),
+                    Some("publication_pr_failed" | "publication_audit_refused")
+                ) {
+                    return invalid();
+                }
+                outcome.published_sha = Some(sha);
             }
             outcome
         }
@@ -431,7 +597,7 @@ pub async fn publish_scratch_repo(
         let Some(credential) = load_publication_credential(reference.clone()).await else {
             return failed(
                 repo,
-                "publication_credential_unavailable",
+                "publication_auth_required",
                 "publication credential unavailable from OS custody",
             );
         };
@@ -461,8 +627,14 @@ pub async fn publish_scratch_repo(
     if let Some(credential) = credential {
         command.env(settings.credential_env(), credential);
     }
+    let Ok(mut child) = command.spawn() else {
+        return failed(
+            repo,
+            "publication_spawn_failed",
+            "could not start publisher",
+        );
+    };
     let run = async {
-        let mut child = command.spawn()?;
         let mut stdout = Vec::new();
         child
             .stdout
@@ -503,30 +675,34 @@ pub async fn publish_scratch_repo(
         Err(_) => failed(
             repo,
             "publication_command_failed",
-            "could not run publisher or read its result",
+            "could not read publisher result",
         ),
     }
 }
 
 /* --------------------- clean-commit recovery cache ---------------------- */
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DispatchRepoHeader {
+    pub binding_id: String,
+    pub generation: u64,
     pub repo_url: String,
+    #[serde(rename = "branch")]
     pub plan_branch: String,
-    pub is_repair: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
     pub task_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoverableCommitMeta {
-    pub repo_url: String,
-    pub branch: String,
+    #[serde(flatten)]
+    pub context: DispatchRepoHeader,
     pub default_branch: String,
     pub base_sha: String,
     pub commit_sha: String,
-    pub task_ids: Vec<String>,
     pub last_error_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_detail: Option<String>,
@@ -535,169 +711,210 @@ pub struct RecoverableCommitMeta {
     pub saved_at: String,
 }
 
-fn recoverable_cache_key(repo_url: &str, branch: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(repo_url.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(branch.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+pub(super) fn context_key(header: &DispatchRepoHeader) -> String {
+    // A branch can serve multiple bindings or generations, including concurrent retries.
+    let key = serde_json::to_vec(header).expect("work context contains only JSON values");
+    format!("{:x}", Sha256::digest(key))
 }
 
 fn recoverable_entry_dir(data_dir: &Path, header: &DispatchRepoHeader) -> PathBuf {
     super::config::managed_dir(data_dir)
         .join("recoverable")
-        .join(recoverable_cache_key(&header.repo_url, &header.plan_branch))
+        .join(context_key(header))
 }
 
-fn valid_git_branch_name(branch: &str) -> bool {
-    !branch.is_empty()
+pub(super) fn valid_git_branch_name(branch: &str) -> bool {
+    !matches!(branch, "@" | "HEAD")
         && !branch.starts_with('-')
-        && !branch.starts_with('/')
-        && !branch.ends_with('/')
+        && !branch.ends_with('.')
         && !branch.contains("..")
-        && !branch.contains("//")
-        && !branch.contains('\0')
-        && !branch.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        && !branch.contains("@{")
+        && !branch.chars().any(|ch| {
+            super::schema::control_or_format(ch)
+                || matches!(ch, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        && branch
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
-fn valid_remote_repo_url(url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "https" | "http")
-            && parsed.host().is_some()
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
-    })
+pub(super) fn valid_remote_repo_url(url: &str) -> bool {
+    // The URL parser normalizes whitespace, backslashes and missing authority delimiters.
+    !url.chars()
+        .any(|ch| super::schema::control_or_format(ch) || ch.is_whitespace() || ch == '\\')
+        && url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
+        && url::Url::parse(url).is_ok_and(|parsed| {
+            parsed.host_str().is_some_and(|host| !host.is_empty())
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        })
 }
 
-/// Extract repository URL, target Plan branch, repair marker, and sorted task IDs
-/// from a workspace-unbound PA repository dispatch prompt.
-pub fn parse_dispatch_repo_header(prompt: &str) -> Option<DispatchRepoHeader> {
-    let mut repo_url: Option<String> = None;
-    let mut plan_branch: Option<String> = None;
-    let mut is_repair = false;
-    let mut task_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+fn valid_work_identifier(id: &str) -> bool {
+    id.chars().count() <= super::schema::MAX_WORK_ID_CHARS
+        && !id.chars().any(super::schema::control_or_format)
+        && id.chars().any(|ch| !ch.is_whitespace())
+}
 
-    for raw in prompt.lines() {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("Repository:") {
-            let candidate = rest.trim();
-            if !valid_remote_repo_url(candidate) {
-                return None;
-            }
-            repo_url = Some(candidate.to_owned());
-        } else if let Some(rest) = line.strip_prefix("Plan branch:") {
-            let candidate = rest.trim();
-            if !valid_git_branch_name(candidate) {
-                return None;
-            }
-            plan_branch = Some(candidate.to_owned());
-        } else if line.starts_with("Verification Batch:") {
+/// Only structured work context identifies recoverable Git work.
+pub fn parse_dispatch_repo_header_from_input(
+    input: &serde_json::Value,
+) -> Option<DispatchRepoHeader> {
+    if input.get("dispatch").is_some() {
+        return None;
+    }
+    let context = input.get("workContext")?.as_object()?;
+    if context.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "schemaVersion" | "bindingId" | "generation" | "resource" | "workIds"
+        )
+    }) || context.get("schemaVersion")?.as_u64()? != 1
+    {
+        return None;
+    }
+    let binding_id = context.get("bindingId")?.as_str()?;
+    let generation = context.get("generation")?.as_u64()?;
+    if !valid_work_identifier(binding_id)
+        || !(1..=super::schema::MAX_SAFE_INTEGER).contains(&generation)
+    {
+        return None;
+    }
+
+    let resource = context.get("resource")?.as_object()?;
+    if resource
+        .keys()
+        .any(|key| !matches!(key.as_str(), "type" | "url" | "branch" | "baseCommit"))
+        || resource.get("type")?.as_str()? != "git"
+    {
+        return None;
+    }
+    let repo_url = resource.get("url")?.as_str()?;
+    let plan_branch = resource.get("branch")?.as_str()?;
+    if !valid_remote_repo_url(repo_url) || !valid_git_branch_name(plan_branch) {
+        return None;
+    }
+    let base_commit = match resource.get("baseCommit") {
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|sha| valid_commit_id(sha))?
+                .to_owned(),
+        ),
+        None => None,
+    };
+
+    let ids = context.get("workIds")?.as_array()?;
+    if !(1..=super::schema::MAX_WORK_IDS).contains(&ids.len()) {
+        return None;
+    }
+    let mut task_ids = Vec::with_capacity(ids.len());
+    for value in ids {
+        let id = value.as_str()?;
+        if !valid_work_identifier(id) {
             return None;
-        } else if line.starts_with("Repair Batch:") {
-            is_repair = true;
-        } else if let Some(rest) = line.strip_prefix("[task_") {
-            if let Some((suffix, _)) = rest.split_once(']') {
-                if !suffix.is_empty()
-                    && suffix
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                {
-                    task_ids.insert(format!("task_{suffix}"));
-                }
-            }
         }
+        task_ids.push(id.to_owned());
+    }
+    task_ids.sort_unstable();
+    if task_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
     }
 
-    let (Some(repo_url), Some(plan_branch)) = (repo_url, plan_branch) else {
-        return None;
-    };
     Some(DispatchRepoHeader {
-        repo_url,
-        plan_branch,
-        is_repair,
-        task_ids: task_ids.into_iter().collect(),
-    })
-}
-
-/// Extract the repository dispatch header from structured `input.dispatch` when
-/// present, falling back to the legacy prompt header only when it is absent.
-pub fn parse_dispatch_repo_header_from_input(input: &serde_json::Value) -> Option<DispatchRepoHeader> {
-    let Some(dispatch) = input.get("dispatch") else {
-        return input
-            .get("prompt")
-            .and_then(serde_json::Value::as_str)
-            .and_then(parse_dispatch_repo_header);
-    };
-    let object = dispatch.as_object()?;
-    match object.get("kind").and_then(serde_json::Value::as_str) {
-        Some("worker") => {}
-        Some("repair") => {}
-        Some("verifier") | Some("observation") => return None,
-        _ => return None,
-    }
-    let is_repair = object.get("kind").and_then(serde_json::Value::as_str) == Some("repair");
-    let repo_url = object
-        .get("repositories")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|repos| repos.first())
-        .and_then(|repo| repo.get("url"))
-        .and_then(serde_json::Value::as_str)?;
-    if !valid_remote_repo_url(repo_url) {
-        return None;
-    }
-    let plan_branch = object.get("branch").and_then(serde_json::Value::as_str)?;
-    if !valid_git_branch_name(plan_branch) {
-        return None;
-    }
-    let mut task_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if let Some(tasks) = object.get("tasks").and_then(serde_json::Value::as_array) {
-        for task in tasks {
-            if let Some(id) = task.get("id").and_then(serde_json::Value::as_str) {
-                if !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                {
-                    task_ids.insert(id.to_owned());
-                }
-            }
-        }
-    }
-    Some(DispatchRepoHeader {
+        binding_id: binding_id.to_owned(),
+        generation,
         repo_url: repo_url.to_owned(),
         plan_branch: plan_branch.to_owned(),
-        is_repair,
-        task_ids: task_ids.into_iter().collect(),
+        base_commit,
+        task_ids,
     })
 }
 
-pub fn is_wait_or_transport_publication_error(code: &str) -> bool {
-    matches!(
-        code,
-        "publication_push_failed"
-            | "publication_pr_failed"
-            | "publication_expired"
-            | "publication_timed_out"
-            | "publication_command_failed"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryAction {
+    Republish,
+    Revise,
+    Reconcile,
+}
+
+fn recovery_action(code: &str) -> RecoveryAction {
+    match code {
+        "publication_not_applied"
+        | "publication_spawn_failed"
+        | "publication_auth_required"
+        | "publication_config_invalid" => RecoveryAction::Republish,
+        "publication_audit_refused"
+        | "publication_target_mismatch"
+        | "publication_dirty_tree"
+        | "publication_detached_head"
+        | "publication_protected_branch" => RecoveryAction::Revise,
+        // Push/PR errors and lost replies do not establish that a remote write failed.
+        _ => RecoveryAction::Reconcile,
+    }
+}
+
+impl PublicationOutcome {
+    pub(super) fn write_result(&self, result: &mut serde_json::Value, bundle_saved: bool) {
+        result["publication"] = serde_json::json!(self);
+        if bundle_saved {
+            result["bundleSaved"] = true.into();
+        }
+        if self.status == "published" {
+            if let Some(number) = self.pr_number {
+                result["prNumber"] = number.into();
+            }
+            if let Some(url) = &self.pr_url {
+                result["prUrl"] = url.as_str().into();
+            }
+        }
+    }
+
+    // Keep the publisher's error in the result, but never store or act on
+    // a post-push refusal as a pre-write request for another Agent turn.
+    pub(super) fn recovery_code(&self) -> Option<&str> {
+        if self.published_sha.is_some() {
+            Some("publication_partial_write")
+        } else {
+            self.error_code.as_deref()
+        }
+    }
+
+    pub(super) fn uncertain(&self) -> bool {
+        self.status == "failed"
+            && recovery_action(self.recovery_code().unwrap_or_default())
+                == RecoveryAction::Reconcile
+    }
+}
+
+pub(super) fn publication_pending(data_dir: &Path, header: &DispatchRepoHeader) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(recoverable_entry_dir(data_dir, header).join("publication.pending")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
     )
 }
 
-fn bundle_git(args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    cmd
+// A new task ID can address the same recovery entry. The task journal alone
+// cannot fence that retry if the process dies after a push but before its reply.
+pub(super) fn begin_publication(
+    data_dir: &Path,
+    header: &DispatchRepoHeader,
+) -> crate::error::Result<PathBuf> {
+    let dir = recoverable_entry_dir(data_dir, header);
+    crate::private_fs::ensure_owned_dir(data_dir, &dir)?;
+    let pending = dir.join("publication.pending");
+    std::fs::File::create_new(&pending)?.sync_all()?;
+    #[cfg(unix)]
+    std::fs::File::open(&dir)?.sync_all()?;
+    Ok(pending)
 }
 
 /// Persist a verified clean local commit bundle inside `<managed_dir>/recoverable/`
-/// so retry attempts survive publication wait/transport failures or audit refusals.
+/// for safe retries, audit fixes or manual reconciliation.
 pub fn save_recoverable_commit(
     data_dir: &Path,
     header: &DispatchRepoHeader,
@@ -706,20 +923,20 @@ pub fn save_recoverable_commit(
     error_detail: Option<&str>,
 ) -> crate::error::Result<bool> {
     if repo.dirty
-        || !is_hex40(&repo.commit_sha)
+        || !valid_commit_id(&repo.commit_sha)
         || !valid_git_branch_name(&repo.branch)
-        || repo.branch != header.plan_branch
         || is_protected_branch(&repo.branch)
+        || inspect_scratch_repo(&repo.repo_dir).as_ref() != Some(repo)
+        || !matches_resource(repo, header)
     {
         return Ok(false);
     }
     let (Some(base_sha), Some(default_branch)) = (&repo.base_sha, &repo.default_branch) else {
         return Ok(false);
     };
-    if !is_hex40(base_sha) || !valid_git_branch_name(default_branch) {
+    if !valid_commit_id(base_sha) || !valid_git_branch_name(default_branch) {
         return Ok(false);
     }
-
     let entry_dir = recoverable_entry_dir(data_dir, header);
     crate::private_fs::ensure_owned_dir(data_dir, &entry_dir)?;
 
@@ -732,15 +949,12 @@ pub fn save_recoverable_commit(
             &format!("refs/remotes/origin/{}^{{commit}}", repo.branch),
         ],
     )
-    .filter(|sha| is_hex40(sha))
-    .map(|sha| sha.to_ascii_lowercase());
+    .filter(|sha| valid_commit_id(sha));
 
-    let bundle_tmp = entry_dir.join(format!(
-        "repo.bundle.tmp.{}",
-        std::process::id()
-    ));
+    let bundle_tmp = entry_dir.join(format!("repo.bundle.tmp.{}", std::process::id()));
     let bundle_path = entry_dir.join("repo.bundle");
-    let out = bundle_git(&["-C"])
+    let out = local_git()
+        .arg("-C")
         .arg(&repo.repo_dir)
         .arg("bundle")
         .arg("create")
@@ -787,12 +1001,10 @@ pub fn save_recoverable_commit(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(1024).collect::<String>());
     let meta = RecoverableCommitMeta {
-        repo_url: header.repo_url.clone(),
-        branch: repo.branch.clone(),
+        context: header.clone(),
         default_branch: default_branch.clone(),
         base_sha: base_sha.clone(),
         commit_sha: repo.commit_sha.clone(),
-        task_ids: header.task_ids.clone(),
         last_error_code: error_code.to_owned(),
         last_error_detail: detail,
         remote_branch_sha,
@@ -820,12 +1032,9 @@ pub fn clear_recoverable_commit(data_dir: &Path, header: &DispatchRepoHeader) {
     }
 }
 
-/// Materialize a saved recoverable bundle into `<work_dir>/repo`, restoring `origin`
-/// URL, `refs/remotes/origin/<defaultBranch>`, and checking out `<branch>` at `<commitSha>`.
-pub fn materialize_recoverable_commit(
+fn recoverable_metadata(
     data_dir: &Path,
     header: &DispatchRepoHeader,
-    work_dir: &Path,
 ) -> Option<RecoverableCommitMeta> {
     use std::io::Read as _;
 
@@ -835,17 +1044,135 @@ pub fn materialize_recoverable_commit(
     meta_file.read_to_end(&mut raw).ok()?;
     let meta: RecoverableCommitMeta = serde_json::from_slice(&raw).ok()?;
 
-    if meta.repo_url != header.repo_url
-        || meta.branch != header.plan_branch
-        || !valid_remote_repo_url(&meta.repo_url)
-        || !valid_git_branch_name(&meta.branch)
+    if meta.context != *header
+        || !valid_remote_repo_url(&header.repo_url)
+        || !valid_git_branch_name(&header.plan_branch)
         || !valid_git_branch_name(&meta.default_branch)
-        || !is_hex40(&meta.base_sha)
-        || !is_hex40(&meta.commit_sha)
+        || !valid_commit_id(&meta.base_sha)
+        || !valid_commit_id(&meta.commit_sha)
     {
         return None;
     }
-    let bundle_path = entry_dir.join("repo.bundle");
+    Some(meta)
+}
+
+/// Materialize only into a new directory. A native session may still own
+/// uncommitted work in the original checkout.
+pub fn materialize_recoverable_commit(
+    data_dir: &Path,
+    header: &DispatchRepoHeader,
+    work_dir: &Path,
+) -> Option<RecoverableCommitMeta> {
+    let meta = recoverable_metadata(data_dir, header)?;
+    restore_bundle(data_dir, &meta, work_dir, false)?;
+    Some(meta)
+}
+
+pub(super) enum RecoveryRequest {
+    Dispatch,
+    Resume { reuse: bool },
+    PublicationOnly(String),
+}
+
+pub(super) enum PreparedRecovery {
+    Hold,
+    Native,
+    Revise {
+        commit: String,
+        detail: Option<String>,
+    },
+    Republish(ScratchRepoState),
+}
+
+pub(super) fn prepare_recovery(
+    data_dir: &Path,
+    header: &DispatchRepoHeader,
+    work_dir: &Path,
+    enabled: bool,
+    request: RecoveryRequest,
+) -> crate::Result<PreparedRecovery> {
+    if publication_pending(data_dir, header) {
+        return Ok(PreparedRecovery::Hold);
+    }
+    let strict = matches!(request, RecoveryRequest::PublicationOnly(_));
+    let Some(meta) = recoverable_metadata(data_dir, header) else {
+        return Ok(if strict {
+            PreparedRecovery::Hold
+        } else {
+            PreparedRecovery::Native
+        });
+    };
+    let action = recovery_action(&meta.last_error_code);
+    if action == RecoveryAction::Reconcile {
+        return Ok(PreparedRecovery::Hold);
+    }
+    if let RecoveryRequest::PublicationOnly(commit) = &request {
+        if !enabled
+            || action != RecoveryAction::Republish
+            || *commit != meta.commit_sha
+            || is_protected_branch(&header.plan_branch)
+            || header.plan_branch == meta.default_branch
+            || meta
+                .remote_branch_sha
+                .as_deref()
+                .is_some_and(|sha| !valid_commit_id(sha))
+        {
+            return Ok(PreparedRecovery::Hold);
+        }
+    }
+    if !enabled {
+        return Ok(PreparedRecovery::Native);
+    }
+    let reuse = matches!(request, RecoveryRequest::Resume { reuse: true });
+    if !(reuse && work_dir.join("repo").try_exists()?)
+        && restore_bundle(data_dir, &meta, work_dir, strict).is_none()
+    {
+        if strict {
+            return Ok(PreparedRecovery::Hold);
+        }
+        return Err(crate::error::entry_error(
+            "publication_recovery_failed",
+            "The saved checkout could not be restored safely.",
+        ));
+    }
+    if matches!(request, RecoveryRequest::Resume { .. }) || action == RecoveryAction::Revise {
+        return Ok(PreparedRecovery::Revise {
+            commit: meta.commit_sha,
+            detail: (meta.last_error_code == "publication_audit_refused")
+                .then_some(meta.last_error_detail)
+                .flatten(),
+        });
+    }
+    let Some(repo) = inspect_scratch_repo(work_dir) else {
+        if strict {
+            return Ok(PreparedRecovery::Hold);
+        }
+        return Err(crate::error::entry_error(
+            "publication_target_mismatch",
+            "The recovered checkout could not be verified.",
+        ));
+    };
+    if strict
+        && (repo.dirty
+            || repo.repo_dir != work_dir.join("repo")
+            || repo.commit_sha != meta.commit_sha
+            || repo.branch != header.plan_branch
+            || repo.base_sha.as_ref() != Some(&meta.base_sha)
+            || repo.default_branch.as_ref() != Some(&meta.default_branch))
+    {
+        return Ok(PreparedRecovery::Hold);
+    }
+    Ok(PreparedRecovery::Republish(repo))
+}
+
+fn restore_bundle(
+    data_dir: &Path,
+    meta: &RecoverableCommitMeta,
+    work_dir: &Path,
+    require_tip: bool,
+) -> Option<()> {
+    let header = &meta.context;
+    let bundle_path = recoverable_entry_dir(data_dir, header).join("repo.bundle");
     let bundle_meta = std::fs::symlink_metadata(&bundle_path).ok()?;
     if bundle_meta.file_type().is_symlink() || !bundle_meta.is_file() {
         return None;
@@ -853,94 +1180,70 @@ pub fn materialize_recoverable_commit(
 
     crate::private_fs::ensure_owned_dir(data_dir, work_dir).ok()?;
     let repo_dst = work_dir.join("repo");
-    if repo_dst.exists() {
-        std::fs::remove_dir_all(&repo_dst).ok()?;
-    }
-
-    let cloned = bundle_git(&["clone", "-q"])
-        .arg(&bundle_path)
-        .arg(&repo_dst)
-        .output()
-        .ok()?;
-    if !cloned.status.success() {
-        let _ = std::fs::remove_dir_all(&repo_dst);
-        return None;
-    }
-
-    let preserved_default = format!("refs/remotes/origin/{}", meta.default_branch);
-    if let Some(remote_refs) = git_trim(
-        &repo_dst,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/remotes/origin",
-        ],
-    ) {
-        for remote_ref in remote_refs.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            if remote_ref != "refs/remotes/origin/HEAD" && remote_ref != preserved_default {
-                let ok = bundle_git(&["-C"])
-                    .arg(&repo_dst)
-                    .args(["update-ref", "-d", remote_ref])
-                    .output()
-                    .is_ok_and(|o| o.status.success());
-                if !ok {
-                    let _ = std::fs::remove_dir_all(&repo_dst);
-                    return None;
-                }
-            }
-        }
-    }
-
-    let origin_ref = format!("refs/remotes/origin/{}", meta.default_branch);
-    let head_symref = format!("refs/remotes/origin/{}", meta.default_branch);
-    let steps: [&[&str]; 4] = [
-        &["remote", "set-url", "origin", &meta.repo_url],
-        &["update-ref", &origin_ref, &meta.base_sha],
-        &["symbolic-ref", "refs/remotes/origin/HEAD", &head_symref],
-        &["checkout", "-q", "-B", &meta.branch, &meta.commit_sha],
-    ];
-    for args in steps {
-        let ok = bundle_git(&["-C"])
-            .arg(&repo_dst)
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !ok {
-            let _ = std::fs::remove_dir_all(&repo_dst);
-            return None;
-        }
-    }
-    if let Some(remote_branch_sha) = meta.remote_branch_sha.as_deref() {
-        if is_hex40(remote_branch_sha) && meta.branch != meta.default_branch {
-            let branch_ref = format!("refs/remotes/origin/{}", meta.branch);
-            let ok = bundle_git(&["-C"])
-                .arg(&repo_dst)
-                .args(["update-ref", &branch_ref, remote_branch_sha])
-                .output()
-                .is_ok_and(|o| o.status.success());
-            if !ok {
-                let _ = std::fs::remove_dir_all(&repo_dst);
+    std::fs::create_dir(&repo_dst).ok()?;
+    let restore = || {
+        let git = |args: &[&str]| git_trim(&repo_dst, args);
+        let format = if meta.commit_sha.len() == 64 {
+            "sha256"
+        } else {
+            "sha1"
+        };
+        git(&["init", "-q", &format!("--object-format={format}")])?;
+        // An older commit can still be present as an ancestor in a replaced bundle.
+        if require_tip {
+            let branch = format!("refs/heads/{}", header.plan_branch);
+            let tip = git(&["bundle", "list-heads", bundle_path.to_str()?, &branch])?;
+            if tip != format!("{} {branch}", meta.commit_sha) {
                 return None;
             }
         }
-    }
-
-    let head = git_trim(&repo_dst, &["rev-parse", "HEAD"])?;
-    if !head.eq_ignore_ascii_case(&meta.commit_sha) {
+        local_git()
+            .arg("-C")
+            .arg(&repo_dst)
+            .args(["bundle", "unbundle"])
+            .arg(&bundle_path)
+            .stdout(Stdio::null())
+            .output()
+            .ok()?
+            .status
+            .success()
+            .then_some(())?;
+        git(&["remote", "add", "origin", &header.repo_url])?;
+        let origin_ref = format!("refs/remotes/origin/{}", meta.default_branch);
+        git(&["update-ref", &origin_ref, &meta.base_sha])?;
+        git(&["symbolic-ref", "refs/remotes/origin/HEAD", &origin_ref])?;
+        if let Some(sha) = meta.remote_branch_sha.as_deref() {
+            if valid_commit_id(sha) && header.plan_branch != meta.default_branch {
+                let branch_ref = format!("refs/remotes/origin/{}", header.plan_branch);
+                git(&["update-ref", &branch_ref, sha])?;
+            }
+        }
+        git(&[
+            "checkout",
+            "-q",
+            "-b",
+            &header.plan_branch,
+            &meta.commit_sha,
+        ])?;
+        (git(&["rev-parse", "HEAD"])? == meta.commit_sha).then_some(())
+    };
+    if restore().is_none() {
         let _ = std::fs::remove_dir_all(&repo_dst);
         return None;
     }
-    Some(meta)
+    Some(())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::managed::tests::work_context;
+    use serde_json::json;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     fn run_git(dir: &Path, args: &[&str]) {
-        assert!(Command::new("git")
+        assert!(local_git()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -1090,6 +1393,14 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
                 "publication_invalid_result",
             ),
             (
+                r#"echo '{"status":"failed","errorCode":"publication_not_applied","prNumber":1}'"#,
+                "publication_invalid_result",
+            ),
+            (
+                r#"echo '{"status":"failed","errorCode":"publication_spawn_failed"}'"#,
+                "publication_command_failed",
+            ),
+            (
                 r#"printf '{"status":"failed","errorCode":"publisher_refused","detail":"%s"}' "$MESHRIX_DEVICE_CREDENTIAL"; exit 1"#,
                 "publisher_refused",
             ),
@@ -1112,6 +1423,121 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
         settings.timeout_secs = Some(1);
         let outcome = publish_scratch_repo(&settings, &state, None).await;
         assert_eq!(outcome.error_code.as_deref(), Some("publication_timed_out"));
+        assert!(outcome.uncertain());
+    }
+
+    #[test]
+    fn published_sha_requires_explicit_consistent_failure_evidence() {
+        let repo = ScratchRepoState {
+            repo_dir: PathBuf::new(),
+            commit_sha: "a".repeat(40),
+            branch: "feature/partial".into(),
+            default_branch: Some("main".into()),
+            base_sha: Some("b".repeat(40)),
+            dirty: false,
+        };
+        let sha = &repo.commit_sha;
+        let decode = |reply: serde_json::Value| {
+            decode_reply(
+                &repo,
+                true,
+                &serde_json::to_vec(&reply).unwrap(),
+                None,
+                None,
+            )
+        };
+        for code in [
+            "publication_spawn_failed",
+            "publication_auth_required",
+            "publication_config_invalid",
+        ] {
+            let forged = decode(json!({"status":"failed", "errorCode":code}));
+            assert_eq!(
+                forged.error_code.as_deref(),
+                Some("publication_command_failed")
+            );
+            assert!(forged.uncertain());
+        }
+        for code in ["publication_pr_failed", "publication_audit_refused"] {
+            let absent = decode(json!({"status":"failed", "errorCode":code, "commitSha":sha}));
+            assert!(absent.published_sha.is_none());
+            assert_eq!(absent.uncertain(), code == "publication_pr_failed");
+            let confirmed =
+                decode(json!({"status":"failed", "errorCode":code, "publishedSha":sha}));
+            assert_eq!(confirmed.published_sha.as_ref(), Some(sha));
+            assert!(confirmed.uncertain());
+            assert_eq!(
+                recovery_action(confirmed.recovery_code().unwrap()),
+                RecoveryAction::Reconcile
+            );
+        }
+        for invalid in [
+            json!(null),
+            json!(true),
+            json!(42),
+            json!([]),
+            json!(""),
+            json!("not-a-commit"),
+            json!("0".repeat(40)),
+            json!(sha.to_uppercase()),
+        ] {
+            let outcome = decode(
+                json!({"status":"failed", "errorCode":"publication_audit_refused", "publishedSha":invalid}),
+            );
+            assert!(outcome.uncertain(), "{invalid}");
+            assert!(outcome.published_sha.is_none());
+        }
+        for invalid in [
+            json!({"status":"failed", "errorCode":"publication_not_applied", "publishedSha":sha}),
+            json!({"status":"failed", "errorCode":"publication_spawn_failed", "publishedSha":sha}),
+            json!({"status":"failed", "errorCode":"publication_pr_failed", "publishedSha":sha, "prNumber":1}),
+            json!({"status":"failed", "errorCode":"publication_pr_failed", "publishedSha":sha, "commitSha":"wrong"}),
+            json!({"status":"published", "errorCode":"publication_pr_failed", "publishedSha":sha}),
+            json!({"status":"published", "publishedSha":"wrong"}),
+        ] {
+            let outcome = decode(invalid);
+            assert!(outcome.uncertain());
+            assert!(outcome.published_sha.is_none());
+        }
+        let success = decode(json!({"status":"published", "commitSha":sha}));
+        assert_eq!(success.status, "published");
+        assert!(success.published_sha.is_none());
+    }
+
+    #[test]
+    fn only_confirmed_no_effect_allows_publication_retry() {
+        for code in [
+            "publication_push_failed",
+            "publication_pr_failed",
+            "publication_expired",
+            "publication_timed_out",
+            "publication_invalid_result",
+            "publication_command_failed",
+            "unrecognized",
+        ] {
+            assert_eq!(recovery_action(code), RecoveryAction::Reconcile, "{code}");
+        }
+        for code in [
+            "publication_not_applied",
+            "publication_spawn_failed",
+            "publication_auth_required",
+            "publication_config_invalid",
+        ] {
+            assert_eq!(recovery_action(code), RecoveryAction::Republish, "{code}");
+        }
+        assert_eq!(
+            recovery_action("publication_audit_refused"),
+            RecoveryAction::Revise
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut header =
+            parse_dispatch_repo_header_from_input(&json!({"workContext": work_context()})).unwrap();
+        assert!(!publication_pending(dir.path(), &header));
+        begin_publication(dir.path(), &header).unwrap();
+        assert!(publication_pending(dir.path(), &header));
+        assert!(begin_publication(dir.path(), &header).is_err());
+        header.generation += 1;
+        assert!(!publication_pending(dir.path(), &header));
     }
 
     #[test]
@@ -1189,24 +1615,33 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
     }
 
     #[test]
+    fn signed_origin_requires_a_unique_fetch_and_push_destination() {
+        let header =
+            parse_dispatch_repo_header_from_input(&json!({"workContext": work_context()})).unwrap();
+        let (tmp, repo) = make_scratch_repo(&header.plan_branch, true);
+        let state = inspect_scratch_repo(tmp.path()).unwrap();
+        assert!(!matches_resource(&state, &header));
+        run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+        assert!(matches_resource(&state, &header));
+        let other = "https://example.org/other.git";
+        run_git(&repo, &["remote", "set-url", "--push", "origin", other]);
+        assert!(!matches_resource(&state, &header));
+        run_git(
+            &repo,
+            &["remote", "set-url", "--push", "origin", &header.repo_url],
+        );
+        run_git(&repo, &["remote", "set-url", "--add", "origin", other]);
+        assert!(!matches_resource(&state, &header));
+        run_git(&repo, &["config", "filter.external.clean", "false"]);
+        assert!(inspect_scratch_repo(tmp.path()).is_none());
+        let other_work = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&repo, other_work.path().join("repo")).unwrap();
+        assert!(inspect_scratch_repo(other_work.path()).is_none());
+    }
+
+    #[test]
     fn parse_and_roundtrip_recoverable_commit_bundle() {
-        let prompt = "Repository: https://github.com/example-org/sample-repo.git\n\
-Plan branch: refactor/hot-reload-singleton-config\n\
-Batch: batch_123\n\
-\n\
-[task_3edc9bd93e69] Hot reload singleton\n";
-        let header = parse_dispatch_repo_header(prompt).unwrap();
-        assert_eq!(header.repo_url, "https://github.com/example-org/sample-repo.git");
-        assert_eq!(header.plan_branch, "refactor/hot-reload-singleton-config");
-        assert!(!header.is_repair);
-        assert_eq!(header.task_ids, vec!["task_3edc9bd93e69"]);
-
-        // Verification prompts must never trigger recovery cache.
-        assert!(parse_dispatch_repo_header(&format!(
-            "Repository: https://github.com/example-org/sample-repo.git\nPlan branch: feat/x\nVerification Batch: b1\n"
-        ))
-        .is_none());
-
+        let mut input = json!({"workContext": work_context()});
         let data_dir = tempfile::tempdir().unwrap();
         let src = tempfile::tempdir().unwrap();
         let src_repo = src.path().join("repo");
@@ -1219,12 +1654,28 @@ Batch: batch_123\n\
         run_git(&src_repo, &["add", "README.md"]);
         run_git(&src_repo, &["commit", "-qm", "base"]);
         let base = git_trim(&src_repo, &["rev-parse", "HEAD"]).unwrap();
-        run_git(&src_repo, &["update-ref", "refs/remotes/origin/release", &base]);
+        run_git(
+            &src_repo,
+            &["update-ref", "refs/remotes/origin/release", &base],
+        );
+        input["workContext"]["resource"]["baseCommit"] = json!(base);
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+        run_git(&src_repo, &["remote", "add", "origin", &header.repo_url]);
         run_git(&src_repo, &["checkout", "-qb", &header.plan_branch]);
         fs::write(src_repo.join("README.md"), "work\n").unwrap();
         run_git(&src_repo, &["commit", "-qam", "work"]);
         let state = inspect_scratch_repo(src.path()).unwrap();
 
+        let mut unrelated = header.clone();
+        unrelated.base_commit = Some("a".repeat(40));
+        assert!(!save_recoverable_commit(
+            data_dir.path(),
+            &unrelated,
+            &state,
+            "publication_push_failed",
+            None,
+        )
+        .unwrap());
         assert!(save_recoverable_commit(
             data_dir.path(),
             &header,
@@ -1235,8 +1686,23 @@ Batch: batch_123\n\
         .unwrap());
 
         let restore_work = data_dir.path().join("managed/spool/t_restore/work");
+        let mut other = header.clone();
+        other.binding_id.push('2');
+        assert!(materialize_recoverable_commit(data_dir.path(), &other, &restore_work).is_none());
+        other = header.clone();
+        other.generation += 1;
+        clear_recoverable_commit(data_dir.path(), &other);
+        assert!(materialize_recoverable_commit(data_dir.path(), &other, &restore_work).is_none());
+        other = header.clone();
+        other.base_commit = None;
+        assert!(materialize_recoverable_commit(data_dir.path(), &other, &restore_work).is_none());
+        other = header.clone();
+        other.task_ids.pop();
+        assert!(materialize_recoverable_commit(data_dir.path(), &other, &restore_work).is_none());
+        assert!(!restore_work.exists());
         let meta = materialize_recoverable_commit(data_dir.path(), &header, &restore_work)
             .expect("materialized");
+        assert_eq!(meta.context, header);
         assert_eq!(meta.commit_sha, state.commit_sha);
         assert_eq!(meta.base_sha, base);
         assert_eq!(meta.default_branch, "release");
@@ -1270,19 +1736,24 @@ Batch: batch_123\n\
         assert_eq!(restored.base_sha.as_deref(), Some(base.as_str()));
         assert!(!restored.dirty);
 
-        clear_recoverable_commit(data_dir.path(), &header);
+        fs::write(restored_repo.join("work-in-progress"), "local changes").unwrap();
         assert!(materialize_recoverable_commit(data_dir.path(), &header, &restore_work).is_none());
+        assert_eq!(
+            fs::read_to_string(restored_repo.join("work-in-progress")).unwrap(),
+            "local changes"
+        );
+        clear_recoverable_commit(data_dir.path(), &header);
+        let next_work = data_dir.path().join("managed/spool/t_next/work");
+        assert!(materialize_recoverable_commit(data_dir.path(), &header, &next_work).is_none());
     }
+
     #[test]
     fn recoverable_commit_restores_existing_remote_branch_sha() {
-        let header = DispatchRepoHeader {
-            repo_url: "https://github.com/example-org/sample-repo.git".to_owned(),
-            plan_branch: "feature/existing-remote".to_owned(),
-            is_repair: false,
-            task_ids: vec!["task_existing".to_owned()],
-        };
+        let input = json!({"workContext": work_context()});
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
         let data_dir = tempfile::tempdir().unwrap();
-        let (src, _repo) = make_scratch_repo(&header.plan_branch, true);
+        let (src, repo) = make_scratch_repo(&header.plan_branch, true);
+        run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
         let state = inspect_scratch_repo(src.path()).unwrap();
         let base = state.base_sha.clone().unwrap();
         run_git(
@@ -1303,7 +1774,9 @@ Batch: batch_123\n\
         )
         .unwrap());
 
-        let restore_work = data_dir.path().join("managed/spool/t_restore_existing/work");
+        let restore_work = data_dir
+            .path()
+            .join("managed/spool/t_restore_existing/work");
         let meta = materialize_recoverable_commit(data_dir.path(), &header, &restore_work)
             .expect("materialized");
         assert_eq!(meta.remote_branch_sha.as_deref(), Some(base.as_str()));
@@ -1324,57 +1797,229 @@ Batch: batch_123\n\
             Some(state.commit_sha.as_str())
         );
     }
+}
+
+#[cfg(test)]
+mod work_context_tests {
+    use super::parse_dispatch_repo_header_from_input;
+    use crate::managed::schema::{agent_input_schema, compile_managed_schema, MAX_SAFE_INTEGER};
+    use crate::managed::tests::work_context;
+    use serde_json::json;
 
     #[test]
-    fn parses_structured_dispatch_input_before_legacy_prompt_header() {
-        let input = serde_json::json!({
-            "prompt": "Repository: https://github.com/example-org/legacy.git\nPlan branch: feature/legacy\n",
-            "dispatch": {
-                "schemaVersion": 1,
-                "kind": "repair",
-                "projectKey": "example",
-                "branch": "feature/structured",
-                "attempt": 2,
-                "repairAttempt": 1,
-                "repositories": [{
-                    "provider": "github",
-                    "owner": "example-org",
-                    "name": "sample-repo",
-                    "slug": "example-org/sample-repo",
-                    "url": "https://github.com/example-org/sample-repo.git"
-                }],
-                "tasks": [
-                    { "id": "task_b", "title": "B" },
-                    { "id": "task_a", "title": "A" }
-                ],
-                "executionPolicy": {
-                    "readOnly": false,
-                    "pushPolicy": "endpoint_gate",
-                    "sandboxScope": "scratch_repo"
-                }
-            }
-        });
-        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
-        assert_eq!(header.repo_url, "https://github.com/example-org/sample-repo.git");
-        assert_eq!(header.plan_branch, "feature/structured");
-        assert!(header.is_repair);
-        assert_eq!(header.task_ids, vec!["task_a", "task_b"]);
-
-        let legacy = serde_json::json!({
-            "prompt": "Repository: https://github.com/example-org/legacy.git\nPlan branch: feature/legacy\n[task_1] Legacy\n"
-        });
-        let header = parse_dispatch_repo_header_from_input(&legacy).unwrap();
-        assert_eq!(header.repo_url, "https://github.com/example-org/legacy.git");
-        assert_eq!(header.plan_branch, "feature/legacy");
-        assert!(!header.is_repair);
-        assert_eq!(header.task_ids, vec!["task_1"]);
-
-        let mut verifier = input.clone();
-        verifier["dispatch"]["kind"] = serde_json::json!("verifier");
-        assert!(parse_dispatch_repo_header_from_input(&verifier).is_none());
-        let mut observation = input.clone();
-        observation["dispatch"]["kind"] = serde_json::json!("observation");
-        assert!(parse_dispatch_repo_header_from_input(&observation).is_none());
+    fn parses_work_context_and_sorts_unique_ids() {
+        let mut input = json!({"prompt": "Continue work.", "workContext": work_context()});
+        input["workContext"]["bindingId"] = json!("é".repeat(256));
+        input["workContext"]["generation"] = json!(MAX_SAFE_INTEGER);
+        input["workContext"]["workIds"] = json!(["task_2", "A:b.c-d", "task_1", "a/b", "工作 3"]);
+        for len in [40, 64] {
+            let sha = "0123456789abcdef".repeat(4)[..len].to_string();
+            input["workContext"]["resource"]["baseCommit"] = json!(sha);
+            crate::managed::schema::validate_agent_input(&input).unwrap();
+            let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+            assert_eq!(header.binding_id, "é".repeat(256));
+            assert_eq!(header.generation, MAX_SAFE_INTEGER);
+            assert_eq!(
+                header.repo_url,
+                "https://github.com/example-org/sample-repo.git"
+            );
+            assert_eq!(header.plan_branch, "feat/recovery-test");
+            assert_eq!(header.base_commit, Some(sha));
+            assert_eq!(
+                header.task_ids,
+                ["A:b.c-d", "a/b", "task_1", "task_2", "工作 3"]
+            );
+        }
     }
 
+    #[test]
+    fn git_resource_url_is_checked_before_normalization_in_schema_and_parser() {
+        let schema = compile_managed_schema(&agent_input_schema()).unwrap();
+        let format = compile_managed_schema(&json!({"type": "string", "format": "url"})).unwrap();
+        let mut input = json!({"prompt": "Continue work.", "workContext": work_context()});
+        for (url, valid) in [
+            ("https://example.invalid/org/repo.git", true),
+            ("http://example.invalid:8080/org/repo.git", true),
+            ("https://example.invalid/org/@repo.git", true),
+            ("HTTPS://example.invalid/org/repo.git", false),
+            ("https://user:pass@example.invalid/repo.git", false),
+            ("https://user@example.invalid/repo.git", false),
+            ("https://:pass@example.invalid/repo.git", false),
+            ("https://@example.invalid/repo.git", false),
+            ("https://", false),
+            ("https:///repo.git", false),
+            ("https:example.invalid/repo.git", false),
+            ("https:example.invalid/?next=https://example.invalid", false),
+            ("file:///repo", false),
+            (r"https://example.invalid/org\repo", false),
+            (" https://example.invalid/repo.git", false),
+            ("https://example.invalid/repo.git\n", false),
+            ("https://example.invalid/repo name.git", false),
+            ("https://example.invalid/repo\u{2003}name.git", false),
+            ("https://example.invalid/repo\u{feff}name.git", false),
+            ("https://example.invalid/repo\tname.git", false),
+            ("https://example.invalid/\x00repo", false),
+            ("https://example.invalid/\x7frepo", false),
+        ] {
+            input["workContext"]["resource"]["url"] = json!(url);
+            assert_eq!(format.is_valid(&json!(url)), valid, "format: {url:?}");
+            assert_eq!(schema.is_valid(&input), valid, "schema: {url:?}");
+            assert_eq!(
+                crate::managed::schema::validate_agent_input(&input).is_ok(),
+                valid,
+                "input: {url:?}"
+            );
+            assert_eq!(
+                parse_dispatch_repo_header_from_input(&input).is_some(),
+                valid,
+                "parser: {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_branch_rules_match_the_published_schema() {
+        let schema = compile_managed_schema(&agent_input_schema()).unwrap();
+        let mut input = json!({"prompt": "Continue work.", "workContext": work_context()});
+        let mut check = |branch: &str, valid: bool| {
+            input["workContext"]["resource"]["branch"] = json!(branch);
+            assert_eq!(schema.is_valid(&input), valid, "schema: {branch:?}");
+            assert_eq!(
+                parse_dispatch_repo_header_from_input(&input).is_some(),
+                valid,
+                "parser: {branch:?}"
+            );
+        };
+        for branch in [
+            "head",
+            "feature/HEAD",
+            "a@b",
+            "feature/新建",
+            "topic.locked",
+        ] {
+            check(branch, true);
+        }
+        for branch in [
+            "",
+            "@",
+            "HEAD",
+            "-topic",
+            "a..b",
+            "a@{b",
+            "a.",
+            "/a",
+            "a/",
+            "a//b",
+            ".hidden",
+            "a/.hidden",
+            "a.lock",
+            "a.lock/b",
+            "topic/nested.lock",
+            "topic/.lock/foo",
+        ] {
+            check(branch, false);
+        }
+        for ch in [
+            '\0', '\t', '\n', '\x1f', ' ', '\x7f', '~', '^', ':', '?', '*', '[', '\\',
+        ] {
+            check(&format!("a{ch}b"), false);
+        }
+    }
+
+    #[test]
+    fn work_identifiers_have_the_same_schema_and_parser_bounds() {
+        let schema = compile_managed_schema(&agent_input_schema()).unwrap();
+        let mut input = json!({"prompt": "Continue work.", "workContext": work_context()});
+        for path in ["/workContext/bindingId", "/workContext/workIds/0"] {
+            let original = input.pointer(path).unwrap().clone();
+            for (id, valid) in [
+                ("𐐀".repeat(256), true),
+                ("𐐀".repeat(257), false),
+                ("  工作 / 3  ".to_owned(), true),
+                (" \u{feff}\u{2003}".to_owned(), false),
+                ("x\0y".to_owned(), false),
+                ("x\ty".to_owned(), false),
+                ("x\ny".to_owned(), false),
+                ("x\x1fy".to_owned(), false),
+                ("x\x7fy".to_owned(), false),
+            ] {
+                *input.pointer_mut(path).unwrap() = json!(id);
+                assert_eq!(schema.is_valid(&input), valid, "schema: {path} {id:?}");
+                assert_eq!(
+                    parse_dispatch_repo_header_from_input(&input).is_some(),
+                    valid,
+                    "parser: {path} {id:?}"
+                );
+            }
+            *input.pointer_mut(path).unwrap() = original;
+        }
+        input["workContext"]["workIds"] = json!(["a", "b", "a"]);
+        assert!(!schema.is_valid(&input));
+        assert!(parse_dispatch_repo_header_from_input(&input).is_none());
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_malformed_work_context() {
+        let input = json!({"prompt": "Continue work.", "workContext": work_context()});
+        let reject = |invalid: serde_json::Value| {
+            assert!(
+                parse_dispatch_repo_header_from_input(&invalid).is_none(),
+                "{invalid}"
+            );
+            assert!(
+                crate::managed::schema::validate_agent_input(&invalid).is_err(),
+                "{invalid}"
+            );
+        };
+        let mut ambiguous = input.clone();
+        ambiguous["dispatch"] = json!(null);
+        reject(ambiguous);
+        for (pointer, key, value) in [
+            ("", "workContext", json!([])),
+            ("/workContext", "unknown", json!(true)),
+            ("/workContext", "schemaVersion", json!(2)),
+            ("/workContext", "schemaVersion", json!(1.0)),
+            ("/workContext", "schemaVersion", json!("1")),
+            ("/workContext", "bindingId", json!("")),
+            ("/workContext", "bindingId", json!(" \t ")),
+            ("/workContext", "bindingId", json!("é".repeat(257))),
+            ("/workContext", "generation", json!(0)),
+            ("/workContext", "generation", json!(MAX_SAFE_INTEGER + 1)),
+            ("/workContext", "generation", json!(-1)),
+            ("/workContext", "generation", json!(1.0)),
+            ("/workContext", "generation", json!(1.5)),
+            ("/workContext", "resource", json!(null)),
+            ("/workContext/resource", "unknown", json!(true)),
+            ("/workContext/resource", "type", json!("file")),
+            ("/workContext/resource", "branch", json!("bad..branch")),
+            ("/workContext/resource", "baseCommit", json!(null)),
+            ("/workContext/resource", "baseCommit", json!("A".repeat(40))),
+            ("/workContext/resource", "baseCommit", json!("a".repeat(41))),
+            ("/workContext/resource", "baseCommit", json!("g".repeat(64))),
+            ("/workContext", "workIds", json!([])),
+            ("/workContext", "workIds", json!(["a", "b", "a"])),
+            ("/workContext", "workIds", json!(["a", ""])),
+            ("/workContext", "workIds", json!(["a", 5])),
+            ("/workContext", "workIds", json!(["   "])),
+            ("/workContext", "workIds", json!(["a\u{007f}b"])),
+            ("/workContext", "workIds", json!(["\u{0000}"])),
+            ("/workContext", "workIds", json!(["a\n"])),
+        ] {
+            let mut invalid = input.clone();
+            invalid.pointer_mut(pointer).unwrap()[key] = value;
+            reject(invalid);
+        }
+        for pointer in ["/workContext", "/workContext/resource"] {
+            for key in input.pointer(pointer).unwrap().as_object().unwrap().keys() {
+                let mut invalid = input.clone();
+                invalid
+                    .pointer_mut(pointer)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+                reject(invalid);
+            }
+        }
+    }
 }
