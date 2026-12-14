@@ -409,16 +409,17 @@ pub fn list_quarantined(data_dir: &Path) -> Result<Vec<ManagedJournalRecord>> {
         .collect())
 }
 
-/// Remove a quarantined mailbox item at the local operator's explicit request.
-/// Active work is never removed through this surface.
+fn can_evict(record: &ManagedJournalRecord) -> bool {
+    record.state == "uploaded" || (record.state == "quarantined" && record.upload_complete)
+}
+
+/// Remove an acknowledged quarantine at the local operator's explicit request.
 pub fn dismiss_quarantined(data_dir: &Path, task_id: &str) -> Result<bool> {
     with_journal_lock(data_dir, || {
         let Some(record) = load_record(data_dir, task_id)? else {
             return Ok(false);
         };
-        if record.quarantine_reasons.is_empty()
-            || matches!(record.state.as_str(), "accepted" | "launched" | "resolved")
-        {
+        if record.quarantine_reasons.is_empty() || !can_evict(&record) {
             return Ok(false);
         }
         std::fs::remove_file(record_path(data_dir, task_id)).map_err(|e| {
@@ -432,9 +433,7 @@ pub fn dismiss_quarantined(data_dir: &Path, task_id: &str) -> Result<bool> {
     })
 }
 
-/// Enforce the local mailbox retention quota. Only terminal uploaded or
-/// quarantined records are eligible; accepted, launched and resolved active
-/// or upload-pending records are never pruned.
+/// The retention quota is soft while active or unacknowledged work exceeds it.
 pub fn prune_mailbox(data_dir: &Path, max_retained: usize) -> Result<usize> {
     with_journal_lock(data_dir, || {
         let records = all_records(data_dir)?;
@@ -442,10 +441,8 @@ pub fn prune_mailbox(data_dir: &Path, max_retained: usize) -> Result<usize> {
             return Ok(0);
         }
         let mut excess = records.len() - max_retained;
-        let mut terminal: Vec<ManagedJournalRecord> = records
-            .into_iter()
-            .filter(|record| matches!(record.state.as_str(), "uploaded" | "quarantined"))
-            .collect();
+        let mut terminal: Vec<ManagedJournalRecord> =
+            records.into_iter().filter(can_evict).collect();
         terminal.sort_by(|a, b| {
             a.received_at_epoch_secs
                 .cmp(&b.received_at_epoch_secs)
@@ -668,6 +665,18 @@ pub fn record_outcome(
         }
         if record.outcome.is_some() {
             if outcome_matches(&record, &outcome) {
+                // A retry can see the prior rename even if its directory
+                // flush failed. Do not release a publication fence on that alone.
+                #[cfg(unix)]
+                std::fs::File::open(journal_dir(data_dir))
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|e| {
+                        entry_error(
+                            "managed_journal_write_failed",
+                            "Could not flush the journal.",
+                        )
+                        .caused_by(e)
+                    })?;
                 return Ok(record);
             }
             return Err(entry_error(

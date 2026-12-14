@@ -173,7 +173,7 @@ fn child_executable(mode: &str) -> (String, Vec<String>, BTreeMap<String, String
     )
 }
 
-fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
+pub(super) fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
     ManagedConfig {
         schema: MANAGED_CONFIG_SCHEMA.to_string(),
         server_origin: origin.to_string(),
@@ -194,6 +194,8 @@ fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
         lease_timeout_ms: None,
         progress_flush_ms: None,
         upload_retry_ms: Some(20),
+        backoff: Default::default(),
+        wake: Default::default(),
         security: super::config::ManagedSecuritySettings {
             allow_unsigned_without_policy: true,
             ..Default::default()
@@ -749,12 +751,21 @@ async fn managed_idle_polls_back_off_after_the_server_wait() {
 
 #[tokio::test]
 async fn managed_control_only_poll_has_no_server_wait_and_wakes_on_slot_release() {
+    check_slot_release(false).await;
+}
+
+#[tokio::test]
+async fn managed_slot_release_during_timer_reload_is_not_lost() {
+    check_slot_release(true).await;
+}
+
+async fn check_slot_release(during_reload: bool) {
     let dir = tempfile::tempdir().unwrap();
     let task = assignment(json!({}));
     let hooks = super::test_hooks::install(dir.path(), &task.task_id);
-    let (spawned, release) = hooks.gate_spawn();
-    let (control, control_seen) = oneshot::channel();
-    let control = Mutex::new(Some(control));
+    let (spawned, release) = hooks.before_spawn.arm();
+    let poll = super::test_hooks::install(dir.path(), super::test_hooks::POLL_OWNER);
+    let waiting = poll.waiting_for_slot.listen();
     let (refilled, refill_seen) = oneshot::channel();
     let refilled = Mutex::new(Some(refilled));
     let first = std::sync::atomic::AtomicBool::new(true);
@@ -764,12 +775,10 @@ async fn managed_control_only_poll_has_no_server_wait_and_wakes_on_slot_release(
             let assignments = if first.swap(false, Ordering::SeqCst) {
                 json!([task])
             } else {
-                if body["batchSize"] == 0 {
-                    if let Some(signal) = control.lock().unwrap().take() {
+                if body["batchSize"] != 0 {
+                    if let Some(signal) = refilled.lock().unwrap().take() {
                         signal.send(()).unwrap();
                     }
-                } else if let Some(signal) = refilled.lock().unwrap().take() {
-                    signal.send(()).unwrap();
                 }
                 json!([])
             };
@@ -785,16 +794,29 @@ async fn managed_control_only_poll_has_no_server_wait_and_wakes_on_slot_release(
     config.heartbeat_ms = None;
     config.lease_timeout_ms = Some(90_000);
     let runtime = runtime(dir.path(), &config);
+    let owner = runtime.control_handle();
     let stop = runtime.stop_handle();
     tokio::time::timeout(Duration::from_secs(5), async {
         let (result, ()) = tokio::join!(runtime.run(), async {
             spawned.await.unwrap();
-            control_seen.await.unwrap();
-            // Let the fast control reply put the poll loop into its 30s
-            // wait, with the command still holding the sole slot.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            waiting.await.unwrap();
             assert_eq!(server.hits("/api/endpoints/worker/poll").len(), 2);
-            release.send(()).unwrap();
+            if during_reload {
+                let mut events = owner.subscribe();
+                let (reading, finish) = poll.during_refresh.arm();
+                config.wake.read_slice_ms = 100;
+                save_managed_config(dir.path(), &config).unwrap();
+                owner.reload_config();
+                reading.await.unwrap();
+                release.send(()).unwrap();
+                while !matches!(
+                    events.recv().await.unwrap(),
+                    super::runtime::ManagedRuntimeEvent::TaskFinished { .. }
+                ) {}
+                finish.send(()).unwrap();
+            } else {
+                release.send(()).unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(2), refill_seen)
                 .await
                 .expect("slot release did not wake the poll loop")
@@ -814,6 +836,57 @@ async fn managed_control_only_poll_has_no_server_wait_and_wakes_on_slot_release(
 }
 
 #[tokio::test]
+async fn managed_catalog_revocation_drains_live_task_during_poll_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = assignment(json!({}));
+    let task_id = task.task_id.clone();
+    let hooks = super::test_hooks::install(dir.path(), &task_id);
+    let (spawning, release) = hooks.before_spawn.arm();
+    let cancelled = hooks.cancel_seen.listen();
+    let poll = super::test_hooks::install(dir.path(), super::test_hooks::POLL_OWNER);
+    let backing_off = poll.poll_retry.listen();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/catalog" if first.swap(false, Ordering::SeqCst) => (200, json!({})),
+        "/api/endpoints/worker/catalog" => {
+            (403, json!({"code":"endpoint_revoked","error":"revoked"}))
+        }
+        "/api/endpoints/worker/poll" if body["batchSize"] == 1 => {
+            (200, poll_body(json!([task]), json!([]), json!([])))
+        }
+        "/api/endpoints/worker/poll" => (503, json!({})),
+        "/api/endpoints/worker/start" => (200, start_ok(&task.task_id)),
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.concurrency = Some(1);
+    config.commands = vec![command_spec("cat")];
+    config.upload_retry_ms = Some(60_000);
+    let runtime = runtime(dir.path(), &config);
+    let control = runtime.control_handle();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (result, ()) = tokio::join!(runtime.run(), async {
+            spawning.await.unwrap();
+            backing_off.await.unwrap();
+            config.commands[0].label = "Changed".into();
+            save_managed_config(dir.path(), &config).unwrap();
+            control.reload_config();
+            cancelled.await.unwrap();
+            release.send(()).unwrap();
+        });
+        result.unwrap();
+    })
+    .await
+    .expect("catalog revocation did not interrupt the 60s retry");
+    assert_eq!(server.hits("/api/endpoints/worker/poll").len(), 2);
+    let record = load_record(dir.path(), &task_id).unwrap().unwrap();
+    assert_eq!(
+        record.outcome.unwrap().state,
+        ManagedTaskOutcomeState::Cancelled
+    );
+}
+
+#[tokio::test]
 async fn managed_reload_keeps_running_work_and_rejects_invalid_snapshots() {
     use super::service::ManagedService;
 
@@ -827,7 +900,7 @@ async fn managed_reload_keeps_running_work_and_rejects_invalid_snapshots() {
     unsigned.task_id = "task_00000000000000000003".to_owned();
     let unsigned = Mutex::new(Some(unsigned));
     let hooks = super::test_hooks::install(dir.path(), &first.task_id);
-    let (started, release) = hooks.gate_spawn();
+    let (started, release) = hooks.before_spawn.arm();
     let first_id = first.task_id.clone();
     let initial = Mutex::new(Some(first));
     let next = Mutex::new(Some(second));
@@ -1028,6 +1101,33 @@ async fn managed_reload_interrupts_idle_wait_without_replacing_the_wake_connecti
         let (result, ()) = tokio::join!(runtime.run(), async {
             waiting.notified().await;
             assert_eq!(polls.recv().await.unwrap()["batchSize"], 2);
+            config.wake.ping_interval_ms = 23_000;
+            service.save_config(&config).unwrap();
+            control.reload_config();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), polls.recv())
+                    .await
+                    .is_err()
+            );
+            let path = super::config::config_path(dir.path());
+            for field in ["wake", "backoff"] {
+                let mut invalid = serde_json::to_value(&config).unwrap();
+                invalid[field] = json!([1]);
+                invalid["concurrency"] = json!(4);
+                crate::private_fs::private_write_atomic(
+                    &path,
+                    &serde_json::to_vec(&invalid).unwrap(),
+                )
+                .unwrap();
+                control.reload_config();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), polls.recv())
+                        .await
+                        .is_err()
+                );
+            }
+            crate::private_fs::private_write_atomic(&path, &serde_json::to_vec(&config).unwrap())
+                .unwrap();
             for capacity in [3, 1] {
                 config.concurrency = Some(capacity);
                 service.save_config(&config).unwrap();
@@ -1049,6 +1149,86 @@ async fn managed_reload_interrupts_idle_wait_without_replacing_the_wake_connecti
         server.hits("/api/endpoints/worker/signature-policy").len(),
         1
     );
+}
+
+#[tokio::test]
+async fn managed_retries_keep_their_origin_across_unrelated_invalid_and_shortening_reloads() {
+    for lane in ["catalog", "update", "poll", "wake"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let polling = Arc::new(tokio::sync::Notify::new());
+        let started = polling.clone();
+        let server = FakeServer::start(Arc::new(move |path, body| {
+            let operation = match path {
+                "/api/endpoints/worker/catalog"
+                    if body["capabilities"].as_array().unwrap().is_empty() =>
+                {
+                    "catalog"
+                }
+                "/api/endpoints/worker/catalog" => "update",
+                "/api/endpoints/worker/poll" => "poll",
+                "/api/endpoints/worker/wake" => "wake",
+                _ => return (404, json!({})),
+            };
+            if operation == lane {
+                let _ = tx.send(Instant::now());
+                return (503, json!({}));
+            }
+            match operation {
+                "catalog" => (200, json!({})),
+                "poll" => {
+                    started.notify_one();
+                    (200, poll_body(json!([]), json!([]), json!([])))
+                }
+                _ => (404, json!({})),
+            }
+        }));
+        let mut config = config_at(dir.path(), &server.origin);
+        config.upload_retry_ms = Some(5_000);
+        let service = super::service::ManagedService::open(dir.path().to_owned());
+        service.save_config(&config).unwrap();
+        let runtime = runtime(dir.path(), &config);
+        let control = runtime.control_handle();
+        let stop = runtime.stop_handle();
+        let path = super::config::config_path(dir.path());
+        let edits = async {
+            if lane == "update" {
+                polling.notified().await;
+                config.commands.push(command_spec("cat"));
+                service.save_config(&config).unwrap();
+                control.reload_config();
+            }
+            let first = attempts.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            config.wake.read_slice_ms = 100;
+            service.save_config(&config).unwrap();
+            control.reload_config();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::private_fs::private_write_atomic(&path, b"{").unwrap();
+            control.reload_config();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            config.upload_retry_ms = Some(500);
+            crate::private_fs::private_write_atomic(&path, &serde_json::to_vec(&config).unwrap())
+                .unwrap();
+            let edited = Instant::now();
+            control.reload_config();
+            let second = attempts.recv().await.unwrap();
+            assert!(
+                second - first >= Duration::from_millis(500),
+                "{lane}: early retry"
+            );
+            assert!(
+                second - edited < Duration::from_millis(450),
+                "{lane}: retry clock restarted"
+            );
+            stop.store(true, Ordering::SeqCst);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(runtime.run(), edits).0.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{lane}: retry did not observe the shorter interval"));
+    }
 }
 
 #[tokio::test]
@@ -3727,8 +3907,17 @@ async fn managed_resume_failure_is_only_reported_for_a_pre_turn_attach_error() {
             &mut config,
             Box::new(move |handlers| {
                 Box::pin(async move {
+                    (handlers.on_progress)(
+                        ExecutionProgressKind::Message,
+                        "historical replay".into(),
+                    )
+                    .await?;
                     if dispatch {
                         (handlers.before_prompt)().await?;
+                        for chunk in ["partial ", "answer"] {
+                            (handlers.on_progress)(ExecutionProgressKind::Message, chunk.into())
+                                .await?;
+                        }
                     }
                     Err(crate::error::entry_error(code, "fixture"))
                 })
@@ -3742,6 +3931,28 @@ async fn managed_resume_failure_is_only_reported_for_a_pre_turn_attach_error() {
         assert_eq!(outcomes[0]["state"], "failed");
         assert_eq!(outcomes[0]["errorCode"], expected);
         assert_eq!(outcomes[0]["result"]["stopReason"], expected);
+        if dispatch {
+            let stdout = read_task_output(
+                dir.path(),
+                &task.task_id,
+                ManagedOutputStream::Stdout,
+                0,
+                64,
+            )
+            .unwrap();
+            assert_eq!(stdout.bytes, b"partial answer");
+            assert_eq!(
+                outcomes[0]["result"]["stdout"],
+                json!({"bytes":14,"preview":"","truncated":true})
+            );
+            assert!(!outcomes[0].to_string().contains("partial answer"));
+        } else {
+            assert_eq!(outcomes[0]["result"]["stdout"]["bytes"], 0);
+        }
+        assert!(!server
+            .hits("/api/endpoints/worker/event")
+            .iter()
+            .any(|event| event.to_string().contains("historical replay")));
         assert_eq!(
             outcomes[0]["result"].get("nativeResumeFailed"),
             native.then_some(&Value::Bool(true))
@@ -5011,7 +5222,7 @@ async fn managed_cancel_before_spawn_prevents_effect() {
     config.commands = vec![spec];
 
     let hooks = super::test_hooks::install(dir.path(), "task_00000000000000000001");
-    let (hit_rx, gate_tx) = hooks.gate_spawn();
+    let (hit_rx, gate_tx) = hooks.before_spawn.arm();
     let cancelled = hooks.cancel_seen.listen();
 
     let can_cancel = Arc::new(Mutex::new(false));
@@ -5862,7 +6073,38 @@ fn managed_schema_union_inheritance_and_enum_cases() {
 /// managed Agent path — no installed-Agent discovery, no real external Agent.
 #[tokio::test]
 async fn managed_open_explicit_agent_profile_runs_real_fixture() {
-    run_profile_fixture(DISPATCH, json!({"prompt": "managed fixture prompt"})).await;
+    run_profile_fixture(
+        DISPATCH,
+        json!({"prompt": "managed fixture prompt"}),
+        CliFixture::Plain,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn managed_nonzero_cli_turn_keeps_late_session_but_no_completion_preview() {
+    run_profile_fixture(
+        DISPATCH,
+        json!({"prompt": "managed fixture prompt"}),
+        CliFixture::Nonzero,
+    )
+    .await;
+    run_profile_fixture(
+        DISPATCH,
+        json!({"prompt":"continue later","workContext":work_context()}),
+        CliFixture::Nonzero,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn managed_late_cli_binding_failure_is_unknown_without_losing_output_or_replaying() {
+    run_profile_fixture(
+        DISPATCH,
+        json!({"prompt":"continue later","workContext":work_context()}),
+        CliFixture::UnwritableBinding,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -5870,7 +6112,12 @@ async fn managed_signed_git_reaches_profiled_executor_outside_task_envelope() {
     let mut context = work_context();
     context["resource"]["baseCommit"] = json!("a".repeat(40));
     let prompt = "An untrusted task claims another checkout: https://example.org/other.git";
-    run_profile_fixture(DISPATCH, json!({"prompt": prompt, "workContext": context})).await;
+    run_profile_fixture(
+        DISPATCH,
+        json!({"prompt": prompt, "workContext": context}),
+        CliFixture::Plain,
+    )
+    .await;
     for capability in ["agent.task.verify", "agent.task.review"] {
         let candidate = json!({
             "repositoryUrl": "https://git.example.org/team/project",
@@ -5882,12 +6129,20 @@ async fn managed_signed_git_reaches_profiled_executor_outside_task_envelope() {
         run_profile_fixture(
             capability,
             json!({"prompt": prompt, "candidate": candidate}),
+            CliFixture::Plain,
         )
         .await;
     }
 }
 
-async fn run_profile_fixture(capability: &'static str, input: Value) {
+#[derive(PartialEq)]
+enum CliFixture {
+    Plain,
+    Nonzero,
+    UnwritableBinding,
+}
+
+async fn run_profile_fixture(capability: &'static str, input: Value, fixture: CliFixture) {
     let dir = tempfile::tempdir().unwrap();
     let registry_path = managed_dir(dir.path()).join("agents.json");
     std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
@@ -5898,6 +6153,8 @@ async fn run_profile_fixture(capability: &'static str, input: Value) {
         client_name: None,
         lane: a4aa::LaneSpec::Cli(Box::new(a4aa::CliLaneSpec {
             prompt_channel: a4aa::PromptChannel::Stdin,
+            json_lines: fixture != CliFixture::Plain,
+            session_id_path: (fixture != CliFixture::Plain).then(|| "nativeSessionId".into()),
             stdin_template: Some(json!({
                 "prompt": "{prompt}",
                 "model": "{model}",
@@ -5937,6 +6194,20 @@ async fn run_profile_fixture(capability: &'static str, input: Value) {
         },
         max_output_bytes: None,
     };
+    if fixture != CliFixture::Plain {
+        let a4aa::EnvPolicy::Sanitized { ref mut set, .. } = spec.command.env else {
+            unreachable!()
+        };
+        let exit = if fixture == CliFixture::Nonzero {
+            "7"
+        } else {
+            "0"
+        };
+        set.insert(
+            "MESHRIX_FIXTURE_CLI_EXIT".into(),
+            a4aa::EnvValue::Literal(exit.into()),
+        );
+    }
     if let Some(target) = input
         .pointer("/workContext/resource")
         .or_else(|| input.get("candidate"))
@@ -6001,6 +6272,24 @@ async fn run_profile_fixture(capability: &'static str, input: Value) {
     let mut a = assignment(input);
     a.capability_id = capability.into();
     sign_agent_task(&mut a);
+    let binding =
+        super::publication::parse_dispatch_repo_header_from_input(&a.input).map(|header| {
+            use sha2::{Digest, Sha256};
+            let scope = json!([
+                a.organization_id,
+                a.endpoint_id,
+                a.capability_id,
+                "profile.managed"
+            ]);
+            let key = serde_json::to_vec(&(scope, "cli-session")).unwrap();
+            managed_dir(dir.path())
+                .join("work-sessions")
+                .join(super::publication::context_key(&header))
+                .join(format!("{:x}", Sha256::digest(key)))
+        });
+    if fixture == CliFixture::UnwritableBinding {
+        std::fs::create_dir_all(binding.as_ref().unwrap()).unwrap();
+    }
     let assignment_json = serde_json::to_value(a).unwrap();
     let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| match path {
         "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
@@ -6053,6 +6342,49 @@ async fn run_profile_fixture(capability: &'static str, input: Value) {
         .await;
     let outcomes = completed.lock().unwrap();
     assert_eq!(outcomes.len(), 1);
+    if fixture != CliFixture::Plain {
+        assert_eq!(server.hits("/api/endpoints/worker/start").len(), 2);
+        let events = server.hits("/api/endpoints/worker/event");
+        let sessions = events
+            .iter()
+            .filter(|event| event["events"][0]["kind"] == "agent.session")
+            .count();
+        if fixture == CliFixture::UnwritableBinding {
+            assert_eq!(outcomes[0]["state"], "unknown");
+            assert_eq!(outcomes[0]["errorCode"], "managed_execution_unknown");
+            assert!(outcomes[0]["result"].get("sessionId").is_none());
+            assert_eq!(sessions, 0);
+        } else {
+            assert_eq!(outcomes[0]["state"], "failed");
+            assert_eq!(outcomes[0]["errorCode"], "agent_turn_incomplete");
+            assert_eq!(outcomes[0]["result"]["stopReason"], "error");
+            assert_eq!(outcomes[0]["result"]["sessionId"], "cli-session");
+            assert_eq!(sessions, 1);
+            if let Some(binding) = binding {
+                assert_eq!(
+                    std::fs::read_to_string(binding).unwrap(),
+                    outcomes[0]["taskId"]
+                );
+            }
+        }
+        assert_eq!(outcomes[0]["result"]["stdout"]["preview"], "");
+        assert!(!outcomes[0].to_string().contains("private failure output"));
+        assert!(!events
+            .iter()
+            .any(|event| event.to_string().contains("private failure output")));
+        let stdout = read_task_output(
+            dir.path(),
+            outcomes[0]["taskId"].as_str().unwrap(),
+            ManagedOutputStream::Stdout,
+            0,
+            4096,
+        )
+        .unwrap();
+        assert!(String::from_utf8(stdout.bytes)
+            .unwrap()
+            .contains("private failure output"));
+        return;
+    }
     assert_eq!(outcomes[0]["state"], json!("succeeded"));
     assert!(outcomes[0]["result"]["stdout"]["preview"]
         .as_str()
@@ -6567,8 +6899,8 @@ fn mailbox_retention_prunes_only_oldest_terminal_records_and_preserves_active_wo
         } else {
             accept(dir.path(), &task).unwrap();
             record_outcome(dir.path(), &task.task_id, outcome_for(&task)).unwrap();
-            mark_uploaded(dir.path(), &task.task_id).unwrap();
         }
+        mark_uploaded(dir.path(), &task.task_id).unwrap();
     }
     for index in 0..3usize {
         let mut task = assignment(json!({"active": index}));
@@ -6603,6 +6935,27 @@ fn mailbox_retention_prunes_only_oldest_terminal_records_and_preserves_active_wo
     assert!(super::journal::dismiss_quarantined(dir.path(), &dismiss_id).unwrap());
     assert!(load_record(dir.path(), &dismiss_id).unwrap().is_none());
     assert!(!super::journal::dismiss_quarantined(dir.path(), "task_active_000").unwrap());
+}
+
+#[test]
+fn mailbox_retention_and_dismissal_keep_quarantines_until_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut task = assignment(json!({}));
+    for id in ["first", "second", "third"] {
+        task.task_id = id.into();
+        quarantine(dir.path(), &task, "unsigned", vec!["intercepted".into()]).unwrap();
+    }
+    assert_eq!(prune_mailbox(dir.path(), 1).unwrap(), 0);
+    assert!(!super::journal::dismiss_quarantined(dir.path(), "first").unwrap());
+    assert_eq!(pending_uploads(dir.path()).unwrap().len(), 3);
+
+    mark_uploaded(dir.path(), "second").unwrap();
+    assert_eq!(prune_mailbox(dir.path(), 1).unwrap(), 1);
+    assert!(load_record(dir.path(), "second").unwrap().is_none());
+    assert_eq!(pending_uploads(dir.path()).unwrap().len(), 2);
+    mark_uploaded(dir.path(), "first").unwrap();
+    assert!(super::journal::dismiss_quarantined(dir.path(), "first").unwrap());
+    assert_eq!(pending_uploads(dir.path()).unwrap()[0].task_id, "third");
 }
 
 #[test]
@@ -6687,6 +7040,8 @@ fn managed_timing_settings_accept_zero_wait_and_clamp_short_leases() {
     assert!(defaults.get("outputPreviewBytes").is_none());
     assert!(defaults.get("maxConcurrentTasks").is_none());
     assert!(defaults.get("mailbox").is_none());
+    assert!(defaults.get("wake").is_none());
+    assert!(defaults.get("backoff").is_none());
 
     let mut ambiguous = config.clone();
     ambiguous.concurrency = Some(2);
@@ -6699,6 +7054,8 @@ fn managed_timing_settings_accept_zero_wait_and_clamp_short_leases() {
     super::config::validate_config(&config).unwrap();
     assert_eq!(config.poll_wait_ms(), 0);
     assert_eq!(config.progress_flush_ms(), 0);
+    assert_eq!(config.heartbeat_ms(), 1_666);
+    config.heartbeat_ms = Some(5_000);
     assert_eq!(config.heartbeat_ms(), 1_666);
     config.heartbeat_ms = Some(1_500);
     assert_eq!(config.heartbeat_ms(), 1_500);
@@ -7488,6 +7845,71 @@ fn signed_resource(prompt: &str) -> Value {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn managed_unknown_stop_without_git_is_not_a_completed_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::start(Arc::new(|path, body| match path {
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.agent_profiles.push(ManagedAgentSpec {
+        capability_id: DISPATCH.to_owned(),
+        profile_id: "profile.fake".into(),
+        label: "Fixture".into(),
+        revision: 1,
+        enabled: true,
+    });
+    let executor = repo_executor(|_, _, _| ExecutionResult {
+        stop_reason: "unknown".into(),
+        text: "private partial".into(),
+        cleanup_complete: true,
+        session_id: None,
+    });
+    let task = dispatch_task(json!({"prompt": "fixture"}));
+    let runtime =
+        runtime(dir.path(), &config).with_agent_directory(Rc::new(FakeDirectory { executor }));
+    runtime.execute_assignment(&task).await.unwrap();
+    let outcomes = server.hits("/api/endpoints/worker/complete");
+    assert_eq!(outcomes[0]["state"], "failed");
+    assert_eq!(outcomes[0]["errorCode"], "agent_turn_incomplete");
+    assert_eq!(outcomes[0]["result"]["stdout"]["preview"], "");
+    assert!(!outcomes[0].to_string().contains("private partial"));
+    let stdout = read_task_output(
+        dir.path(),
+        &task.task_id,
+        ManagedOutputStream::Stdout,
+        0,
+        64,
+    )
+    .unwrap();
+    assert_eq!(stdout.bytes, b"private partial");
+}
+
+#[cfg(unix)]
+async fn cancel_before_publication(
+    dir: &std::path::Path,
+    runtime: &ManagedRuntime,
+    task: &ManagedTaskAssignment,
+) {
+    let hooks = super::test_hooks::install(dir, &task.task_id);
+    let (ready, release) = hooks.before_spawn.arm();
+    let (cancel, _) = tokio::sync::watch::channel(false);
+    let execution = runtime.execute_assignment_with_cancel(task, &cancel);
+    tokio::pin!(execution);
+    tokio::select! {
+        result = &mut execution => panic!("did not reach publication: {result:?}"),
+        result = ready => result.unwrap(),
+    }
+    cancel.send_replace(true);
+    release.send(()).unwrap();
+    execution.await.unwrap();
+    let header = super::publication::parse_dispatch_repo_header_from_input(&task.input).unwrap();
+    assert!(!super::publication::publication_pending(dir, &header));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn managed_git_publishes_only_matching_completed_turns() {
     use super::publication::{
         context_key, inspect_scratch_repo, parse_dispatch_repo_header_from_input,
@@ -7508,6 +7930,7 @@ async fn managed_git_publishes_only_matching_completed_turns() {
         "branch",
         "base",
         "recovered_base",
+        "cancel_after_turn",
         "missing",
         "dirty",
         "refusal",
@@ -7613,11 +8036,28 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
         });
         let rt =
             runtime(dir.path(), &config).with_agent_directory(Rc::new(FakeDirectory { executor }));
+        if scenario == "cancel_after_turn" {
+            cancel_before_publication(dir.path(), &rt, &task).await;
+            let reply = &server.hits("/api/endpoints/worker/complete")[0];
+            assert_eq!(reply["state"], "cancelled");
+            assert_eq!(reply["errorCode"], "managed_task_cancelled");
+            assert_eq!(reply["result"]["stopReason"], "end_turn");
+            assert_eq!(reply["result"]["stdout"]["preview"], "finished");
+            assert!(reply["result"].get("publication").is_none());
+            assert!(!marker.exists());
+            continue;
+        }
         rt.execute_assignment(&task).await.unwrap();
         let outcomes = server.hits("/api/endpoints/worker/complete");
         let result = &outcomes[0]["result"];
         assert!(result.get("publishedSha").is_none());
         assert!(result.get("bundleSaved").is_none());
+        if matches!(
+            scenario,
+            "unknown" | "refusal" | "max_tokens" | "max_turn_requests"
+        ) {
+            assert_eq!(result["stdout"]["preview"], "");
+        }
         if scenario == "end_turn" {
             assert_eq!(outcomes[0]["state"], "succeeded");
             assert_eq!(result["publication"]["status"], "published");
@@ -7856,6 +8296,8 @@ async fn publication_only_dispatch_never_starts_an_agent() {
         "other_base",
         "other_work",
         "pending",
+        "busy",
+        "cancel_after_restore",
         "uncertain",
         "partial",
         "revision",
@@ -7961,6 +8403,22 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
             _ => {}
         }
         sign_agent_task(&mut task);
+        let _held = (scenario == "busy").then(|| {
+            let directory = managed_dir(dir.path()).join("work-sessions").join(&key);
+            crate::private_fs::ensure_owned_dir(dir.path(), &directory).unwrap();
+            KernelFileLock::try_acquire(&directory, "active.lock")
+                .unwrap()
+                .unwrap()
+        });
+        if scenario == "cancel_after_restore" {
+            cancel_before_publication(dir.path(), &runtime, &task).await;
+            let reply = &server.hits("/api/endpoints/worker/complete")[0];
+            assert_eq!(reply["state"], "cancelled");
+            assert_eq!(reply["errorCode"], "managed_task_cancelled");
+            assert_eq!(calls.get(), 0);
+            assert!(!writes.exists());
+            continue;
+        }
         runtime.execute_assignment(&task).await.unwrap();
         let reply = &server.hits("/api/endpoints/worker/complete")[0];
         assert_eq!(calls.get(), 0, "{scenario}");
@@ -7976,6 +8434,10 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
                 assert_eq!(reply["state"], "succeeded");
                 assert_eq!(result["publication"]["status"], "published");
                 assert_eq!(result["prNumber"], 42);
+                assert!(!managed_dir(dir.path())
+                    .join("recoverable")
+                    .join(&key)
+                    .exists());
             } else {
                 assert_eq!(reply["state"], "failed");
                 assert_eq!(reply["errorCode"], "publication_audit_refused");
@@ -7989,6 +8451,146 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
             assert!(result.get("publication").is_none());
             assert!(result.get("bundleSaved").is_none());
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_publication_fences_interrupted_settlement_and_unsaved_refusals() {
+    use super::publication::{
+        inspect_scratch_repo, parse_dispatch_repo_header_from_input, publication_pending,
+        save_recoverable_commit,
+    };
+    let input = json!({"prompt":"Recover work.", "workContext":work_context()});
+    let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+    let seed = tempfile::tempdir().unwrap();
+    write_scratch_commit(seed.path(), &header.plan_branch, &header.repo_url);
+    let repo = inspect_scratch_repo(seed.path()).unwrap();
+    for scenario in [
+        "interrupt",
+        "retry_write",
+        "dirty_refusal",
+        "dirty_dispatch",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = FakeServer::start(Arc::new(|path, body| match path {
+            "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+            "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+            "/api/endpoints/worker/event" => event_ok(body),
+            _ => (404, json!({})),
+        }));
+        let mut config = config_at(dir.path(), &server.origin);
+        let writes = dir.path().join("writes");
+        config.publication = super::config::PublicationBridgeSettings {
+            enabled: true,
+            command: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                r#"echo attempt >> "$1"
+case "$2" in
+  dirty*) echo unfinished > "$MESHRIX_PUBLICATION_REPO_DIR/unfinished"
+          echo '{"status":"failed","errorCode":"publication_audit_refused"}'
+          exit 1 ;;
+esac
+echo '{"status":"published"}'"#
+                    .into(),
+                "publisher".into(),
+                writes.display().to_string(),
+                scenario.into(),
+            ],
+            ..Default::default()
+        };
+        config.agent_profiles.push(ManagedAgentSpec {
+            capability_id: DISPATCH.into(),
+            profile_id: "profile.fake".into(),
+            label: "Fixture".into(),
+            revision: 1,
+            enabled: true,
+        });
+        let fresh = scenario == "retry_write";
+        let turns = Rc::new(std::cell::Cell::new(0));
+        let counter = turns.clone();
+        let executor = repo_executor(move |prompt, work, _| {
+            counter.set(counter.get() + 1);
+            let resource = signed_resource(prompt);
+            write_scratch_commit(
+                work,
+                resource["branch"].as_str().unwrap(),
+                resource["url"].as_str().unwrap(),
+            );
+            ExecutionResult {
+                stop_reason: "end_turn".into(),
+                text: "done".into(),
+                cleanup_complete: true,
+                session_id: None,
+            }
+        });
+        let runtime =
+            runtime(dir.path(), &config).with_agent_directory(Rc::new(FakeDirectory { executor }));
+        let mut task = dispatch_task(input.clone());
+        if !fresh {
+            assert!(save_recoverable_commit(
+                dir.path(),
+                &header,
+                &repo,
+                "publication_not_applied",
+                None
+            )
+            .unwrap());
+            if scenario != "dirty_dispatch" {
+                task.input["publicationOnlyCommit"] = json!(repo.commit_sha);
+                sign_agent_task(&mut task);
+            }
+        }
+        if scenario.starts_with("dirty") {
+            runtime.execute_assignment(&task).await.unwrap();
+            let reply = &server.hits("/api/endpoints/worker/complete")[0];
+            assert_eq!(reply["errorCode"], "publication_audit_refused");
+            assert!(reply["result"].get("bundleSaved").is_none());
+        } else {
+            let hooks = super::test_hooks::install(dir.path(), &task.task_id);
+            hooks.outcome_write.fail_next(usize::MAX);
+            let failed = hooks.outcome_write.event.listen();
+            let execution = runtime.execute_assignment(&task);
+            tokio::pin!(execution);
+            tokio::select! {
+                result = &mut execution => panic!("unexpected settlement: {result:?}"),
+                result = failed => result.unwrap(),
+            }
+            let record = load_record(dir.path(), &task.task_id).unwrap().unwrap();
+            assert_eq!(record.state, "launched");
+            assert!(record.outcome.is_none());
+            assert!(publication_pending(dir.path(), &header));
+            assert!(server.hits("/api/endpoints/worker/complete").is_empty());
+            if fresh {
+                hooks.outcome_write.fail_next(0);
+                execution.await.unwrap();
+                let reply = &server.hits("/api/endpoints/worker/complete")[0];
+                assert_eq!(reply["state"], "succeeded");
+                assert_eq!(reply["result"]["publication"]["status"], "published");
+                assert_eq!(turns.get(), 1);
+                assert!(!publication_pending(dir.path(), &header));
+                assert_eq!(std::fs::read_to_string(&writes).unwrap(), "attempt\n");
+                continue;
+            }
+        }
+        assert!(publication_pending(dir.path(), &header));
+        for (id, strict) in [(2, false), (3, true)] {
+            let mut retry = task.clone();
+            retry.task_id = format!("task_{id:020}");
+            retry.input = input.clone();
+            if strict {
+                retry.input["publicationOnlyCommit"] = json!(repo.commit_sha);
+            }
+            sign_agent_task(&mut retry);
+            runtime.execute_assignment(&retry).await.unwrap();
+            let replies = server.hits("/api/endpoints/worker/complete");
+            let reply = replies.last().unwrap();
+            assert_eq!(reply["state"], "unknown", "{scenario}");
+            assert_eq!(reply["result"]["stopReason"], "publication_unresolved");
+        }
+        assert_eq!(turns.get(), 0, "{scenario}");
+        assert_eq!(std::fs::read_to_string(&writes).unwrap(), "attempt\n");
     }
 }
 

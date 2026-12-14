@@ -22,7 +22,7 @@ use tokio::time::Instant as TokioInstant;
 use crate::agent::execution::{
     AgentDirectory, AgentExecutionSecurity, AgentExecutor, ExecutionHandlers,
     ExecutionPermissionOption, ExecutionPermissionPrompt, ExecutionPermissionResolution,
-    ExecutionProgressKind,
+    ExecutionProgressKind, ExecutionResult,
 };
 use crate::b64::b64u_encode;
 use crate::error::{entry_error, EntryError, Result};
@@ -43,27 +43,43 @@ use super::wire::{
     ManagedTaskOutcome, ManagedTaskOutcomeState, ManagedWorkspace,
 };
 
-const MAX_RETRY_MS: u64 = 60_000;
-const MAX_SPIN_BASE_MS: u64 = 1_000;
-
 fn exponential_delay(base_ms: u64, streak: u32, max_shift: u32, cap_ms: u64) -> Duration {
     let shift = streak.saturating_sub(1).min(max_shift);
     Duration::from_millis(base_ms.saturating_mul(1 << shift).min(cap_ms))
 }
 
-fn retry_delay(base_ms: u64, failures: u32) -> Duration {
-    exponential_delay(base_ms, failures, 4, base_ms.max(MAX_RETRY_MS))
+fn retry_delay(config: &ManagedConfig, failures: u32) -> Duration {
+    let base_ms = config.upload_retry_ms();
+    exponential_delay(
+        base_ms,
+        failures,
+        config.backoff.max_retry_doublings,
+        base_ms.max(config.backoff.max_retry_ms),
+    )
+}
+
+fn spin_delay(config: &ManagedConfig, streak: u32) -> Duration {
+    let retry_ms = config.upload_retry_ms();
+    let caps = config.backoff;
+    exponential_delay(
+        retry_ms.min(caps.max_spin_base_ms),
+        streak,
+        caps.max_spin_doublings,
+        retry_ms
+            .saturating_mul(caps.max_spin_retry_multiple.into())
+            .min(caps.max_retry_ms),
+    )
 }
 
 #[derive(Clone)]
-pub(super) struct LiveConfig(tokio::sync::watch::Sender<Rc<ManagedConfig>>);
+pub(super) struct LiveConfig(tokio::sync::watch::Sender<Arc<ManagedConfig>>);
 
 impl LiveConfig {
     pub(super) fn new(config: ManagedConfig) -> Self {
-        Self(tokio::sync::watch::channel(Rc::new(config)).0)
+        Self(tokio::sync::watch::channel(Arc::new(config)).0)
     }
 
-    fn current(&self) -> Rc<ManagedConfig> {
+    fn current(&self) -> Arc<ManagedConfig> {
         self.0.borrow().clone()
     }
 
@@ -84,10 +100,8 @@ impl LiveConfig {
     }
 
     async fn retry(&self, failures: u32) {
-        self.wait(TokioInstant::now(), |config| {
-            retry_delay(config.upload_retry_ms(), failures)
-        })
-        .await;
+        self.wait(TokioInstant::now(), |config| retry_delay(config, failures))
+            .await;
     }
 }
 
@@ -818,6 +832,16 @@ struct ControlSettlement {
     handle: tokio::task::JoinHandle<Result<bool>>,
 }
 
+fn has_finished_lane(
+    live: &HashMap<String, LiveTask>,
+    settling: &HashMap<(String, String, u64), ControlSettlement>,
+) -> bool {
+    live.values().any(|task| task.handle.is_finished())
+        || settling
+            .values()
+            .any(|control| control.handle.is_finished())
+}
+
 fn spawn_poll_lane<F>(
     wake: &Rc<tokio::sync::Notify>,
     future: F,
@@ -1055,6 +1079,40 @@ impl Uploader {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LeaseTiming {
+    timeout_ms: u64,
+    heartbeat_ms: u64,
+}
+
+impl LeaseTiming {
+    fn requested(config: &ManagedConfig) -> Self {
+        Self {
+            timeout_ms: config.lease_timeout_ms(),
+            heartbeat_ms: config.heartbeat_ms(),
+        }
+    }
+
+    fn period(self, live: &ManagedConfig) -> Duration {
+        let ms = live.heartbeat_ms();
+        Duration::from_millis(if ms < self.timeout_ms {
+            ms
+        } else {
+            self.heartbeat_ms
+        })
+    }
+}
+
+enum AgentOutput {
+    Final(String),
+    Partial(String),
+}
+
+struct AgentSettlement {
+    progress: tokio::task::JoinHandle<()>,
+    published: Option<publication::DispatchRepoHeader>,
+}
+
 /// Shared lane context — `Rc`/`RefCell` members keep the whole runtime
 /// local to its `LocalSet`; transport I/O is independently scheduled on
 /// blocking workers.
@@ -1062,7 +1120,8 @@ impl Uploader {
 struct Lane {
     data_dir: PathBuf,
     // The executable, sandbox and workspace are pinned together at admission.
-    config: Rc<ManagedConfig>,
+    config: Arc<ManagedConfig>,
+    lease: LeaseTiming,
     live_config: LiveConfig,
     transport: ManagedTransport,
     agents: Option<Rc<dyn AgentDirectory>>,
@@ -1075,6 +1134,27 @@ struct Lane {
 }
 
 impl Lane {
+    fn poll_request(
+        &mut self,
+        batch_size: u32,
+        short_poll: bool,
+        acks: Vec<String>,
+    ) -> ManagedPollRequest {
+        // Admission uses the latest valid catalog, but an in-flight
+        // poll has already fixed the lease for all of its assignments.
+        self.lease = LeaseTiming::requested(&self.config);
+        ManagedPollRequest {
+            batch_size,
+            wait_ms: if batch_size == 0 || short_poll {
+                0
+            } else {
+                self.config.poll_wait_ms()
+            },
+            lease_timeout_ms: self.lease.timeout_ms,
+            acknowledged_permission_ids: acks,
+        }
+    }
+
     async fn refresh_config(
         &mut self,
         stamp: &mut Option<(std::time::SystemTime, u64)>,
@@ -1127,9 +1207,60 @@ impl Lane {
             };
             self.targets = Rc::new(targets);
         }
-        self.config = Rc::new(config);
+        self.config = Arc::new(config);
         self.live_config.0.send_replace(self.config.clone());
         true
+    }
+
+    async fn refresh_for_poll(
+        &mut self,
+        stamp: &mut Option<(std::time::SystemTime, u64)>,
+        force: bool,
+    ) -> bool {
+        let previous = self.config.clone();
+        let targets = self.targets.clone();
+        #[cfg(test)]
+        if force {
+            if let Some(hooks) =
+                super::test_hooks::get(&self.data_dir, super::test_hooks::POLL_OWNER)
+            {
+                hooks.during_refresh.wait().await;
+            }
+        }
+        self.refresh_config(stamp, force).await
+            && (!Rc::ptr_eq(&self.targets, &targets)
+                || previous.concurrency() != self.config.concurrency()
+                || previous.workspaces != self.config.workspaces
+                || previous.security != self.config.security
+                || previous.lease_timeout_ms() != self.config.lease_timeout_ms()
+                || previous.poll_wait_ms() != self.config.poll_wait_ms()
+                || previous.mailbox != self.config.mailbox)
+    }
+
+    // The poll owner must process reloads itself while waiting. Neither
+    // a rejected snapshot nor a successful edit starts a fresh retry clock.
+    async fn wait_retry(
+        &mut self,
+        stamp: &mut Option<(std::time::SystemTime, u64)>,
+        stop: Option<&AtomicBool>,
+        revoked: &Cell<bool>,
+        failures: u32,
+    ) {
+        let since = TokioInstant::now();
+        while !revoked.get() {
+            let remaining = retry_delay(&self.config, failures).saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::select! {
+                _ = sleep_until_stop(stop, remaining) => return,
+                _ = self.control.reload.notified() => {
+                    if !revoked.get() {
+                        self.refresh_config(stamp, true).await;
+                    }
+                }
+            }
+        }
     }
 
     async fn blocking<F, T>(&self, f: F) -> Result<T>
@@ -1187,7 +1318,7 @@ impl Lane {
                     // A transient control failure preserves the awaiting
                     // operation — it never becomes user cancellation.
                     tokio::select! {
-                        _ = self.live_config.wait(TokioInstant::now(), |c| Duration::from_millis(c.heartbeat_ms())) => {},
+                        _ = self.live_config.wait(TokioInstant::now(), |c| self.lease.period(c)) => {},
                         _ = cancel_rx.changed() => {},
                     }
                 }
@@ -1378,7 +1509,7 @@ impl Lane {
                 }
                 None => unreachable!("capability checked above"),
             };
-            let (outcome, progress_lane) = result.unwrap_or_else(|error| {
+            let (outcome, settlement) = result.unwrap_or_else(|error| {
                 (
                     ManagedTaskOutcome {
                         task_id: assignment.task_id.clone(),
@@ -1391,8 +1522,7 @@ impl Lane {
                     None,
                 )
             });
-            self.persist_outcome(assignment, outcome, progress_lane)
-                .await
+            self.persist_outcome(assignment, outcome, settlement).await
         };
         tokio::pin!(execution);
         tokio::select! {
@@ -1407,7 +1537,7 @@ impl Lane {
         &self,
         assignment: &ManagedTaskAssignment,
         outcome: ManagedTaskOutcome,
-        progress_lane: Option<tokio::task::JoinHandle<()>>,
+        settlement: Option<AgentSettlement>,
     ) -> Result<()> {
         // The computed result stays owned in memory: on storage failure
         // only this exact outcome's journal write retries — the effect is
@@ -1416,8 +1546,19 @@ impl Lane {
             let data_dir = self.data_dir.clone();
             let task_id = assignment.task_id.clone();
             let outcome = outcome.clone();
+            let published = settlement
+                .as_ref()
+                .and_then(|agent| agent.published.clone());
             match self
-                .blocking(move || journal::record_outcome(&data_dir, &task_id, outcome))
+                .blocking(move || {
+                    journal::record_outcome(&data_dir, &task_id, outcome)?;
+                    // A different task ID can retry the same work context.
+                    // Keep publication.pending across every failed journal write.
+                    if let Some(header) = published {
+                        publication::clear_recoverable_commit(&data_dir, &header);
+                    }
+                    Ok(())
+                })
                 .await
             {
                 Ok(_) => break,
@@ -1438,8 +1579,8 @@ impl Lane {
         }
         // Persist the outcome even if a best-effort progress request is
         // still in flight. Only the wire completion waits for the lane.
-        if let Some(progress_lane) = progress_lane {
-            let _ = progress_lane.await;
+        if let Some(agent) = settlement {
+            let _ = agent.progress.await;
         }
         self.uploader.notify(&assignment.task_id);
         self.control.emit(ManagedRuntimeEvent::TaskFinished {
@@ -1550,20 +1691,10 @@ impl Lane {
     ) {
         let mut last_attempt = TokioInstant::now();
         let mut cancel_rx = cancel.subscribe();
-        let period = |config: &ManagedConfig| {
-            // Reloading a longer lease only affects the next poll. An existing
-            // lease still needs renewal within its original lifetime.
-            let ms = config.heartbeat_ms();
-            Duration::from_millis(if ms >= self.config.lease_timeout_ms() {
-                self.config.heartbeat_ms()
-            } else {
-                ms
-            })
-        };
         loop {
             let since = last_attempt.max(last_event_sent.get());
             tokio::select! {
-                _ = self.live_config.wait(since, period) => {
+                _ = self.live_config.wait(since, |c| self.lease.period(c)) => {
                     if *cancel_rx.borrow() {
                         break;
                     }
@@ -1675,7 +1806,7 @@ impl Lane {
         // spawn prevents the effect entirely — the child never starts.
         #[cfg(test)]
         if let Some(hooks) = super::test_hooks::get(&self.data_dir, &assignment.task_id) {
-            hooks.before_spawn().await;
+            hooks.before_spawn.wait().await;
         }
         if *cancel_rx.borrow() {
             return Ok(ManagedTaskOutcome {
@@ -1842,7 +1973,11 @@ impl Lane {
         })
     }
 
-    async fn spool_agent_stdout(&self, task_id: &str, text: &std::sync::Arc<String>) {
+    async fn spool_agent_stdout(&self, task_id: &str, output: AgentOutput) -> Value {
+        let can_preview = matches!(output, AgentOutput::Final(_));
+        let text = Arc::new(match output {
+            AgentOutput::Final(text) | AgentOutput::Partial(text) => text,
+        });
         let stdout_path = spool_dir(&self.data_dir, task_id).join("agent.stdout");
         loop {
             let stdout_path = stdout_path.clone();
@@ -1869,6 +2004,12 @@ impl Lane {
             }
             self.live_config.retry(1).await;
         }
+        let preview = if can_preview {
+            text_prefix(&text, self.live_config.current().output_preview_bytes())
+        } else {
+            ""
+        };
+        json!({"bytes": text.len(), "preview": preview, "truncated": text.len() > preview.len()})
     }
 
     async fn bind_native_scratch(&self, scratch: &WorkScratch, session: &str) -> Result<()> {
@@ -1882,6 +2023,7 @@ impl Lane {
         &self,
         header: Option<&publication::DispatchRepoHeader>,
         repo: publication::ScratchRepoState,
+        cancel: &tokio::sync::watch::Sender<bool>,
     ) -> (publication::PublicationOutcome, bool) {
         let pending = if let Some(hdr) = header.cloned() {
             let dd = self.data_dir.clone();
@@ -1920,44 +2062,28 @@ impl Lane {
         } else {
             None
         };
-        let outcome = publication::publish_scratch_repo(
+        let outcome = publication::publish_with_deadline(
             &self.config.publication,
             &repo,
             self.transport.device_credential(),
+            || self.live_config.current().publication.timeout_secs,
+            || *cancel.borrow(),
         )
         .await;
-        let mut bundle_saved = false;
-        if let (Some(hdr), Some(pending)) = (header.cloned(), pending) {
-            let dd = self.data_dir.clone();
-            let published = outcome.status == "published";
-            let uncertain = outcome.uncertain();
-            let code = outcome.recovery_code().map(str::to_owned);
-            let detail = outcome.detail.clone();
-            bundle_saved = self
-                .blocking(move || {
-                    if published {
-                        publication::clear_recoverable_commit(&dd, &hdr);
-                        return Ok(false);
-                    }
-                    let saved = if let Some(code) = code {
-                        publication::save_recoverable_commit(
-                            &dd,
-                            &hdr,
-                            &repo,
-                            &code,
-                            detail.as_deref(),
-                        )?
-                    } else {
-                        false
-                    };
-                    if !uncertain {
-                        std::fs::remove_file(pending)?;
-                    }
-                    Ok(saved)
-                })
-                .await
-                .unwrap_or(false);
+        if outcome.status == "published" {
+            return (outcome, false);
         }
+        let bundle_saved = if let (Some(hdr), Some(pending)) = (header.cloned(), pending) {
+            let dd = self.data_dir.clone();
+            let unpublished = outcome.clone();
+            self.blocking(move || {
+                publication::finish_unpublished(&dd, &hdr, &repo, pending, &unpublished)
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
         (outcome, bundle_saved)
     }
 
@@ -1971,7 +2097,7 @@ impl Lane {
         spec: &ManagedAgentSpec,
         cancel: &tokio::sync::watch::Sender<bool>,
         last_event_sent: &Rc<Cell<TokioInstant>>,
-    ) -> Result<(ManagedTaskOutcome, Option<tokio::task::JoinHandle<()>>)> {
+    ) -> Result<(ManagedTaskOutcome, Option<AgentSettlement>)> {
         let work_context =
             super::schema::validated_work_context(&assignment.capability_id, &assignment.input)?;
         let input = &assignment.input;
@@ -2021,22 +2147,20 @@ impl Lane {
             .map(str::to_owned);
 
         let mut cancel_rx = cancel.subscribe();
+        let cancelled = || ManagedTaskOutcome {
+            task_id: assignment.task_id.clone(),
+            lease_id: assignment.lease_id.clone(),
+            lease_seq: assignment.lease_seq,
+            state: ManagedTaskOutcomeState::Cancelled,
+            result: Value::Null,
+            error_code: Some("managed_task_cancelled".to_string()),
+        };
         if *cancel_rx.borrow() {
-            return Ok((
-                ManagedTaskOutcome {
-                    task_id: assignment.task_id.clone(),
-                    lease_id: assignment.lease_id.clone(),
-                    lease_seq: assignment.lease_seq,
-                    state: ManagedTaskOutcomeState::Cancelled,
-                    result: Value::Null,
-                    error_code: Some("managed_task_cancelled".to_string()),
-                },
-                None,
-            ));
+            return Ok((cancelled(), None));
         }
 
         let event_seq = Rc::new(Cell::new(0u64));
-        let observed_session_id = Rc::new(std::cell::RefCell::new(None::<String>));
+        let observed_session = Rc::new(RefCell::new(Ok(None::<String>)));
         let gate_lane = self.clone();
         let transport = self.transport.clone();
         let assignment_c = assignment.clone();
@@ -2087,6 +2211,10 @@ impl Lane {
                 }
             })
         };
+        let mut settlement = AgentSettlement {
+            progress: progress_lane,
+            published: None,
+        };
         let dispatch_header = work_context.as_ref().filter(|_| workspace_unbound);
         let scratch = if let Some(header) = dispatch_header {
             let dd = self.data_dir.clone();
@@ -2099,12 +2227,18 @@ impl Lane {
                 spec.profile_id
             ]);
             let session = resume.clone();
-            Some(Rc::new(
-                self.blocking(move || {
-                    WorkScratch::open(&dd, &key, scope, task, session.as_deref())
-                })
-                .await?,
-            ))
+            match self
+                .blocking(move || WorkScratch::open(&dd, &key, scope, task, session.as_deref()))
+                .await
+            {
+                Ok(scratch) => Some(Rc::new(scratch)),
+                Err(error)
+                    if publication_only.is_some() && error.code == "managed_work_context_busy" =>
+                {
+                    return Ok((unresolved(), Some(settlement)));
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -2151,10 +2285,18 @@ impl Lane {
                 })
                 .await?;
             match recovery {
-                PreparedRecovery::Hold => return Ok((unresolved(), Some(progress_lane))),
+                PreparedRecovery::Hold => return Ok((unresolved(), Some(settlement))),
                 PreparedRecovery::Native => None,
                 PreparedRecovery::Revise { commit, detail } => Some((commit, detail)),
                 PreparedRecovery::Republish(repo_state) => {
+                    #[cfg(test)]
+                    if let Some(hooks) = super::test_hooks::get(&self.data_dir, &assignment.task_id)
+                    {
+                        hooks.before_spawn.wait().await;
+                    }
+                    if *cancel.borrow() {
+                        return Ok((cancelled(), Some(settlement)));
+                    }
                     let _ = progress_tx.send(Some((
                         "state",
                         format!(
@@ -2162,15 +2304,20 @@ impl Lane {
                             repo_state.commit_sha, repo_state.branch
                         ),
                     )));
-                    let (outcome, bundle_saved) =
-                        self.publish_agent_repo(Some(header), repo_state).await;
+                    let (outcome, bundle_saved) = self
+                        .publish_agent_repo(Some(header), repo_state, cancel)
+                        .await;
 
+                    if outcome.status == "cancelled" {
+                        return Ok((cancelled(), Some(settlement)));
+                    }
                     if publication_only.is_some()
                         && outcome.recovery_code() == Some("publication_target_mismatch")
                     {
-                        return Ok((unresolved(), Some(progress_lane)));
+                        return Ok((unresolved(), Some(settlement)));
                     }
                     if publication_only.is_some()
+                        || !bundle_saved
                         || outcome.recovery_code() != Some("publication_audit_refused")
                     {
                         let summary_text = if outcome.status == "published" {
@@ -2190,19 +2337,21 @@ impl Lane {
                                     outcome.detail.as_deref().unwrap_or("republish retry failed"),
                                 )
                         };
-                        let text = std::sync::Arc::new(summary_text);
-                        self.spool_agent_stdout(&assignment.task_id, &text).await;
-                        let bytes = text.len() as u64;
-                        let preview_bytes = self.live_config.current().output_preview_bytes();
-                        let preview = text_prefix(&text, preview_bytes).to_string();
+                        let stdout = self
+                            .spool_agent_stdout(
+                                &assignment.task_id,
+                                AgentOutput::Final(summary_text),
+                            )
+                            .await;
                         let mut outcome_result = json!({
                             "stopReason": if outcome.status == "published" { "end_turn" } else { "publication_failed" },
                             "outputRef": format!("task.{}", b64u_encode(assignment.task_id.as_bytes())),
-                            "stdout": { "bytes": bytes, "preview": preview, "truncated": bytes > preview_bytes as u64 },
+                            "stdout": stdout,
                             "commitSha": outcome.commit_sha,
                             "branch": outcome.branch,
                         });
                         let (state, error_code) = if outcome.status == "published" {
+                            settlement.published = Some(header.clone());
                             (ManagedTaskOutcomeState::Succeeded, None)
                         } else if outcome.uncertain() {
                             (
@@ -2223,7 +2372,7 @@ impl Lane {
                                 result: outcome_result,
                                 error_code,
                             },
-                            Some(progress_lane),
+                            Some(settlement),
                         ));
                     }
                     Some((outcome.commit_sha, outcome.detail))
@@ -2233,7 +2382,7 @@ impl Lane {
             None
         };
         let Some(executor) = executor else {
-            return Ok((unresolved(), Some(progress_lane)));
+            return Ok((unresolved(), Some(settlement)));
         };
         let mut prompt = input["prompt"].as_str().unwrap_or_default().to_string();
         if let Some((commit, detail)) = revision {
@@ -2262,6 +2411,7 @@ impl Lane {
             None
         };
         let prompt_dispatched = Rc::new(Cell::new(false));
+        let streamed_text = Rc::new(RefCell::new(String::new()));
         let handlers = ExecutionHandlers {
             // Every actual prompt boundary re-runs the exact start gate —
             // revocation during preparation prevents the prompt.
@@ -2283,22 +2433,26 @@ impl Lane {
                 })
             },
             on_progress: {
-                // One bounded coalesced lane per task for streaming chatter,
-                // while `Session` emits directly on the transport so the
-                // resumable native session ID is durably recorded before the
-                // prompt runs and can never be coalesced away.
+                // Session IDs must never be coalesced away with streaming chatter.
                 let latest_tx = Rc::downgrade(&progress_tx);
+                let dispatched = prompt_dispatched.clone();
+                let streamed_text = Rc::downgrade(&streamed_text);
                 let control = self.control.clone();
                 let progress_task_id = assignment_c.task_id.clone();
                 let session_transport = transport.clone();
                 let session_assignment = assignment_c.clone();
                 let session_seq = event_seq.clone();
-                let observed_session = observed_session_id.clone();
+                let observed_session = observed_session.clone();
                 let native_scratch = scratch.as_ref().map(Rc::downgrade);
                 let session_lane = Rc::new(self.clone());
                 let session_renewal = last_event_sent.clone();
                 Box::new(move |kind: ExecutionProgressKind, text: String| {
+                    let dispatched = dispatched.get();
+                    if kind == ExecutionProgressKind::Message && !dispatched {
+                        return Box::pin(async { Ok(()) });
+                    }
                     let latest_tx = latest_tx.clone();
+                    let streamed_text = streamed_text.clone();
                     let control = control.clone();
                     let progress_task_id = progress_task_id.clone();
                     let session_transport = session_transport.clone();
@@ -2315,9 +2469,19 @@ impl Lane {
                                 // Persist the native cwd before exposing a resumable ID,
                                 // even if the process exits before the final turn result.
                                 if let Some(scratch) = native_scratch.and_then(|s| s.upgrade()) {
-                                    session_lane.bind_native_scratch(&scratch, &trimmed).await?;
+                                    if let Err(error) =
+                                        session_lane.bind_native_scratch(&scratch, &trimmed).await
+                                    {
+                                        if !dispatched {
+                                            return Err(error);
+                                        }
+                                        // Returning an error after dispatch would discard the
+                                        // CLI's result-only text. Fail at settlement instead.
+                                        *observed_session.borrow_mut() = Err(error);
+                                        return Ok(());
+                                    }
                                 }
-                                *observed_session.borrow_mut() = Some(trimmed.clone());
+                                *observed_session.borrow_mut() = Ok(Some(trimmed.clone()));
                                 control.emit(ManagedRuntimeEvent::TaskProgress {
                                     task_id: progress_task_id,
                                     kind: "session".to_string(),
@@ -2342,7 +2506,12 @@ impl Lane {
                         }
                         let kind = match kind {
                             ExecutionProgressKind::State => "state",
-                            ExecutionProgressKind::Message => "message",
+                            ExecutionProgressKind::Message => {
+                                if let Some(output) = streamed_text.upgrade() {
+                                    output.borrow_mut().push_str(&text);
+                                }
+                                "message"
+                            }
                             ExecutionProgressKind::Tool => "tool",
                             ExecutionProgressKind::Plan => "plan",
                             ExecutionProgressKind::Session => unreachable!(),
@@ -2427,7 +2596,7 @@ impl Lane {
         let cancel_exec = execution.cancel;
         // `result` is a one-shot channel — flatten the receive layer so a
         // dropped sender reports a failed execution, not a cancelled task.
-        let result: Result<crate::agent::execution::ExecutionResult> = tokio::select! {
+        let result: Result<ExecutionResult> = tokio::select! {
             result = &mut result_rx => result.unwrap_or_else(|_| Err(entry_error(
                 "managed_execution_lost",
                 "The managed execution ended without a result.",
@@ -2440,6 +2609,33 @@ impl Lane {
                 )))
             }
         };
+        let mut binding = observed_session.replace(Ok(None));
+        if let (Ok(observed), Some(scratch), Ok(turn)) = (&binding, &scratch, &result) {
+            if let Some(sid) = turn
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                if prompt_dispatched.get() && observed.as_deref() != Some(sid) {
+                    binding = self.bind_native_scratch(scratch, sid).await.map(|()| None);
+                }
+            }
+        }
+        let (result, observed_session_id) = match binding {
+            Err(error) => {
+                if let Ok(turn) = result {
+                    if !turn.text.is_empty() {
+                        streamed_text.replace(turn.text);
+                    }
+                }
+                (
+                    Err(error.with_effect(crate::error::effect_outcome::UNKNOWN)),
+                    None,
+                )
+            }
+            Ok(observed) => (result, observed),
+        };
         // A `cancelled` stop reason only counts with provider cleanup
         // evidence; a local cancel racing a completed result preserves the
         // completed result; a failed turn under local cancel is unknown,
@@ -2450,7 +2646,9 @@ impl Lane {
                 ManagedTaskOutcomeState::Cancelled
             }
             Ok(result) if result.stop_reason == "cancelled" => ManagedTaskOutcomeState::Unknown,
-            Ok(_) => ManagedTaskOutcomeState::Succeeded,
+            Ok(result) if result.stop_reason == "end_turn" => ManagedTaskOutcomeState::Succeeded,
+            Ok(_) if local_cancel => ManagedTaskOutcomeState::Unknown,
+            Ok(_) => ManagedTaskOutcomeState::Failed,
             Err(error) if local_cancel || error.outcome_uncertain() => {
                 ManagedTaskOutcomeState::Unknown
             }
@@ -2466,48 +2664,48 @@ impl Lane {
             && resuming
             && !prompt_dispatched.get()
             && state == ManagedTaskOutcomeState::Failed;
-        let (text, stop_reason, mut execution_error, result_session_id) = match result {
-            Ok(result) => (result.text, result.stop_reason, None, result.session_id),
-            Err(_) if resume_error && !native_resume_failed => {
-                let code = "agent_execution_failed".to_owned();
-                (String::new(), code.clone(), Some(code), None)
+        let (output, stop_reason, mut execution_error, result_session_id) = match result {
+            Ok(result) => {
+                let output = if state == ManagedTaskOutcomeState::Succeeded {
+                    AgentOutput::Final(result.text)
+                } else if result.text.is_empty() {
+                    AgentOutput::Partial(streamed_text.take())
+                } else {
+                    AgentOutput::Partial(result.text)
+                };
+                let error = (state == ManagedTaskOutcomeState::Failed)
+                    .then(|| "agent_turn_incomplete".to_owned());
+                (output, result.stop_reason, error, result.session_id)
             }
-            Err(error) => (String::new(), error.code.clone(), Some(error.code), None),
+            Err(error) => {
+                let code = if resume_error && !native_resume_failed {
+                    "agent_execution_failed".to_owned()
+                } else {
+                    error.code
+                };
+                (
+                    AgentOutput::Partial(streamed_text.take()),
+                    code.clone(),
+                    Some(code),
+                    None,
+                )
+            }
         };
-        let final_session_id = result_session_id.or_else(|| observed_session_id.borrow().clone());
-        let text = std::sync::Arc::new(text);
-        // Full Agent text is spooled privately like command output.
-        self.spool_agent_stdout(&assignment.task_id, &text).await;
-        let bytes = text.len() as u64;
-        let preview_bytes = self.live_config.current().output_preview_bytes();
-        let preview = text_prefix(&text, preview_bytes).to_string();
+        drop(streamed_text);
+        let final_session_id = result_session_id.or(observed_session_id);
+        let stdout = self.spool_agent_stdout(&assignment.task_id, output).await;
         let mut outcome_result = json!({
             "stopReason": stop_reason,
             "outputRef": format!("task.{}", b64u_encode(assignment.task_id.as_bytes())),
-            "stdout": { "bytes": bytes, "preview": preview, "truncated": bytes > preview_bytes as u64 },
+            "stdout": stdout,
         });
         if native_resume_failed {
             outcome_result["nativeResumeFailed"] = Value::Bool(true);
         }
         if let Some(sid) = final_session_id {
-            if let Some(scratch) = &scratch {
-                if prompt_dispatched.get()
-                    && !sid.trim().is_empty()
-                    && observed_session_id.borrow().as_deref() != Some(sid.trim())
-                {
-                    self.bind_native_scratch(scratch, &sid).await?;
-                }
-            }
             if let Some(obj) = outcome_result.as_object_mut() {
                 obj.insert("sessionId".to_string(), Value::String(sid));
             }
-        }
-        if state == ManagedTaskOutcomeState::Succeeded
-            && stop_reason != "end_turn"
-            && (pub_eligible || git_prompt.is_some())
-        {
-            state = ManagedTaskOutcomeState::Failed;
-            execution_error = Some("agent_turn_incomplete".into());
         }
         if state == ManagedTaskOutcomeState::Succeeded && workspace_unbound {
             let work_dir = agent_spool.join("work");
@@ -2528,21 +2726,33 @@ impl Lane {
                     }
                 }
                 if pub_eligible && stop_reason == "end_turn" && !local_cancel {
+                    #[cfg(test)]
+                    if let Some(hooks) = super::test_hooks::get(&self.data_dir, &assignment.task_id)
+                    {
+                        hooks.before_spawn.wait().await;
+                    }
                     let _ = progress_tx.send(Some((
                         "state",
                         "Running configured local publisher".to_string(),
                     )));
-                    let (outcome, bundle_saved) =
-                        self.publish_agent_repo(dispatch_header, repo_state).await;
-                    outcome.write_result(&mut outcome_result, bundle_saved);
-                    if outcome.uncertain() {
-                        state = ManagedTaskOutcomeState::Unknown;
-                    } else if outcome.status == "failed" {
-                        state = ManagedTaskOutcomeState::Failed;
-                        execution_error = outcome.error_code;
-                    } else if dispatch_header.is_some() && outcome.status != "published" {
-                        state = ManagedTaskOutcomeState::Failed;
-                        execution_error = Some("publication_no_candidate".into());
+                    let (outcome, bundle_saved) = self
+                        .publish_agent_repo(dispatch_header, repo_state, cancel)
+                        .await;
+                    if outcome.status == "cancelled" {
+                        state = ManagedTaskOutcomeState::Cancelled;
+                    } else {
+                        outcome.write_result(&mut outcome_result, bundle_saved);
+                        if outcome.status == "published" {
+                            settlement.published = dispatch_header.cloned();
+                        } else if outcome.uncertain() {
+                            state = ManagedTaskOutcomeState::Unknown;
+                        } else if outcome.status == "failed" {
+                            state = ManagedTaskOutcomeState::Failed;
+                            execution_error = outcome.error_code;
+                        } else if dispatch_header.is_some() {
+                            state = ManagedTaskOutcomeState::Failed;
+                            execution_error = Some("publication_no_candidate".into());
+                        }
                     }
                 }
             } else if pub_eligible && dispatch_header.is_some() {
@@ -2571,7 +2781,7 @@ impl Lane {
                     _ => None,
                 },
             },
-            Some(progress_lane),
+            Some(settlement),
         ))
     }
 }
@@ -2590,7 +2800,10 @@ fn is_transient(error: &EntryError) -> bool {
     )
 }
 
-async fn sleep_until_stop(stop: &AtomicBool, delay: Duration) {
+async fn sleep_until_stop(stop: Option<&AtomicBool>, delay: Duration) {
+    let Some(stop) = stop else {
+        return tokio::time::sleep(delay).await;
+    };
     let started = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         let Some(remaining) = delay.checked_sub(started.elapsed()) else {
@@ -3601,9 +3814,11 @@ impl ManagedRuntime {
     }
 
     fn lane(&self, targets: Rc<HashMap<String, CapabilityTarget>>) -> Lane {
+        let config = self.config.current();
         Lane {
             data_dir: self.data_dir.clone(),
-            config: self.config.current(),
+            lease: LeaseTiming::requested(&config),
+            config,
             live_config: self.config.clone(),
             transport: self.transport.clone(),
             agents: self.agents.clone(),
@@ -3694,7 +3909,8 @@ impl ManagedRuntime {
         live: Rc<RefCell<HashMap<String, LiveTask>>>,
         revoked: Rc<Cell<bool>>,
     ) {
-        let mut updates = self.config.0.subscribe();
+        let config = self.config.clone();
+        let mut updates = config.0.subscribe();
         let transport = self.transport.clone();
         let stop = self.stop.clone();
         let control = self.control.clone();
@@ -3707,11 +3923,7 @@ impl ManagedRuntime {
                         break;
                     }
                 } else {
-                    let delay = retry_delay(updates.borrow().upload_retry_ms(), failures);
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {},
-                        _ = updates.changed() => {},
-                    }
+                    config.retry(failures).await;
                 }
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -3734,6 +3946,12 @@ impl ManagedRuntime {
                         stop.store(true, Ordering::SeqCst);
                         for task in live.borrow().values() {
                             task.cancel.send_replace(true);
+                            #[cfg(test)]
+                            if let Some(hooks) =
+                                super::test_hooks::get(&control.data_dir, &task.assignment.task_id)
+                            {
+                                hooks.cancel_seen.notify();
+                            }
                         }
                         control.reload_config();
                         break;
@@ -3755,11 +3973,10 @@ impl ManagedRuntime {
     async fn run_inner(&self) -> Result<()> {
         let mut lane = self.lane(Rc::new(capability_targets(&self.config.current())?));
         let mut stamp = None;
-        let mut force_reload = false;
+        let revoked = Rc::new(Cell::new(false));
         let mut catalog_errors = 0u32;
         let catalog = loop {
-            lane.refresh_config(&mut stamp, std::mem::take(&mut force_reload))
-                .await;
+            lane.refresh_config(&mut stamp, false).await;
             let capabilities = published_capabilities(&lane.config);
             let workspaces = published_workspaces(&lane.config);
             if self.stop.load(Ordering::SeqCst) {
@@ -3779,10 +3996,8 @@ impl ManagedRuntime {
                         message = %error.message,
                         "managed catalog publish transiently unavailable; retrying with backoff"
                     );
-                    tokio::select! {
-                        _ = self.control.reload.notified() => force_reload = true,
-                        _ = sleep_until_stop(&self.stop, retry_delay(lane.config.upload_retry_ms(), catalog_errors)) => {}
-                    }
+                    lane.wait_retry(&mut stamp, Some(&self.stop), &revoked, catalog_errors)
+                        .await;
                 }
                 Err(error) => return Err(error),
             }
@@ -3801,7 +4016,6 @@ impl ManagedRuntime {
 
         let live: Rc<RefCell<HashMap<String, LiveTask>>> = Rc::new(RefCell::new(HashMap::new()));
         let mut settling: HashMap<(String, String, u64), ControlSettlement> = HashMap::new();
-        let revoked = Rc::new(Cell::new(false));
         self.watch_catalog(catalog, live.clone(), revoked.clone());
 
         // Startup reconciliation: launched-before-stop records settle as
@@ -3877,11 +4091,8 @@ impl ManagedRuntime {
         let mut last_poll_fingerprint = None;
         let settled = Rc::new(tokio::sync::Notify::new());
         let mut wake = None;
-        loop {
-            if lane
-                .refresh_config(&mut stamp, std::mem::take(&mut force_reload))
-                .await
-            {
+        'poll: loop {
+            if lane.refresh_for_poll(&mut stamp, false).await {
                 consecutive_idle_polls = 0;
                 consecutive_spin_polls = 0;
             }
@@ -3943,6 +4154,19 @@ impl ManagedRuntime {
             if !admission_open && live.borrow().is_empty() && settling.is_empty() {
                 break;
             }
+            // Graceful stop still needs control polls. Revoked credentials
+            // cannot serve them; drain cancelled work without another request.
+            if revoked.get() {
+                if !has_finished_lane(&live.borrow(), &settling) {
+                    tokio::select! {
+                        _ = settled.notified() => {},
+                        _ = self.control.reload.notified() => {
+                            lane.refresh_config(&mut stamp, true).await;
+                        }
+                    }
+                }
+                continue;
+            }
             let admission_open = admission_open
                 && settling.is_empty()
                 && !live
@@ -3975,16 +4199,8 @@ impl ManagedRuntime {
                     .blocking(move || journal::prune_mailbox(&data_dir, max_retained))
                     .await;
             }
-            let request = ManagedPollRequest {
-                batch_size,
-                wait_ms: if batch_size == 0 || wake_confirmed || wake.is_some() {
-                    0
-                } else {
-                    lane.config.poll_wait_ms()
-                },
-                lease_timeout_ms: lane.config.lease_timeout_ms(),
-                acknowledged_permission_ids: acks.clone(),
-            };
+            let request = lane.poll_request(batch_size, wake_confirmed || wake.is_some(), acks);
+            let acks = &request.acknowledged_permission_ids;
             let poll_started = Instant::now();
             // Never abandon a lease-bearing response when a reload races
             // the long poll. Recheck admission against the latest snapshot.
@@ -3995,7 +4211,7 @@ impl ManagedRuntime {
                 tokio::select! {
                     reply = &mut pending_poll => break reply,
                     _ = self.control.reload.notified() => {
-                        changed |= lane.refresh_config(&mut stamp, true).await;
+                        changed |= lane.refresh_for_poll(&mut stamp, true).await;
                     }
                 }
             };
@@ -4004,6 +4220,7 @@ impl ManagedRuntime {
                 Err(error) if is_revocation(&error) => {
                     // Definitive revocation is not a transient outage:
                     // admission closes and live execution is explicitly cancelled.
+                    revoked.set(true);
                     self.stop.store(true, Ordering::SeqCst);
                     for task in live.borrow().values() {
                         task.cancel.send_replace(true);
@@ -4015,10 +4232,20 @@ impl ManagedRuntime {
                     // or affect live work. Retry only the poll.
                     consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
                     consecutive_idle_polls = 0;
-                    tokio::select! {
-                        _ = self.control.reload.notified() => force_reload = true,
-                        _ = self.config.retry(consecutive_poll_errors) => {},
+                    #[cfg(test)]
+                    if let Some(hooks) =
+                        super::test_hooks::get(&self.data_dir, super::test_hooks::POLL_OWNER)
+                    {
+                        hooks.poll_retry.notify();
                     }
+                    let quiet = live_count == 0 && settling.is_empty();
+                    lane.wait_retry(
+                        &mut stamp,
+                        quiet.then_some(self.stop.as_ref()),
+                        &revoked,
+                        consecutive_poll_errors,
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -4181,7 +4408,7 @@ impl ManagedRuntime {
             }
 
             if request.wait_ms > 0 || !poll.assignments.is_empty() {
-                changed |= lane.refresh_config(&mut stamp, false).await;
+                changed |= lane.refresh_for_poll(&mut stamp, false).await;
             }
             let capacity = lane.config.concurrency();
             for assignment in &poll.assignments {
@@ -4235,7 +4462,6 @@ impl ManagedRuntime {
             let control_interval = Duration::from_millis(lane.config.mailbox.poll_interval_ms());
             let explicit_interval =
                 Duration::from_millis(lane.config.mailbox.poll_interval_ms.unwrap_or(0));
-            let retry_ms = lane.config.upload_retry_ms();
             let live_count = live.borrow().len();
             let idle = empty && acks.is_empty() && live_count == 0 && settling.is_empty();
             consecutive_idle_polls = if idle && batch_size > 0 {
@@ -4243,40 +4469,46 @@ impl ManagedRuntime {
             } else {
                 0
             };
-            let mut delay = if batch_size == 0 {
+            let delay = if batch_size == 0 {
                 control_interval
             } else if consecutive_idle_polls > 0 {
                 // This is a quiet gap after the response, independent of how
                 // much time the server spent holding the long poll.
-                exponential_delay(idle_base_ms, consecutive_idle_polls, 63, idle_cap_ms)
+                exponential_delay(
+                    idle_base_ms,
+                    consecutive_idle_polls,
+                    u64::BITS - 1,
+                    idle_cap_ms,
+                )
             } else if empty && request.wait_ms == 0 {
                 // Explicit short polling must not loop unpaced with live work.
                 Duration::from_millis(idle_base_ms)
             } else {
                 explicit_interval
             };
-            if spinning {
-                delay = delay.max(exponential_delay(
-                    retry_ms.min(MAX_SPIN_BASE_MS),
-                    consecutive_spin_polls,
-                    // The sixth doubling reaches the production cap after 32s.
-                    6,
-                    retry_ms.saturating_mul(12).min(MAX_RETRY_MS),
-                ));
-            }
-            if delay.is_zero() {
+            if !spinning && delay.is_zero() {
                 continue;
             }
             if idle && batch_size > 0 && wake_supported {
                 // The transport owns a blocking WebSocket waiter. Keep the
                 // same future across reloads rather than orphaning a socket.
-                let waiter =
-                    wake.get_or_insert_with(|| Box::pin(self.transport.wait_for_wake(&self.stop)));
-                let outcome = tokio::select! {
-                    result = waiter => result,
-                    _ = self.control.reload.notified() => {
-                        force_reload = true;
-                        continue;
+                let waiter = wake.get_or_insert_with(|| {
+                    let live = self.config.clone();
+                    Box::pin(
+                        self.transport
+                            .wait_for_wake_with_settings(&self.stop, move || live.0.borrow().wake),
+                    )
+                });
+                let outcome = loop {
+                    tokio::select! {
+                        result = &mut *waiter => break result,
+                        _ = self.control.reload.notified() => {
+                            if self.stop.load(Ordering::SeqCst) || lane.refresh_for_poll(&mut stamp, true).await {
+                                consecutive_idle_polls = 0;
+                                consecutive_spin_polls = 0;
+                                continue 'poll;
+                            }
+                        }
                     }
                 };
                 wake = None;
@@ -4291,38 +4523,63 @@ impl ManagedRuntime {
                     Ok(super::wake::WakeWaitOutcome::Stopped) => {
                         continue;
                     }
-                    Ok(super::wake::WakeWaitOutcome::Disconnected) => {
-                        wake_confirmed = true;
-                        consecutive_wake_errors = consecutive_wake_errors.saturating_add(1);
-                        delay = retry_delay(retry_ms, consecutive_wake_errors);
-                    }
                     Ok(super::wake::WakeWaitOutcome::Unsupported) => wake_supported = false,
                     Err(error) if is_revocation(&error) => {
                         self.stop.store(true, Ordering::SeqCst);
                         continue;
                     }
-                    Err(_) => {
+                    Ok(super::wake::WakeWaitOutcome::Disconnected) | Err(_) => {
+                        wake_confirmed |= outcome.is_ok();
                         consecutive_wake_errors = consecutive_wake_errors.saturating_add(1);
-                        delay = retry_delay(retry_ms, consecutive_wake_errors);
+                        lane.wait_retry(
+                            &mut stamp,
+                            Some(&self.stop),
+                            &revoked,
+                            consecutive_wake_errors,
+                        )
+                        .await;
+                        continue;
                     }
                 }
             }
             let quiet = live_count == 0 && settling.is_empty();
             let wait_for_slot =
                 !quiet && (batch_size == 0 || (!spinning && live_count >= capacity));
-            if wait_for_slot
-                && (live.borrow().values().any(|task| task.handle.is_finished())
-                    || settling
-                        .values()
-                        .any(|control| control.handle.is_finished()))
-            {
-                continue;
+            #[cfg(test)]
+            if wait_for_slot && batch_size == 0 {
+                if let Some(hooks) =
+                    super::test_hooks::get(&self.data_dir, super::test_hooks::POLL_OWNER)
+                {
+                    hooks.waiting_for_slot.notify();
+                }
             }
-            tokio::select! {
-                _ = self.control.reload.notified() => force_reload = true,
-                _ = sleep_until_stop(&self.stop, delay), if quiet => {},
-                _ = tokio::time::sleep(delay), if !quiet => {},
-                _ = settled.notified(), if wait_for_slot => {},
+            let stop = quiet.then_some(self.stop.as_ref());
+            let since = TokioInstant::now();
+            while !revoked.get() {
+                // notify_waiters does not retain a permit while a reload
+                // is awaiting file I/O with no registered slot waiter.
+                if wait_for_slot && has_finished_lane(&live.borrow(), &settling) {
+                    break;
+                }
+                let interval = if spinning {
+                    delay.max(spin_delay(&lane.config, consecutive_spin_polls))
+                } else {
+                    delay
+                };
+                let Some(remaining) = interval.checked_sub(since.elapsed()) else {
+                    break;
+                };
+                tokio::select! {
+                    _ = sleep_until_stop(stop, remaining) => break,
+                    _ = settled.notified(), if wait_for_slot => break,
+                    _ = self.control.reload.notified() => {
+                        if lane.refresh_for_poll(&mut stamp, true).await {
+                            consecutive_idle_polls = 0;
+                            consecutive_spin_polls = 0;
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -4352,5 +4609,169 @@ impl ManagedRuntime {
             let _owner = owner;
             task_lane.settle_cancelled_control(&control).await
         })
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::managed::config::{config_path, save_managed_config, validate_config};
+    use crate::managed::tests::config_at;
+
+    #[test]
+    fn backoff_defaults_limits_and_nested_timers_are_strict() {
+        let mut config = ManagedConfig::default();
+        assert_eq!(retry_delay(&config, 1), Duration::from_secs(5));
+        assert_eq!(retry_delay(&config, u32::MAX), Duration::from_secs(60));
+        assert_eq!(spin_delay(&config, 1), Duration::from_secs(1));
+        assert_eq!(spin_delay(&config, u32::MAX), Duration::from_secs(60));
+        config.upload_retry_ms = Some(20);
+        assert_eq!(retry_delay(&config, u32::MAX), Duration::from_millis(320));
+        assert_eq!(spin_delay(&config, u32::MAX), Duration::from_millis(240));
+        let settings = serde_json::to_value(&config).unwrap();
+        for (section, field, bad) in [
+            ("backoff", "maxRetryMs", 0),
+            ("backoff", "maxRetryDoublings", 64),
+            ("backoff", "maxSpinBaseMs", 0),
+            ("backoff", "maxSpinDoublings", 64),
+            ("backoff", "maxSpinRetryMultiple", 0),
+            ("wake", "connectTimeoutMs", 0),
+            ("wake", "handshakeTimeoutMs", 3_600_001),
+            ("wake", "readSliceMs", 0),
+            ("wake", "readSliceMs", 1_001),
+            ("wake", "pingIntervalMs", 0),
+            ("wake", "pongTimeoutMs", 0),
+            ("publication", "timeoutSecs", 0),
+        ] {
+            let mut invalid = settings.clone();
+            invalid[section][field] = json!(bad);
+            let invalid = serde_json::from_value(invalid).unwrap();
+            assert!(validate_config(&invalid).is_err(), "{section}.{field}");
+        }
+        for (section, key) in [("backoff", "maxRetryMs"), ("wake", "pingIntervalMs")] {
+            for bad in [json!({"unexpected":1}), json!([]), json!([1]), Value::Null] {
+                let mut invalid = settings.clone();
+                invalid[section] = bad;
+                assert!(serde_json::from_value::<ManagedConfig>(invalid).is_err());
+            }
+            let duplicate = settings.to_string().replacen(
+                '{',
+                &format!(r#"{{"{section}":{{"{key}":5,"{key}":10}},"#),
+                1,
+            );
+            assert!(serde_json::from_str::<ManagedConfig>(&duplicate)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate field"));
+        }
+    }
+
+    #[tokio::test]
+    async fn in_flight_poll_keeps_lease_while_valid_timers_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_at(dir.path(), "http://127.0.0.1");
+        config.lease_timeout_ms = Some(5_000);
+        config.heartbeat_ms = Some(1_200);
+        let runtime = ManagedRuntime::new_development(dir.path(), config.clone(), "test").unwrap();
+        let mut lane = runtime.lane(Rc::default());
+        let request = lane.poll_request(1, false, vec![]);
+        let mut stamp = None;
+        config.lease_timeout_ms = Some(120_000);
+        config.heartbeat_ms = None;
+        config.wake.read_slice_ms = 100;
+        config.backoff.max_retry_ms = 90;
+        config.backoff.max_spin_base_ms = 7;
+        config.backoff.max_spin_doublings = 2;
+        save_managed_config(dir.path(), &config).unwrap();
+        assert!(lane.refresh_config(&mut stamp, true).await);
+        let task = lane.clone();
+        assert_eq!(task.lease.timeout_ms, request.lease_timeout_ms);
+        assert_eq!(
+            task.lease.period(&task.config),
+            Duration::from_millis(1_200)
+        );
+        assert_eq!(
+            lane.poll_request(1, false, vec![]).lease_timeout_ms,
+            120_000
+        );
+        assert_eq!(lane.lease.period(&lane.config), Duration::from_secs(45));
+        assert_eq!(
+            retry_delay(&task.live_config.current(), 10),
+            Duration::from_millis(90)
+        );
+        assert_eq!(
+            spin_delay(&task.live_config.current(), 10),
+            Duration::from_millis(28)
+        );
+        config.heartbeat_ms = Some(500);
+        save_managed_config(dir.path(), &config).unwrap();
+        assert!(lane.refresh_config(&mut stamp, true).await);
+        assert_eq!(
+            task.lease.period(&task.live_config.current()),
+            Duration::from_millis(500)
+        );
+
+        let mut invalid = serde_json::to_value(&config).unwrap();
+        invalid["wake"]["readSliceMs"] = json!(0);
+        invalid["heartbeatMs"] = json!(300);
+        crate::private_fs::private_write_atomic(
+            &config_path(dir.path()),
+            &serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+        assert!(!lane.refresh_config(&mut stamp, true).await);
+        assert_eq!(*task.live_config.current(), config);
+    }
+
+    #[tokio::test]
+    async fn partial_agent_output_is_private_even_below_preview_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_at(dir.path(), "http://127.0.0.1");
+        let runtime = ManagedRuntime::new_development(dir.path(), config, "test").unwrap();
+        let lane = runtime.lane(Rc::default());
+        let stdout = lane
+            .spool_agent_stdout("task", AgentOutput::Partial("partial answer".into()))
+            .await;
+        assert_eq!(stdout, json!({"bytes":14,"preview":"","truncated":true}));
+        let path = spool_dir(dir.path(), "task").join("agent.stdout");
+        assert_eq!(std::fs::read(path).unwrap(), b"partial answer");
+        let stdout = lane
+            .spool_agent_stdout("other", AgentOutput::Final("answer".into()))
+            .await;
+        assert_eq!(
+            stdout,
+            json!({"bytes":6,"preview":"answer","truncated":false})
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_uses_new_deadline_but_not_reloaded_publisher_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_at(dir.path(), "http://127.0.0.1");
+        config.publication.enabled = true;
+        config.publication.command = Some("/bin/sleep".into());
+        config.publication.args = vec!["5".into()];
+        let runtime = ManagedRuntime::new_development(dir.path(), config.clone(), "test").unwrap();
+        let mut lane = runtime.lane(Rc::default());
+        let task = lane.clone();
+        config.publication.command = Some("/not/the/admitted/command".into());
+        config.publication.args.clear();
+        config.publication.timeout_secs = Some(1);
+        save_managed_config(dir.path(), &config).unwrap();
+        assert!(lane.refresh_config(&mut None, true).await);
+        let repo = publication::ScratchRepoState {
+            repo_dir: dir.path().to_owned(),
+            commit_sha: "a".repeat(40),
+            branch: "feature/work".into(),
+            default_branch: Some("main".into()),
+            base_sha: Some("b".repeat(40)),
+            dirty: false,
+        };
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let (outcome, saved) = task.publish_agent_repo(None, repo, &cancel).await;
+        assert_eq!(outcome.error_code.as_deref(), Some("publication_timed_out"));
+        assert!(outcome.uncertain());
+        assert!(!saved);
     }
 }

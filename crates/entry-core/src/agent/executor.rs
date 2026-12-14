@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::future::LocalBoxFuture;
 use tokio::sync::{mpsc, oneshot};
@@ -31,7 +31,6 @@ enum BridgeEvent {
         oneshot::Sender<ExecutionPermissionResolution>,
     ),
     BeforePrompt(oneshot::Sender<Result<()>>),
-    Session(String, oneshot::Sender<()>),
 }
 
 /// Extract the cross-process resumable native session ID from an `a4aa.v1` /
@@ -111,15 +110,48 @@ impl a4aa::PermissionHandler for PermissionBridge {
     }
 }
 
+enum RpcPhase {
+    Opening(Option<String>),
+    Reserved,
+    Prompt,
+    Finished,
+}
+
+impl RpcPhase {
+    fn observe(&mut self, direction: a4aa::Direction, bytes: &[u8], field: &str, method: &str) {
+        match (self, direction) {
+            (Self::Opening(slot), a4aa::Direction::Received) => {
+                if let Some(id) = extract_native_session_id(bytes) {
+                    *slot = Some(id);
+                }
+            }
+            // RPC drains the open callbacks inside prompt(), after BeforeTurn.
+            // Its writer observes the request before the agent can answer it.
+            (phase @ Self::Reserved, a4aa::Direction::Sent)
+                if serde_json::from_slice::<Value>(bytes).is_ok_and(|frame| {
+                    frame.get("id").is_some()
+                        && frame.get(field).and_then(Value::as_str) == Some(method)
+                }) =>
+            {
+                *phase = Self::Prompt;
+            }
+            _ => {}
+        }
+    }
+}
+
 struct SidecarRpcDelegate {
     events: mpsc::UnboundedSender<a4aa::AgentEvent>,
+    phase: Arc<Mutex<RpcPhase>>,
     permission: Arc<dyn a4aa::PermissionHandler>,
 }
 
 #[async_trait::async_trait]
 impl a4aa::RpcSessionDelegate for SidecarRpcDelegate {
     async fn on_event(&self, event: a4aa::AgentEvent) {
-        let _ = self.events.send(unwrap_sidecar_event(event));
+        if matches!(*self.phase.lock().unwrap(), RpcPhase::Prompt) {
+            let _ = self.events.send(unwrap_sidecar_event(event));
+        }
     }
 
     async fn on_request(
@@ -317,6 +349,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
 
         let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<BridgeEvent>();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<a4aa::AgentEvent>();
+        let (turn_tx, mut turn_rx) = oneshot::channel::<oneshot::Sender<Result<()>>>();
         let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
         let (result_tx, result_rx) = oneshot::channel();
         let streamed_text = Rc::new(RefCell::new(None::<String>));
@@ -335,12 +368,25 @@ impl AgentExecutor for ProfiledAgentExecutor {
 
         let on_progress = Rc::new(on_progress);
         let on_progress_for_events = on_progress.clone();
-        let on_progress_for_bridge = on_progress;
 
-        // A4AA's event channel is consumed directly on the Meshrix LocalSet.
-        // This keeps one event queue and invokes durable progress storage as
-        // soon as each canonical event arrives.
         let event_task = tokio::task::spawn_local(async move {
+            // This drains only events already forwarded to the client. A4AA
+            // 0.2 does not expose a pre-turn drain of its ACP output worker.
+            let reply = loop {
+                tokio::select! {
+                    ready = &mut turn_rx => match ready {
+                        Ok(reply) => break reply,
+                        Err(_) => return,
+                    },
+                    event = event_rx.recv() => if event.is_none() { return; },
+                }
+            };
+            for _ in 0..event_rx.len() {
+                let _ = event_rx.try_recv();
+            }
+            if reply.send(Ok(())).is_err() {
+                return;
+            }
             while let Some(event) = event_rx.recv().await {
                 if let a4aa::AgentEvent::MessageChunk { text } = &event {
                     if let Some(output) = streamed_text_for_events.borrow_mut().as_mut() {
@@ -358,6 +404,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
         // small bridge returns each result without moving product logic into
         // the adapter.
         let drainer = tokio::task::spawn_local(async move {
+            let mut turn_tx = Some(turn_tx);
             while let Some(event) = bridge_rx.recv().await {
                 match event {
                     BridgeEvent::Permission(prompt, reply) => {
@@ -378,20 +425,27 @@ impl AgentExecutor for ProfiledAgentExecutor {
                         }
                     }
                     BridgeEvent::BeforePrompt(reply) => {
-                        let result = before_prompt().await;
+                        // AwP can also retry on another model after a protocol
+                        // error. One reservation authorizes only one dispatch.
+                        let result = if turn_tx.is_some() {
+                            before_prompt().await
+                        } else {
+                            Err(entry_error(
+                                "agent_execution_failed",
+                                "The Agent turn was already dispatched; refusing to replay it.",
+                            )
+                            .with_effect(crate::error::effect_outcome::UNKNOWN))
+                        };
                         if let Err(error) = &result {
                             // Keep local authority/durability outcomes intact;
                             // the adapter's generic error cannot express the
                             // engine's defer-versus-refuse decision.
                             *reservation_error_for_bridge.borrow_mut() = Some(error.clone());
+                        } else if let Some(sender) = turn_tx.take() {
+                            let _ = sender.send(reply);
+                            continue;
                         }
                         let _ = reply.send(result);
-                    }
-                    BridgeEvent::Session(session_id, ack) => {
-                        let _ =
-                            (on_progress_for_bridge)(ExecutionProgressKind::Session, session_id)
-                                .await;
-                        let _ = ack.send(());
                     }
                 }
             }
@@ -411,8 +465,8 @@ impl AgentExecutor for ProfiledAgentExecutor {
             let outcome = async {
                 let agent = registry.resolve(&profile_id).map_err(execution_error)?;
                 validate_request_selectors(&agent, model.as_deref(), effort.as_deref())?;
-                let prompt = harden_turn_prompt(&prompt, &agent, &security);
                 let (agent, cwd) = harden_virtual_agent(agent, &security, cwd)?;
+                let prompt = harden_turn_prompt(&prompt, &agent, &security);
                 let permission_bridge: Arc<dyn a4aa::PermissionHandler> =
                     Arc::new(PermissionBridge {
                         sender: bridge_tx.clone(),
@@ -441,165 +495,186 @@ impl AgentExecutor for ProfiledAgentExecutor {
                     entry_error(code, "The requested native session could not be resumed.")
                         .caused_by(error)
                 };
-                let (result, close_result, session_id) = if agent.lane_specs().len() == 1
-                    && matches!(&agent.spec().lane, a4aa::LaneSpec::Rpc(_))
-                {
-                    let spec = agent.spec().clone();
-                    let profile = agent.profile().clone();
-                    let a4aa::LaneSpec::Rpc(mut rpc_spec) = spec.lane.clone() else {
-                        unreachable!("checked Rpc lane above");
-                    };
-                    if resume.is_some() {
-                        synthesize_sidecar_resume(&mut rpc_spec);
-                    }
-                    let session_selectors = spec.selector_support(a4aa::SelectorPhase::Session);
-                    let mut session_request = a4aa::SessionRequest {
-                        cwd: cwd.or_else(|| profile.cwd.clone()),
-                        resume: resume.clone(),
-                        ..Default::default()
-                    };
-                    let mut turn_model_default = None;
-                    let mut turn_effort_default = None;
-                    if session_selectors.model != a4aa::SelectorSupport::Unsupported {
-                        session_request.config.model = profile.model.clone();
-                    } else {
-                        turn_model_default = profile.model.clone();
-                    }
-                    session_request.config.mode = profile.mode.clone();
-                    if session_selectors.effort != a4aa::SelectorSupport::Unsupported {
-                        session_request.config.effort = profile.effort.clone();
-                    } else {
-                        turn_effort_default = profile.effort.clone();
-                    }
-                    session_request.config.permission = profile.permission.clone();
+                let (result, close_result, session_id) =
+                    if matches!(&agent.spec().lane, a4aa::LaneSpec::Rpc(_)) {
+                        let spec = agent.spec().clone();
+                        let profile = agent.profile().clone();
+                        let a4aa::LaneSpec::Rpc(mut rpc_spec) = spec.lane.clone() else {
+                            unreachable!("checked Rpc lane above");
+                        };
+                        if resume.is_some() {
+                            synthesize_sidecar_resume(&mut rpc_spec);
+                        }
+                        let session_selectors = spec.selector_support(a4aa::SelectorPhase::Session);
+                        let mut session_request = a4aa::SessionRequest {
+                            cwd: cwd.or_else(|| profile.cwd.clone()),
+                            resume: resume.clone(),
+                            ..Default::default()
+                        };
+                        let mut turn_model_default = None;
+                        let mut turn_effort_default = None;
+                        if session_selectors.model != a4aa::SelectorSupport::Unsupported {
+                            session_request.config.model = profile.model.clone();
+                        } else {
+                            turn_model_default = profile.model.clone();
+                        }
+                        session_request.config.mode = profile.mode.clone();
+                        if session_selectors.effort != a4aa::SelectorSupport::Unsupported {
+                            session_request.config.effort = profile.effort.clone();
+                        } else {
+                            turn_effort_default = profile.effort.clone();
+                        }
+                        session_request.config.permission = profile.permission.clone();
 
-                    let observed_native = Arc::new(std::sync::Mutex::new(None::<String>));
-                    let observed_native_for_wire = observed_native.clone();
-                    let observer: a4aa::observe::SharedObserver = Some(Arc::new(
-                        move |_source: &'static str,
-                              direction: a4aa::observe::Direction,
-                              bytes: &[u8]| {
-                            if direction != a4aa::observe::Direction::Received {
-                                return;
-                            }
-                            if let Some(native_id) = extract_native_session_id(bytes) {
-                                if let Ok(mut slot) = observed_native_for_wire.lock() {
-                                    *slot = Some(native_id);
-                                }
-                            }
-                        },
-                    ));
+                        let phase = Arc::new(Mutex::new(RpcPhase::Opening(None)));
+                        let wire_phase = phase.clone();
+                        let method = rpc_spec.prompt.method.clone();
+                        let field = rpc_spec
+                            .envelope
+                            .as_ref()
+                            .map_or_else(|| "method".to_owned(), |e| e.method_field.clone());
+                        let observer: a4aa::observe::SharedObserver = Some(Arc::new(
+                            move |_source: &'static str,
+                                  direction: a4aa::observe::Direction,
+                                  bytes: &[u8]| {
+                                wire_phase
+                                    .lock()
+                                    .unwrap()
+                                    .observe(direction, bytes, &field, &method);
+                            },
+                        ));
 
-                    let lane = a4aa::proto::rpc::RpcLane {
-                        max_output_bytes: spec.max_output_bytes,
-                        command: spec.command.clone(),
-                        spec: *rpc_spec,
-                        secrets: secret_resolver,
-                        observer,
-                    };
-                    let session = lane
-                        .open(
-                            session_request,
-                            Arc::new(SidecarRpcDelegate {
-                                events: event_tx.clone(),
-                                permission: permission_bridge,
-                            }),
-                        )
-                        .await
-                        .map_err(open_error)?;
-                    let resumable_id = observed_native
-                        .lock()
-                        .ok()
-                        .and_then(|slot| slot.clone())
-                        .or_else(|| {
+                        let lane = a4aa::proto::rpc::RpcLane {
+                            max_output_bytes: spec.max_output_bytes,
+                            command: spec.command.clone(),
+                            spec: *rpc_spec,
+                            secrets: secret_resolver,
+                            observer,
+                        };
+                        let session = lane
+                            .open(
+                                session_request,
+                                Arc::new(SidecarRpcDelegate {
+                                    events: event_tx.clone(),
+                                    phase: phase.clone(),
+                                    permission: permission_bridge,
+                                }),
+                            )
+                            .await
+                            .map_err(open_error)?;
+                        let native_id = match &mut *phase.lock().unwrap() {
+                            RpcPhase::Opening(slot) => slot.take(),
+                            _ => unreachable!("no prompt has been reserved"),
+                        };
+                        let resumable_id = native_id.or_else(|| {
                             session
                                 .session_id()
                                 .map(str::trim)
                                 .filter(|id| !id.is_empty())
                                 .map(str::to_owned)
                         });
-                    if let Some(ref sid) = resumable_id {
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        if bridge_tx
-                            .send(BridgeEvent::Session(sid.clone(), ack_tx))
-                            .is_ok()
-                        {
-                            let _ = ack_rx.await;
+                        if let Some(sid) = &resumable_id {
+                            if let Err(error) =
+                                on_progress(ExecutionProgressKind::Session, sid.clone()).await
+                            {
+                                let _ = session.close().await;
+                                return Err(error);
+                            }
                         }
-                    }
-                    *streamed_text_for_run.borrow_mut() = Some(String::new());
+                        *streamed_text_for_run.borrow_mut() = Some(String::new());
 
-                    let turn_prompt =
-                        compose_profile_prompt(profile.instructions.as_deref(), &prompt);
-                    let turn_model = model.or(turn_model_default);
-                    let turn_effort = effort.or(turn_effort_default);
-                    let result = match a4aa::BeforeTurn::run(&before_turn_bridge).await {
-                        Ok(()) => {
-                            rpc_prompt_with_cancellation(
-                                &session,
-                                &turn_prompt,
-                                turn_model.as_deref(),
-                                turn_effort.as_deref(),
-                                &mut cancel_rx,
+                        let turn_prompt =
+                            compose_profile_prompt(profile.instructions.as_deref(), &prompt);
+                        let turn_model = model.or(turn_model_default);
+                        let turn_effort = effort.or(turn_effort_default);
+                        let result = match a4aa::BeforeTurn::run(&before_turn_bridge).await {
+                            Ok(()) => {
+                                *phase.lock().unwrap() = RpcPhase::Reserved;
+                                rpc_prompt_with_cancellation(
+                                    &session,
+                                    &turn_prompt,
+                                    turn_model.as_deref(),
+                                    turn_effort.as_deref(),
+                                    &mut cancel_rx,
+                                )
+                                .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        *phase.lock().unwrap() = RpcPhase::Finished;
+                        let close_result = session.close().await;
+                        (result, close_result, resumable_id)
+                    } else {
+                        let is_acp = matches!(&agent.spec().lane, a4aa::LaneSpec::Acp { .. });
+                        let agent = agent
+                            .secrets(secret_resolver)
+                            .permission(permission_bridge)
+                            .before_turn(Arc::new(before_turn_bridge));
+
+                        let session = agent
+                            .open_session(
+                                a4aa::SessionRequest {
+                                    cwd,
+                                    resume,
+                                    ..Default::default()
+                                },
+                                event_tx.clone(),
                             )
                             .await
+                            .map_err(open_error)?;
+                        let raw_session_id = session.session_id().await;
+                        let mut resumable_id = Some(raw_session_id.trim())
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned);
+                        if let Some(sid) = &resumable_id {
+                            if let Err(error) =
+                                on_progress(ExecutionProgressKind::Session, sid.clone()).await
+                            {
+                                let _ = session.close().await;
+                                return Err(error);
+                            }
                         }
-                        Err(error) => Err(error),
-                    };
-                    let close_result = session.close().await;
-                    (result, close_result, resumable_id)
-                } else {
-                    let is_acp = matches!(&agent.spec().lane, a4aa::LaneSpec::Acp { .. });
-                    let agent = agent
-                        .secrets(secret_resolver)
-                        .permission(permission_bridge)
-                        .before_turn(Arc::new(before_turn_bridge));
-
-                    let session = agent
-                        .open_session(
-                            a4aa::SessionRequest {
-                                cwd,
-                                resume,
-                                ..Default::default()
-                            },
-                            event_tx.clone(),
-                        )
-                        .await
-                        .map_err(open_error)?;
-                    let raw_session_id = session.session_id().await;
-                    let resumable_id = Some(raw_session_id.trim())
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned);
-                    if let Some(ref sid) = resumable_id {
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        if bridge_tx
-                            .send(BridgeEvent::Session(sid.clone(), ack_tx))
-                            .is_ok()
-                        {
-                            let _ = ack_rx.await;
+                        if is_acp {
+                            *streamed_text_for_run.borrow_mut() = Some(String::new());
                         }
-                    }
-                    if is_acp {
-                        *streamed_text_for_run.borrow_mut() = Some(String::new());
-                    }
 
-                    let turn = a4aa::TurnRequest {
-                        text: prompt,
-                        model,
-                        effort,
+                        let turn = a4aa::TurnRequest {
+                            text: prompt,
+                            model,
+                            effort,
+                        };
+                        let result = prompt_with_cancellation(&session, turn, &mut cancel_rx).await;
+                        // CLI bindings can first appear on stdout, including on
+                        // a failed turn. Closing the session loses that evidence.
+                        let reported = session.session_id().await;
+                        let reported = reported.trim();
+                        if !reported.is_empty() && resumable_id.as_deref() != Some(reported) {
+                            if let Err(error) =
+                                on_progress(ExecutionProgressKind::Session, reported.to_owned())
+                                    .await
+                            {
+                                let _ = session.close().await;
+                                return Err(
+                                    error.with_effect(crate::error::effect_outcome::UNKNOWN)
+                                );
+                            }
+                            resumable_id = Some(reported.to_owned());
+                        }
+                        let close_result = session.close().await;
+                        drop(agent);
+                        (result, close_result, resumable_id)
                     };
-                    let result = prompt_with_cancellation(&session, turn, &mut cancel_rx).await;
-                    let close_result = session.close().await;
-                    drop(agent);
-                    (result, close_result, resumable_id)
-                };
                 let cleanup_complete = close_result.is_ok();
 
                 match result {
-                    Err(error) => Err(reservation_error
-                        .borrow_mut()
-                        .take()
-                        .unwrap_or_else(|| execution_error(error))),
+                    Err(error) => Err(reservation_error.borrow_mut().take().unwrap_or_else(|| {
+                        if error.uncertain_effect {
+                            execution_error(error)
+                                .with_effect(crate::error::effect_outcome::UNKNOWN)
+                        } else {
+                            execution_error(error)
+                        }
+                    })),
                     Ok(result) => {
                         if let Err(error) = close_result {
                             tracing::warn!(
@@ -780,31 +855,36 @@ fn harden_virtual_agent(
     mut cwd: Option<PathBuf>,
 ) -> Result<(awp::VirtualAgent, Option<PathBuf>)> {
     let mut profile = agent.profile().clone();
-    let mut specs = agent.lane_specs().to_vec();
-    for spec in &mut specs {
-        harden_cli_argv(spec);
-    }
+    // AwP retries even uncertain quota failures; a rejected fallback selector
+    // can replace that error before BeforeTurn runs again. Pin the same chain
+    // head for the direct RPC path and AwP, without any replay candidates.
+    let now = std::time::SystemTime::now().try_into().map_err(|_| {
+        entry_error(
+            "agent_execution_failed",
+            "Cannot determine the Agent model window.",
+        )
+    })?;
+    profile.model = profile.effective_chain(&now).into_iter().next();
+    profile.models.clear();
+    profile.windows.clear();
+    let mut spec = agent.spec().clone();
+    harden_cli_argv(&mut spec);
     if let Some(plan) = &security.sandbox_plan {
         let prepared = crate::sandbox::prepare_sandbox(plan)?;
         // A managed sandbox owns the session directory. An unbound task must
         // not inherit any local directory from its Agent profile.
         cwd = Some(prepared.effective_cwd().to_path_buf());
-        let has_serve = specs
-            .iter()
-            .any(|spec| matches!(&spec.lane, a4aa::LaneSpec::Serve { .. }));
-        if has_serve {
+        if matches!(&spec.lane, a4aa::LaneSpec::Serve { .. }) {
             if prepared.mode() == SandboxMode::ReadOnly {
                 profile.permission = Some("read-only".to_string());
             } else if profile.permission.as_deref() != Some("read-only") {
                 profile.permission = None;
             }
         }
-        for spec in &mut specs {
-            harden_serve_config(spec, prepared.mode());
-            prepared.wrap_a4aa_spec(spec);
-        }
+        harden_serve_config(&mut spec, prepared.mode());
+        prepared.wrap_a4aa_spec(&mut spec);
     }
-    Ok((awp::VirtualAgent::new(profile, specs), cwd))
+    Ok((awp::VirtualAgent::new(profile, vec![spec]), cwd))
 }
 
 pub(crate) fn prompt_envelope_text(raw_prompt: &str) -> String {
@@ -839,12 +919,10 @@ fn harden_turn_prompt(
     if security.prompt_envelope {
         return prompt_envelope_text(raw_prompt);
     }
-    let uses_arg_channel = agent.lane_specs().iter().any(|spec| {
-        matches!(
-            &spec.lane,
-            a4aa::LaneSpec::Cli(cli) if cli.prompt_channel != a4aa::PromptChannel::Stdin
-        )
-    });
+    let uses_arg_channel = matches!(
+        &agent.spec().lane,
+        a4aa::LaneSpec::Cli(cli) if cli.prompt_channel != a4aa::PromptChannel::Stdin
+    );
     if uses_arg_channel && raw_prompt.trim_start().starts_with('-') {
         return format!(" {raw_prompt}");
     }
@@ -1036,7 +1114,8 @@ fn progress(event: a4aa::AgentEvent) -> Option<(ExecutionProgressKind, String)> 
 
 fn peer_stop_reason(reason: &str) -> String {
     match reason {
-        "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" => {
+        "completed" => "end_turn".to_string(),
+        "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "error" => {
             reason.to_string()
         }
         _ => "unknown".to_string(),
@@ -1127,6 +1206,13 @@ mod tests {
                 write.unwrap();
             }
         }
+        if let Ok(exit) = std::env::var("MESHRIX_FIXTURE_CLI_EXIT") {
+            println!(
+                "\n{}",
+                json!({"nativeSessionId":"cli-session","message":"private failure output"})
+            );
+            std::process::exit(exit.parse().unwrap());
+        }
         println!(
             "profiled-a4aa-fixture:{}:{}",
             request["model"]
@@ -1142,8 +1228,164 @@ mod tests {
 
     #[test]
     fn unknown_native_stop_is_not_a_completed_turn() {
-        assert_eq!(peer_stop_reason("unrecognized"), "unknown");
-        assert_eq!(peer_stop_reason(""), "unknown");
+        for reason in [
+            "unrecognized",
+            "",
+            "inProgress",
+            "failed",
+            "completed ",
+            "COMPLETED",
+        ] {
+            assert_eq!(peer_stop_reason(reason), "unknown");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinned_turn_accepts_codex_completion_without_replaying_failed_acp_prompts() {
+        let script = r#"
+set -eu
+echo "$1" >> opened
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      result='{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}' ;;
+    *'"method":"thread/resume"'*)
+      result='{"thread":{"id":"saved"}}' ;;
+    *'"method":"turn/start"'*)
+      echo prompt >> dispatched
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"u","status":"inProgress"}}}\n' "$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"current"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"saved","turn":{"id":"u","status":"completed"}}}'
+      continue ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old history"}}}}'
+      result='{"models":{"currentModelId":"base","availableModels":[{"modelId":"base","name":"Base"},{"modelId":"other","name":"Other"}]}}' ;;
+    *'"method":"session/set_model"'*) result='{}' ;;
+    *'"method":"session/prompt"'*)
+      echo prompt >> dispatched
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"current"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"%s"}}\n' "$id" "$1"
+      continue ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        for mode in ["codex", "interrupted", "quota", "quota-unadvertised"] {
+            let dir = tempfile::tempdir().unwrap();
+            let command = |name: &str| CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into(), "fixture".into(), name.into()],
+                cwd: Some(dir.path().to_owned()),
+                env: EnvPolicy::Sanitized {
+                    inherit: vec!["PATH".into()],
+                    set: BTreeMap::new(),
+                },
+            };
+            let mut spec = a4aa_dialects::card("codex").unwrap().spec();
+            if mode != "codex" {
+                spec.id = "acp-fixture".into();
+                spec.lane = LaneSpec::Acp {
+                    prefer_load: true,
+                    mcp_servers: vec![],
+                    auth_key: None,
+                };
+            }
+            spec.command = command(mode);
+            let mut alternate = spec.clone();
+            alternate.command = command("alternate");
+            let profile = ProfilePatch {
+                agent: Some(spec.id.clone()),
+                model: mode.starts_with("quota").then(|| "base".into()),
+                models: match mode {
+                    "quota" => Some(vec!["other".into()]),
+                    "quota-unadvertised" => Some(vec!["missing".into()]),
+                    _ => None,
+                },
+                ..Default::default()
+            };
+            let registry = awp::Registry::from_document(RegistryDocument {
+                agents: BTreeMap::from([(
+                    spec.id.clone(),
+                    awp::AgentEntry {
+                        spec,
+                        alternates: vec![alternate],
+                    },
+                )]),
+                profiles: BTreeMap::from([("worker".into(), profile)]),
+                bindings: BTreeMap::new(),
+            })
+            .unwrap();
+            assert_eq!(registry.resolve("worker").unwrap().lane_specs().len(), 2);
+            let executor = ProfiledAgentExecutor::new(
+                AgentExecutionSummary {
+                    id: "worker".into(),
+                    display_name: "Worker".into(),
+                    description: None,
+                    enabled: true,
+                    detected: None,
+                    transport: None,
+                },
+                Rc::new(registry),
+                "worker".into(),
+                Arc::new(a4aa::NoSecrets),
+            );
+            let reservations = Rc::new(Cell::new(0));
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let handlers = fixture_handlers(
+                dir.path().join("reserved"),
+                reservations.clone(),
+                events.clone(),
+            );
+            let result = LocalSet::new()
+                .run_until(async {
+                    let execution = executor.start(
+                        "test",
+                        "turn",
+                        None,
+                        None,
+                        Some(dir.path().to_owned()),
+                        Some("saved".into()),
+                        handlers,
+                    );
+                    tokio::time::timeout(std::time::Duration::from_secs(5), execution.result)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                })
+                .await;
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("opened")).unwrap(),
+                format!("{mode}\n")
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("dispatched")).unwrap(),
+                "prompt\n"
+            );
+            assert_eq!(reservations.get(), 1);
+            assert_eq!(
+                *events.borrow(),
+                vec![
+                    (ExecutionProgressKind::Session, "saved".into()),
+                    (ExecutionProgressKind::Message, "current".into()),
+                ]
+            );
+            if mode == "codex" {
+                let completed = result.unwrap();
+                assert_eq!(completed.stop_reason, "end_turn");
+                assert_eq!(completed.text, "current");
+                assert_eq!(completed.session_id.as_deref(), Some("saved"));
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.outcome_uncertain(), "{mode}: {error}");
+                let source = error.source.unwrap();
+                assert!(source
+                    .message
+                    .contains("agent_protocol_failed [session/prompt]"));
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1585,8 +1827,30 @@ mod tests {
         let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel();
         let delegate = SidecarRpcDelegate {
             events: event_tx,
+            phase: Arc::new(Mutex::new(RpcPhase::Reserved)),
             permission: Arc::new(PermissionBridge { sender: bridge_tx }),
         };
+
+        delegate.phase.lock().unwrap().observe(
+            a4aa::Direction::Sent,
+            br#"{"id":1,"type":"configure"}"#,
+            "type",
+            "prompt",
+        );
+        a4aa::RpcSessionDelegate::on_event(
+            &delegate,
+            a4aa::AgentEvent::MessageChunk {
+                text: "late history".into(),
+            },
+        )
+        .await;
+        assert!(event_rx.try_recv().is_err());
+        delegate.phase.lock().unwrap().observe(
+            a4aa::Direction::Sent,
+            br#"{"id":"a4aa-2","type":"prompt"}"#,
+            "type",
+            "prompt",
+        );
 
         a4aa::RpcSessionDelegate::on_event(
             &delegate,
@@ -1602,7 +1866,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            event_rx.recv().await,
+            event_rx.try_recv().ok(),
             Some(a4aa::AgentEvent::MessageChunk {
                 text: "hello".to_string()
             })
@@ -1672,10 +1936,12 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"session/open"'*)
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/event","params":{"sessionId":"va-sess-1","event":{"kind":"message-chunk","text":"historical replay"}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"va-sess-1"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       test -f "$MESHRIX_A4AA_AWP_RESERVATION"
+      case "$line" in *'"model":"window-head"'*) ;; *) exit 1 ;; esac
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
       printf '{"jsonrpc":"2.0","method":"session/event","params":{"sessionId":"va-sess-1","event":{"kind":"message-chunk","text":"Cloning repo... "}}}\n'
       printf '{"jsonrpc":"2.0","method":"session/event","params":{"sessionId":"va-sess-1","event":{"kind":"tool-call","summary":"git clone","raw":null}}}\n'
@@ -1712,7 +1978,7 @@ done
                 }),
                 prompt: a4aa::RpcCallSpec {
                     method: "session/prompt".to_string(),
-                    params: json!({ "sessionId": "{sessionId}", "text": "{prompt}" }),
+                    params: json!({ "sessionId": "{sessionId}", "text": "{prompt}", "model": "{model}" }),
                 },
                 session_close: Some(a4aa::RpcCallSpec {
                     method: "session/close".to_string(),
@@ -1740,6 +2006,14 @@ done
                 ProfilePatch {
                     name: Some("Sidecar worker".to_string()),
                     agent: Some("sidecar-va".to_string()),
+                    model: Some("base".into()),
+                    windows: Some(vec![awp::ModelWindow {
+                        timezone: "UTC".into(),
+                        from: "00:00".into(),
+                        to: "00:00".into(),
+                        model: None,
+                        models: vec!["window-head".into(), "window-next".into()],
+                    }]),
                     ..Default::default()
                 },
             )]),
@@ -1801,6 +2075,10 @@ done
         assert_eq!(*seen_permissions_check.borrow(), vec!["call-git-1"]);
         assert_eq!(result.stop_reason, "end_turn");
         assert_eq!(result.text, "Cloning repo... selected=allow-session");
+        assert!(!progress_check
+            .borrow()
+            .iter()
+            .any(|(_, text)| text.contains("historical replay")));
         assert!(progress_check
             .borrow()
             .iter()
@@ -1854,7 +2132,7 @@ done
             lane: LaneSpec::Rpc(Box::new(a4aa::RpcLaneSpec {
                 session_open: Some(a4aa::RpcCallSpec {
                     method: "session/open".to_string(),
-                    params: json!({ "binding": "devops-worker", "cwd": "{cwd}" }),
+                    params: json!({ "binding": "devops-worker", "cwd": "{cwd}", "model": "{model}" }),
                 }),
                 prompt: a4aa::RpcCallSpec {
                     method: "session/prompt".to_string(),
@@ -1885,6 +2163,7 @@ done
                 "devops-worker".to_string(),
                 awp::ProfilePatch {
                     agent: Some("sidecar-va".to_string()),
+                    models: Some(vec!["models-head".into(), "models-next".into()]),
                     ..awp::ProfilePatch::default()
                 },
             )]),
@@ -1985,6 +2264,35 @@ done
                     "agent_execution_failed"
                 );
                 assert_eq!(reservations.get(), 3);
+                let mut handlers = fixture_handlers(
+                    reservation_path.clone(),
+                    reservations.clone(),
+                    progress_events.clone(),
+                );
+                handlers.on_progress = Box::new(|kind, _| {
+                    Box::pin(async move {
+                        assert_eq!(kind, ExecutionProgressKind::Session);
+                        Err(entry_error("scratch_write_failed", "Cannot bind scratch"))
+                    })
+                });
+                let unbound = executor.start(
+                    "op-unbound",
+                    "continue",
+                    None,
+                    None,
+                    None,
+                    first.session_id.clone(),
+                    handlers,
+                );
+                assert_eq!(
+                    unbound.result.await.unwrap().unwrap_err().code,
+                    "scratch_write_failed"
+                );
+                assert_eq!(
+                    reservations.get(),
+                    3,
+                    "a failed binding must precede any prompt"
+                );
                 let reservation = executor.start(
                     "op-reservation",
                     "continue",
@@ -2021,7 +2329,10 @@ done
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 5);
+        assert!(calls
+            .iter()
+            .all(|call| call.contains("\"model\":\"models-head\"")));
         assert!(!calls[0].contains("\"resume\""));
         assert!(
             calls[1].contains("\"resume\":\"native-devin-42\""),

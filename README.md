@@ -54,7 +54,21 @@ uses isolated scratch space. For an unbound Git task, the sandboxed Agent
 receives the signed resource separately from untrusted task text and prepares
 `./repo` using permitted access only. A matching native session on the same
 device, profile and work context reuses its original scratch directory without
-resetting local work. The client does not fetch from the supplied URL.
+resetting local work. A binding failure before a prompt closes the session
+without sending it. For CLI adapters that first report a native session ID
+during the turn, the client records the ID before closing the session, even
+after a nonzero exit. A failed late binding leaves the outcome unknown; it
+does not trigger a replay. The client does not fetch from the supplied URL.
+
+Managed execution uses the selected profile's primary lane. It does not
+reopen the conversation on an alternate lane or resubmit an already
+dispatched prompt on another model. The client normalizes Codex RPC's
+`completed` to `end_turn`, the only successful terminal reason.
+
+On errors and incomplete turns, the available output stays in the private
+spool for `managed output`. It does not become a completion preview or
+authorize publication. Messages replayed
+during session attachment are not output or progress of the current turn.
 
 Local publication after a turn requires `end_turn`. With a Git resource,
 the checkout's origin (fetch and push) and branch must match exactly, and
@@ -327,18 +341,38 @@ worker for immediate changes while it is parked on a WebSocket.
 | `pollWaitMs` | 30000 | 0–60000; server wait hint |
 | `mailbox.pollIntervalMs` | 30000 | 1000–3600000; without an explicit interval or wait, idle backoff starts at 15000 |
 | `mailbox.maxIdlePollIntervalMs` | 60000 | At least the mailbox interval, up to 3600000; an explicit short interval or wait also limits the default backoff |
-| `mailbox.maxRetainedTasks` | 64 | 1–4096; active and pending work is protected |
+| `mailbox.maxRetainedTasks` | 64 | 1–4096; active and pending records may exceed the quota. Quarantines cannot be pruned or dismissed before acknowledgement |
 | `mailbox.quarantineSuspicious` | true | Local mailbox quarantine |
-| `heartbeatMs` | 45000 | Positive; choose an interval shorter than the lease. The default adapts to short leases |
+| `heartbeatMs` | 45000 | Positive; intervals at least as long as the lease fall back to the lease-adjusted default |
 | `leaseTimeoutMs` | 120000 | 5000–300000; requested for new leases |
 | `progressFlushMs` | 2000 | 0–60000 |
 | `uploadRetryMs` | 5000 | Positive base retry delay |
+| `backoff.maxRetryMs` | 60000 | 1–3600000; retry ceiling, never below the base delay for ordinary retries |
+| `backoff.maxRetryDoublings` | 4 | 0–63; caps exponential growth, not the number of attempts |
+| `backoff.maxSpinBaseMs` | 1000 | 1–3600000; cap on the initial repeated-poll delay |
+| `backoff.maxSpinDoublings` | 6 | 0–63; caps growth for repeated polls |
+| `backoff.maxSpinRetryMultiple` | 12 | Positive 32-bit integer; repeated-poll backoff is capped by both this multiple of `uploadRetryMs` and `backoff.maxRetryMs` |
+| `wake.connectTimeoutMs` | 10000 | 1–3600000 per TCP connection attempt, including proxies |
+| `wake.handshakeTimeoutMs` | 15000 | 1–3600000 per socket operation during proxy, TLS and WebSocket setup |
+| `wake.readSliceMs` | 250 | 1–1000; maximum parked read interval, shortened near keepalive deadlines |
+| `wake.pingIntervalMs` | 45000 | 1–3600000; keepalive interval, including while receiving other traffic |
+| `wake.pongTimeoutMs` | 30000 | 1–3600000; only a text `pong` acknowledges a pending text `ping` |
+| `publication.timeoutSecs` | none | Positive seconds; sampled immediately before the publisher starts |
 | `outputPreviewBytes` | 16384 | 1–65536 per stream; full output stays in the private spool |
 
 `security`, `commands`, `agentProfiles` (also accepted as `agents`) and
 `workspaces` can change without restarting. Published catalog changes are
 sent automatically. Running tasks keep their executable, workspace and
 sandbox; lowering capacity limits new admissions rather than stopping work.
+Publisher enablement, command, arguments, environment and credential selection
+stay pinned at admission. A new deadline never retimes a running publisher.
+An in-flight poll keeps its requested lease even if settings change before
+the reply. If the live heartbeat would miss that lease, the task keeps its
+original safe interval. Wake connection and handshake settings apply to the
+next connection. Read and keepalive changes apply to the parked socket
+without polling, reconnecting, reloading credentials or replaying work.
+`wake` and `backoff` must be JSON objects. Reloads recalculate pending retries
+from the original failure time, not from the edit time.
 Malformed settings, unknown fields and changes to `serverOrigin`, `endpointId`,
 `organizationId`, `tenantId`, `credentialRef`, `allowInsecureLoopbackHttp`
 or `privateCaPem` leave the last valid live configuration in effect.

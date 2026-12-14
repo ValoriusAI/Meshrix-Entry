@@ -7,7 +7,8 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use tokio::sync::oneshot;
 
 type Key = (PathBuf, String);
-type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+type GateChannels = (oneshot::Sender<()>, oneshot::Receiver<()>);
+pub(super) const POLL_OWNER: &str = "";
 
 static HOOKS: LazyLock<Mutex<HashMap<Key, Weak<Hooks>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -72,19 +73,25 @@ pub(super) struct Hooks {
     pub agent_spool_write: Fault,
     pub command_preview: Fault,
     pub cancel_seen: Event,
-    before_spawn: Mutex<Option<Gate>>,
+    pub poll_retry: Event,
+    pub waiting_for_slot: Event,
+    pub before_spawn: Gate,
+    pub during_refresh: Gate,
 }
 
-impl Hooks {
-    pub fn gate_spawn(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+#[derive(Default)]
+pub(super) struct Gate(Mutex<Option<GateChannels>>);
+
+impl Gate {
+    pub fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (hit, observed) = oneshot::channel();
         let (release, wait) = oneshot::channel();
-        *self.before_spawn.lock().unwrap() = Some((hit, wait));
+        *self.0.lock().unwrap() = Some((hit, wait));
         (observed, release)
     }
 
-    pub async fn before_spawn(&self) {
-        let gate = self.before_spawn.lock().unwrap().take();
+    pub async fn wait(&self) {
+        let gate = self.0.lock().unwrap().take();
         if let Some((hit, wait)) = gate {
             let _ = hit.send(());
             let _ = wait.await;

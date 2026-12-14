@@ -18,13 +18,9 @@ use url::Url;
 
 use crate::error::{entry_error, Result};
 
+use super::config::WakeSettings;
 use super::wire::{ManagedErrorBody, DEVICE_CREDENTIAL_HEADER};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const POLL_READ_SLICE: Duration = Duration::from_millis(250);
-const PING_INTERVAL: Duration = Duration::from_secs(45);
-const PONG_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_FRAME_PAYLOAD: usize = 4 * 1024;
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -105,13 +101,17 @@ impl ReadWriteTimeout for rustls::StreamOwned<rustls::ClientConnection, TcpStrea
     }
 }
 
-fn connect_addr(host: &str, port: u16) -> io::Result<TcpStream> {
+fn connect_addr(host: &str, port: u16, settings: WakeSettings) -> io::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     let mut last_err = None;
+    let timeout = Duration::from_millis(settings.connect_timeout_ms);
+    let handshake = Duration::from_millis(settings.handshake_timeout_ms);
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
+                stream.set_read_timeout(Some(handshake))?;
+                stream.set_write_timeout(Some(handshake))?;
                 return Ok(stream);
             }
             Err(e) => last_err = Some(e),
@@ -233,14 +233,17 @@ fn proxy_authorization_header(proxy_url: &Url) -> io::Result<String> {
     Ok(format!("Proxy-Authorization: Basic {token}\r\n"))
 }
 
-fn connect_via_http_proxy(proxy_url: &Url, host: &str, port: u16) -> io::Result<TcpStream> {
+fn connect_via_http_proxy(
+    proxy_url: &Url,
+    host: &str,
+    port: u16,
+    settings: WakeSettings,
+) -> io::Result<TcpStream> {
     let proxy_host = proxy_url
         .host_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "HTTP proxy URL has no host"))?;
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
-    let mut tunnel = connect_addr(proxy_host, proxy_port)?;
-    tunnel.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    tunnel.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let mut tunnel = connect_addr(proxy_host, proxy_port, settings)?;
     let authority = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -292,7 +295,12 @@ fn socks5_error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
-fn connect_via_socks5_proxy(proxy_url: &Url, host: &str, port: u16) -> io::Result<TcpStream> {
+fn connect_via_socks5_proxy(
+    proxy_url: &Url,
+    host: &str,
+    port: u16,
+    settings: WakeSettings,
+) -> io::Result<TcpStream> {
     let proxy_host = proxy_url.host_str().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "SOCKS5 proxy URL has no host")
     })?;
@@ -307,9 +315,7 @@ fn connect_via_socks5_proxy(proxy_url: &Url, host: &str, port: u16) -> io::Resul
             ));
         }
     }
-    let mut stream = connect_addr(proxy_host, proxy_port)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let mut stream = connect_addr(proxy_host, proxy_port, settings)?;
 
     let greeting = if has_credentials {
         vec![0x05, 0x02, 0x00, 0x02]
@@ -427,17 +433,19 @@ fn connect_via_socks5_proxy(proxy_url: &Url, host: &str, port: u16) -> io::Resul
     Ok(stream)
 }
 
-fn connect_https_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+fn connect_https_tcp(host: &str, port: u16, settings: WakeSettings) -> io::Result<TcpStream> {
     if !bypasses_proxy(host) {
         if let Some(proxy_url) = configured_proxy_url() {
             match proxy_url.scheme() {
-                "http" => return connect_via_http_proxy(&proxy_url, host, port),
-                "socks5" | "socks5h" => return connect_via_socks5_proxy(&proxy_url, host, port),
+                "http" => return connect_via_http_proxy(&proxy_url, host, port, settings),
+                "socks5" | "socks5h" => {
+                    return connect_via_socks5_proxy(&proxy_url, host, port, settings)
+                }
                 _ => {}
             }
         }
     }
-    connect_addr(host, port)
+    connect_addr(host, port, settings)
 }
 
 /// Minimal RFC 3174 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
@@ -537,33 +545,30 @@ struct BufferedSocket {
 }
 
 impl BufferedSocket {
-    fn fill_at_least(&mut self, needed: usize) -> io::Result<()> {
-        while self.buf.len() - self.pos < needed {
-            if self.pos > 0 && self.pos == self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            } else if self.pos > 4096 {
-                self.buf.drain(..self.pos);
-                self.pos = 0;
-            }
-            let mut chunk = [0u8; 1024];
-            let n = self.stream.read(&mut chunk)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "socket closed",
-                ));
-            }
-            self.buf.extend_from_slice(&chunk[..n]);
+    fn read_more(&mut self) -> io::Result<()> {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos > 4096 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
         }
+        let mut chunk = [0u8; 1024];
+        let n = self.stream.read(&mut chunk)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.buf.extend_from_slice(&chunk[..n]);
         Ok(())
     }
 
-    /// Reads one complete WebSocket frame if available, returning `WouldBlock`/`TimedOut`
-    /// without losing buffered prefix bytes when no bytes arrive in the slice.
-    fn read_frame(&mut self) -> io::Result<(u8, Vec<u8>)> {
-        self.fill_at_least(2)?;
-        // Once the frame header starts arriving, allow short completion reads.
+    // Parse without blocking so even a slow partial frame returns control
+    // to the keepalive deadline check after every socket read.
+    fn take_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        let available = self.buf.len() - self.pos;
+        if available < 2 {
+            return Ok(None);
+        }
         let b0 = self.buf[self.pos];
         let b1 = self.buf[self.pos + 1];
         let opcode = b0 & 0x0f;
@@ -572,7 +577,9 @@ impl BufferedSocket {
         let mut payload_len = (b1 & 0x7f) as usize;
         if payload_len == 126 {
             header_len += 2;
-            self.fill_at_least(header_len)?;
+            if available < header_len {
+                return Ok(None);
+            }
             payload_len =
                 u16::from_be_bytes([self.buf[self.pos + 2], self.buf[self.pos + 3]]) as usize;
         } else if payload_len == 127 {
@@ -589,7 +596,9 @@ impl BufferedSocket {
         }
         let mask_len = if masked { 4 } else { 0 };
         let total = header_len + mask_len + payload_len;
-        self.fill_at_least(total)?;
+        if available < total {
+            return Ok(None);
+        }
         let start = self.pos + header_len;
         let mut payload = self.buf[start + mask_len..start + mask_len + payload_len].to_vec();
         if masked {
@@ -599,13 +608,14 @@ impl BufferedSocket {
             }
         }
         self.pos += total;
-        Ok((opcode, payload))
+        Ok(Some((opcode, payload)))
     }
 }
 
 pub(crate) fn wait_for_wake_blocking(
     cfg: &WakeConfig,
     stop: &AtomicBool,
+    settings: impl Fn() -> WakeSettings,
 ) -> Result<WakeWaitOutcome> {
     if stop.load(Ordering::SeqCst) {
         return Ok(WakeWaitOutcome::Stopped);
@@ -625,15 +635,13 @@ pub(crate) fn wait_for_wake_blocking(
 
     let mut stream: Box<dyn ReadWriteTimeout> = match parsed.scheme() {
         "https" => {
-            let tcp = connect_https_tcp(host, port).map_err(|e| {
+            let tcp = connect_https_tcp(host, port, settings()).map_err(|e| {
                 entry_error(
                     "managed_transport_unavailable",
                     "The managed wake connection failed.",
                 )
                 .caused_by(e)
             })?;
-            let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-            let _ = tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
             let clean_host = host.trim_matches(|c| c == '[' || c == ']').to_string();
             let server_name = ServerName::try_from(clean_host).map_err(|e| {
                 entry_error("managed_origin_invalid", "Invalid TLS server name.").caused_by(e)
@@ -650,15 +658,13 @@ pub(crate) fn wait_for_wake_blocking(
             Box::new(rustls::StreamOwned::new(conn, tcp))
         }
         "http" if cfg.allow_loopback_http => {
-            let tcp = connect_addr(host, port).map_err(|e| {
+            let tcp = connect_addr(host, port, settings()).map_err(|e| {
                 entry_error(
                     "managed_transport_unavailable",
                     "The managed wake connection failed.",
                 )
                 .caused_by(e)
             })?;
-            let _ = tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-            let _ = tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
             Box::new(tcp)
         }
         _ => return Ok(WakeWaitOutcome::Unsupported),
@@ -804,7 +810,7 @@ pub(crate) fn wait_for_wake_blocking(
     }
 
     let trailing = raw[header_end..].to_vec();
-    let _ = stream.set_read_timeout(Some(POLL_READ_SLICE));
+    let mut read_slice = Duration::ZERO;
     let mut sock = BufferedSocket {
         stream,
         buf: trailing,
@@ -812,7 +818,7 @@ pub(crate) fn wait_for_wake_blocking(
     };
 
     let mut last_ping = Instant::now();
-    let mut awaiting_pong_since: Option<Instant> = None;
+    let mut awaiting_pong = false;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -820,60 +826,78 @@ pub(crate) fn wait_for_wake_blocking(
             return Ok(WakeWaitOutcome::Stopped);
         }
 
-        match sock.read_frame() {
-            Ok((opcode, payload)) => {
-                awaiting_pong_since = None;
-                match opcode {
-                    0x1 => {
-                        let text = String::from_utf8_lossy(&payload);
-                        if text == "pong" {
-                            continue;
-                        }
-                        if text.contains("\"revoked\"") {
+        let wake = settings();
+        let interval = Duration::from_millis(if awaiting_pong {
+            wake.pong_timeout_ms
+        } else {
+            wake.ping_interval_ms
+        });
+        let remaining = interval.saturating_sub(last_ping.elapsed());
+        if remaining.is_zero() {
+            if awaiting_pong || write_masked_frame(&mut *sock.stream, 0x1, b"ping").is_err() {
+                return Ok(WakeWaitOutcome::Disconnected);
+            }
+            last_ping = Instant::now();
+            awaiting_pong = true;
+            continue;
+        }
+        match sock.take_frame() {
+            Ok(Some((opcode, payload))) => match opcode {
+                0x1 => {
+                    let text = String::from_utf8_lossy(&payload);
+                    if text == "pong" {
+                        awaiting_pong = false;
+                        continue;
+                    }
+                    if text.contains("\"revoked\"") {
+                        return Err(entry_error(
+                            "managed_endpoint_revoked",
+                            "The managed endpoint was revoked.",
+                        ));
+                    }
+                    if text.contains("\"wake\"") {
+                        let _ = write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes());
+                        return Ok(WakeWaitOutcome::Woken);
+                    }
+                }
+                0x8 => {
+                    if payload.len() >= 2 {
+                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                        if code == 4003 {
                             return Err(entry_error(
                                 "managed_endpoint_revoked",
                                 "The managed endpoint was revoked.",
                             ));
                         }
-                        if text.contains("\"wake\"") {
-                            let _ =
-                                write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes());
-                            return Ok(WakeWaitOutcome::Woken);
-                        }
                     }
-                    0x8 => {
-                        if payload.len() >= 2 {
-                            let code = u16::from_be_bytes([payload[0], payload[1]]);
-                            if code == 4003 {
-                                return Err(entry_error(
-                                    "managed_endpoint_revoked",
-                                    "The managed endpoint was revoked.",
-                                ));
-                            }
-                        }
-                        return Ok(WakeWaitOutcome::Disconnected);
-                    }
-                    0x9 if payload.len() <= 125 => {
-                        let _ = write_masked_frame(&mut *sock.stream, 0xA, &payload);
-                    }
-                    0xA => {}
-                    _ => {}
+                    return Ok(WakeWaitOutcome::Disconnected);
                 }
-            }
-            Err(err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::TimedOut =>
-            {
-                if let Some(since) = awaiting_pong_since {
-                    if since.elapsed() >= PONG_TIMEOUT {
+                0x9 if payload.len() <= 125 => {
+                    let _ = write_masked_frame(&mut *sock.stream, 0xA, &payload);
+                }
+                0xA => {}
+                _ => {}
+            },
+            Ok(None) => {
+                let slice = Duration::from_millis(wake.read_slice_ms)
+                    .min(remaining.max(Duration::from_millis(1)));
+                if slice != read_slice {
+                    sock.stream.set_read_timeout(Some(slice)).map_err(|e| {
+                        entry_error(
+                            "managed_transport_unavailable",
+                            "Failed to set wake read timeout.",
+                        )
+                        .caused_by(e)
+                    })?;
+                    read_slice = slice;
+                }
+                if let Err(error) = sock.read_more() {
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) {
                         return Ok(WakeWaitOutcome::Disconnected);
                     }
-                } else if last_ping.elapsed() >= PING_INTERVAL {
-                    if write_masked_frame(&mut *sock.stream, 0x1, b"ping").is_err() {
-                        return Ok(WakeWaitOutcome::Disconnected);
-                    }
-                    last_ping = Instant::now();
-                    awaiting_pong_since = Some(Instant::now());
                 }
             }
             Err(_) => {
@@ -924,6 +948,95 @@ mod tests {
     }
 
     #[test]
+    fn busy_socket_neither_delays_ping_nor_acknowledges_it_with_unrelated_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let accept = expected_accept(&read_http_upgrade_key(&mut stream));
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .unwrap();
+            let start = Instant::now();
+            let mut input = Vec::new();
+            while start.elapsed() < Duration::from_secs(2) {
+                if stream.write_all(b"\x81\x02{}\x8a\x01x").is_err() {
+                    break;
+                }
+                let mut buf = [0; 64];
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => input.extend_from_slice(&buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "unrelated traffic postponed the deadline"
+            );
+            assert_eq!(input.len(), 10, "one unanswered text ping");
+            assert_eq!(&input[..2], &[0x81, 0x84]);
+        });
+        let outcome = wait_for_wake_blocking(
+            &test_cfg(format!("http://{addr}")),
+            &AtomicBool::new(false),
+            || WakeSettings {
+                ping_interval_ms: 60,
+                pong_timeout_ms: 60,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, WakeWaitOutcome::Disconnected);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn parked_socket_uses_reloaded_ping_and_pending_pong_timers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (updates, settings) = tokio::sync::watch::channel(WakeSettings::default());
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let key = read_http_upgrade_key(&mut stream);
+            let accept = expected_accept(&key);
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            updates.send_modify(|wake| {
+                wake.read_slice_ms = 10;
+                wake.ping_interval_ms = 40;
+            });
+            let mut frame = [0; 10];
+            stream.read_exact(&mut frame).unwrap();
+            assert_eq!(&frame[..2], &[0x81, 0x84]);
+            for (index, byte) in b"ping".iter().enumerate() {
+                assert_eq!(frame[6 + index] ^ frame[2 + index], *byte);
+            }
+            write_unmasked_frame(&mut stream, 0x1, b"pong");
+            stream.read_exact(&mut frame).unwrap();
+            assert_eq!(&frame[..2], &[0x81, 0x84]);
+            updates.send_modify(|wake| wake.pong_timeout_ms = 30);
+            assert_eq!(stream.read(&mut frame).unwrap(), 0);
+        });
+        let outcome = wait_for_wake_blocking(
+            &test_cfg(format!("http://{addr}")),
+            &AtomicBool::new(false),
+            || *settings.borrow(),
+        )
+        .unwrap();
+        assert_eq!(outcome, WakeWaitOutcome::Disconnected);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn websocket_wake_handles_pong_and_wakes_on_push() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -942,7 +1055,12 @@ mod tests {
         });
 
         let stop = AtomicBool::new(false);
-        let out = wait_for_wake_blocking(&test_cfg(format!("http://{addr}")), &stop).unwrap();
+        let out = wait_for_wake_blocking(
+            &test_cfg(format!("http://{addr}")),
+            &stop,
+            WakeSettings::default,
+        )
+        .unwrap();
         assert_eq!(out, WakeWaitOutcome::Woken);
         handle.join().unwrap();
     }
@@ -968,7 +1086,12 @@ mod tests {
         });
 
         let stop = AtomicBool::new(false);
-        let out = wait_for_wake_blocking(&test_cfg(format!("http://{addr}")), &stop).unwrap();
+        let out = wait_for_wake_blocking(
+            &test_cfg(format!("http://{addr}")),
+            &stop,
+            WakeSettings::default,
+        )
+        .unwrap();
         assert_eq!(out, WakeWaitOutcome::Woken);
         handle.join().unwrap();
     }
@@ -997,10 +1120,20 @@ mod tests {
         });
 
         let stop = AtomicBool::new(false);
-        let err = wait_for_wake_blocking(&test_cfg(format!("http://{addr}")), &stop).unwrap_err();
+        let err = wait_for_wake_blocking(
+            &test_cfg(format!("http://{addr}")),
+            &stop,
+            WakeSettings::default,
+        )
+        .unwrap_err();
         assert_eq!(err.code, "managed_endpoint_revoked");
 
-        let out = wait_for_wake_blocking(&test_cfg(format!("http://{addr}")), &stop).unwrap();
+        let out = wait_for_wake_blocking(
+            &test_cfg(format!("http://{addr}")),
+            &stop,
+            WakeSettings::default,
+        )
+        .unwrap();
         assert_eq!(out, WakeWaitOutcome::Unsupported);
         handle.join().unwrap();
     }
@@ -1048,7 +1181,8 @@ mod tests {
         });
 
         let proxy = Url::parse(&format!("socks5://{addr}")).unwrap();
-        let mut stream = connect_via_socks5_proxy(&proxy, "example.test", 443).unwrap();
+        let mut stream =
+            connect_via_socks5_proxy(&proxy, "example.test", 443, WakeSettings::default()).unwrap();
         stream.write_all(b"ping").unwrap();
         stream.flush().unwrap();
         let mut echoed = [0u8; 4];
@@ -1083,7 +1217,9 @@ mod tests {
         });
 
         let proxy = Url::parse(&format!("socks5://user:pass@{addr}")).unwrap();
-        let mut stream = connect_via_socks5_proxy(&proxy, "example.test", 8443).unwrap();
+        let mut stream =
+            connect_via_socks5_proxy(&proxy, "example.test", 8443, WakeSettings::default())
+                .unwrap();
         stream.write_all(b"pong").unwrap();
         stream.flush().unwrap();
         let mut echoed = [0u8; 4];
@@ -1111,7 +1247,8 @@ mod tests {
         });
 
         let proxy = Url::parse(&format!("socks5h://{addr}")).unwrap();
-        let err = connect_via_socks5_proxy(&proxy, "example.test", 443).unwrap_err();
+        let err = connect_via_socks5_proxy(&proxy, "example.test", 443, WakeSettings::default())
+            .unwrap_err();
         assert!(err.to_string().contains("reply code 0x05"), "{err}");
         handle.join().unwrap();
     }

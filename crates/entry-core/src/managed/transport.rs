@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::error::{entry_error, Result};
 
-use super::config::validate_origin;
+use super::config::{validate_origin, WakeSettings};
 use super::wire::{
     ManagedEnrollResponse, ManagedErrorBody, ManagedPermissionCreated, ManagedPollRequest,
     ManagedPollResponse, ManagedSignaturePolicyResponse, ManagedStartResponse, ManagedTaskOutcome,
@@ -386,16 +386,27 @@ impl ManagedTransport {
         &self,
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<super::wake::WakeWaitOutcome> {
+        self.wait_for_wake_with_settings(stop, WakeSettings::default)
+            .await
+    }
+
+    pub(super) async fn wait_for_wake_with_settings(
+        &self,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        settings: impl Fn() -> WakeSettings + Send + 'static,
+    ) -> Result<super::wake::WakeWaitOutcome> {
         let cfg = self.wake_config.clone();
         let stop = stop.clone();
-        tokio::task::spawn_blocking(move || super::wake::wait_for_wake_blocking(&cfg, &stop))
-            .await
-            .map_err(|e| {
-                entry_error(
-                    "managed_transport_failed",
-                    "The managed wake waiter failed.",
-                )
-                .caused_by(e)
-            })?
+        tokio::task::spawn_blocking(move || {
+            super::wake::wait_for_wake_blocking(&cfg, &stop, settings)
+        })
+        .await
+        .map_err(|e| {
+            entry_error(
+                "managed_transport_failed",
+                "The managed wake waiter failed.",
+            )
+            .caused_by(e)
+        })?
     }
 }

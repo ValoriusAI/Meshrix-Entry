@@ -30,7 +30,7 @@ pub const DEFAULT_LEASE_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_PROGRESS_FLUSH_MS: u64 = 2_000;
 pub const DEFAULT_OUTPUT_PREVIEW_BYTES: usize = 16_384;
 const MAX_OUTPUT_PREVIEW_BYTES: usize = 65_536;
-const MAX_POLL_INTERVAL_MS: u64 = 3_600_000;
+const MAX_INTERVAL_MS: u64 = 3_600_000;
 
 fn default_true() -> bool {
     true
@@ -136,6 +136,79 @@ impl MailboxSettings {
         self.max_idle_poll_interval_ms
             .unwrap_or_else(|| DEFAULT_MAX_IDLE_POLL_INTERVAL_MS.max(self.poll_interval_ms()))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackoffSettings {
+    pub max_retry_ms: u64,
+    pub max_retry_doublings: u32,
+    pub max_spin_base_ms: u64,
+    pub max_spin_doublings: u32,
+    pub max_spin_retry_multiple: u32,
+}
+
+impl Default for BackoffSettings {
+    fn default() -> Self {
+        Self {
+            max_retry_ms: 60_000,
+            max_retry_doublings: 4,
+            max_spin_base_ms: 1_000,
+            max_spin_doublings: 6,
+            max_spin_retry_multiple: 12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct WakeSettings {
+    pub connect_timeout_ms: u64,
+    pub handshake_timeout_ms: u64,
+    pub read_slice_ms: u64,
+    pub ping_interval_ms: u64,
+    pub pong_timeout_ms: u64,
+}
+
+impl Default for WakeSettings {
+    fn default() -> Self {
+        Self {
+            connect_timeout_ms: 10_000,
+            handshake_timeout_ms: 15_000,
+            read_slice_ms: 250,
+            ping_interval_ms: 45_000,
+            pong_timeout_ms: 30_000,
+        }
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}
+
+// Serde's derived struct visitor also accepts positional sequences. Require
+// named settings without losing duplicate-key detection to a JSON value map.
+fn settings_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a settings object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            map: M,
+        ) -> std::result::Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
 
 /// Device-level controlled execution and signature settings.
@@ -336,6 +409,18 @@ pub struct ManagedConfig {
     /// Pending-outcome upload retry interval in milliseconds.
     #[serde(default)]
     pub upload_retry_ms: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "settings_object",
+        skip_serializing_if = "is_default"
+    )]
+    pub backoff: BackoffSettings,
+    #[serde(
+        default,
+        deserialize_with = "settings_object",
+        skip_serializing_if = "is_default"
+    )]
+    pub wake: WakeSettings,
     /// Controlled execution, sandbox, approval and signature pins.
     #[serde(default, skip_serializing_if = "ManagedSecuritySettings::is_default")]
     pub security: ManagedSecuritySettings,
@@ -369,6 +454,8 @@ impl Default for ManagedConfig {
             lease_timeout_ms: None,
             progress_flush_ms: None,
             upload_retry_ms: None,
+            backoff: BackoffSettings::default(),
+            wake: WakeSettings::default(),
             security: ManagedSecuritySettings::default(),
             mailbox: MailboxSettings::default(),
             publication: PublicationBridgeSettings::default(),
@@ -420,14 +507,16 @@ impl ManagedConfig {
     }
 
     pub fn heartbeat_ms(&self) -> u64 {
-        self.heartbeat_ms.unwrap_or_else(|| {
-            let lease_timeout = self.lease_timeout_ms();
-            if lease_timeout < DEFAULT_LEASE_TIMEOUT_MS {
-                DEFAULT_HEARTBEAT_MS.min((lease_timeout / 3).max(1_000))
-            } else {
-                DEFAULT_HEARTBEAT_MS
-            }
-        })
+        let lease_timeout = self.lease_timeout_ms();
+        self.heartbeat_ms
+            .filter(|ms| *ms < lease_timeout)
+            .unwrap_or_else(|| {
+                if lease_timeout < DEFAULT_LEASE_TIMEOUT_MS {
+                    DEFAULT_HEARTBEAT_MS.min((lease_timeout / 3).max(1_000))
+                } else {
+                    DEFAULT_HEARTBEAT_MS
+                }
+            })
     }
 
     pub fn lease_timeout_ms(&self) -> u64 {
@@ -681,6 +770,11 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
             format!("The managed configuration is not valid: {detail}."),
         )
     };
+    if config.publication.timeout_secs == Some(0) {
+        return Err(invalid(
+            "publication timeoutSecs must be positive when specified",
+        ));
+    }
     if config.publication.enabled {
         super::publication::validate_settings(&config.publication).map_err(invalid)?;
     }
@@ -707,11 +801,36 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
     if config.heartbeat_ms() == 0 || config.upload_retry_ms() == 0 {
         return Err(invalid("heartbeat/retry intervals must be positive"));
     }
+    let backoff = config.backoff;
+    if backoff.max_retry_doublings >= u64::BITS || backoff.max_spin_doublings >= u64::BITS {
+        return Err(invalid("backoff doublings must be within 0..=63"));
+    }
+    if backoff.max_spin_retry_multiple == 0 {
+        return Err(invalid("backoff maxSpinRetryMultiple must be positive"));
+    }
+    let wake = config.wake;
+    for (field, ms) in [
+        ("backoff.maxRetryMs", backoff.max_retry_ms),
+        ("backoff.maxSpinBaseMs", backoff.max_spin_base_ms),
+        ("wake.connectTimeoutMs", wake.connect_timeout_ms),
+        ("wake.handshakeTimeoutMs", wake.handshake_timeout_ms),
+        ("wake.pingIntervalMs", wake.ping_interval_ms),
+        ("wake.pongTimeoutMs", wake.pong_timeout_ms),
+    ] {
+        if !(1..=MAX_INTERVAL_MS).contains(&ms) {
+            return Err(invalid(&format!(
+                "{field} must be within 1..={MAX_INTERVAL_MS}"
+            )));
+        }
+    }
+    if !(1..=1_000).contains(&wake.read_slice_ms) {
+        return Err(invalid("wake.readSliceMs must be within 1..=1000"));
+    }
     if !(1..=4096).contains(&config.mailbox.max_retained_tasks) {
         return Err(invalid("mailbox maxRetainedTasks must be within 1..=4096"));
     }
     if let Some(interval) = config.mailbox.poll_interval_ms {
-        if !(MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS).contains(&interval) {
+        if !(MIN_POLL_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&interval) {
             return Err(invalid(
                 "mailbox pollIntervalMs must be within 1000..=3600000",
             ));
@@ -721,7 +840,7 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
         .mailbox
         .max_idle_poll_interval_ms
         .is_some_and(|interval| {
-            !(config.mailbox.poll_interval_ms()..=MAX_POLL_INTERVAL_MS).contains(&interval)
+            !(config.mailbox.poll_interval_ms()..=MAX_INTERVAL_MS).contains(&interval)
         })
     {
         return Err(invalid(

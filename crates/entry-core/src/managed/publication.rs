@@ -560,6 +560,30 @@ pub async fn publish_scratch_repo(
     repo: &ScratchRepoState,
     device_credential: Option<&str>,
 ) -> PublicationOutcome {
+    publish_with_deadline(
+        settings,
+        repo,
+        device_credential,
+        || settings.timeout_secs,
+        || false,
+    )
+    .await
+}
+
+pub(super) async fn publish_with_deadline(
+    settings: &PublicationBridgeSettings,
+    repo: &ScratchRepoState,
+    device_credential: Option<&str>,
+    timeout_secs: impl FnOnce() -> Option<u64>,
+    cancelled: impl Fn() -> bool,
+) -> PublicationOutcome {
+    let cancelled_before_launch = || PublicationOutcome {
+        status: "cancelled".into(),
+        ..skipped(repo, "publication cancelled before launch")
+    };
+    if cancelled() {
+        return cancelled_before_launch();
+    }
     if repo.dirty {
         return failed(
             repo,
@@ -627,6 +651,12 @@ pub async fn publish_scratch_repo(
     if let Some(credential) = credential {
         command.env(settings.credential_env(), credential);
     }
+    // Custody lookup can suspend. Recheck live cancellation after all
+    // preparation, without abandoning an already launched publisher.
+    let timeout_secs = timeout_secs();
+    if cancelled() {
+        return cancelled_before_launch();
+    }
     let Ok(mut child) = command.spawn() else {
         return failed(
             repo,
@@ -649,7 +679,7 @@ pub async fn publish_scratch_repo(
         let status = child.wait().await?;
         Ok::<_, std::io::Error>(Some((status.success(), stdout)))
     };
-    let output = if let Some(seconds) = settings.timeout_secs {
+    let output = if let Some(seconds) = timeout_secs {
         match tokio::time::timeout(Duration::from_secs(seconds), run).await {
             Ok(output) => output,
             Err(_) => {
@@ -909,8 +939,44 @@ pub(super) fn begin_publication(
     let pending = dir.join("publication.pending");
     std::fs::File::create_new(&pending)?.sync_all()?;
     #[cfg(unix)]
-    std::fs::File::open(&dir)?.sync_all()?;
+    {
+        // A first publication can also create recoverable/<context>.
+        std::fs::File::open(&dir)?.sync_all()?;
+        std::fs::File::open(dir.parent().expect("recovery root"))?.sync_all()?;
+        std::fs::File::open(super::config::managed_dir(data_dir))?.sync_all()?;
+    }
     Ok(pending)
+}
+
+pub(super) fn finish_unpublished(
+    data_dir: &Path,
+    header: &DispatchRepoHeader,
+    repo: &ScratchRepoState,
+    pending: PathBuf,
+    outcome: &PublicationOutcome,
+) -> crate::error::Result<bool> {
+    let saved = match outcome.recovery_code() {
+        Some(code) => {
+            save_recoverable_commit(data_dir, header, repo, code, outcome.detail.as_deref())?
+        }
+        None => false,
+    };
+    if outcome.uncertain() {
+        return Ok(saved);
+    }
+    // A refusal can dirty the checkout and prevent replacing an older
+    // retryable bundle. Only a cancelled pre-launch retry may reuse it as-is.
+    if saved
+        || matches!(pending.with_file_name("meta.json").symlink_metadata(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        || (outcome.status == "cancelled"
+            && !repo.dirty
+            && recoverable_metadata(data_dir, header)
+                .is_some_and(|meta| meta.commit_sha == repo.commit_sha))
+    {
+        std::fs::remove_file(pending)?;
+    }
+    Ok(saved)
 }
 
 /// Persist a verified clean local commit bundle inside `<managed_dir>/recoverable/`
@@ -1021,12 +1087,25 @@ pub fn save_recoverable_commit(
     Ok(true)
 }
 
-/// Remove a recoverable bundle entry once the commit publishes cleanly.
+/// Retire the whole entry only after the published outcome is durable.
 pub fn clear_recoverable_commit(data_dir: &Path, header: &DispatchRepoHeader) {
     let entry_dir = recoverable_entry_dir(data_dir, header);
     match std::fs::symlink_metadata(&entry_dir) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
-            let _ = std::fs::remove_dir_all(&entry_dir);
+            // Never expose older retry metadata by unlinking the fence first.
+            let retired =
+                entry_dir.with_extension(format!("settled-{:032x}", rand::random::<u128>()));
+            if std::fs::rename(&entry_dir, &retired).is_err() {
+                return;
+            }
+            #[cfg(unix)]
+            if std::fs::File::open(entry_dir.parent().expect("recovery root"))
+                .and_then(|dir| dir.sync_all())
+                .is_err()
+            {
+                return;
+            }
+            let _ = std::fs::remove_dir_all(retired);
         }
         _ => {}
     }
@@ -1292,6 +1371,50 @@ mod tests {
             command: Some(path.to_str().unwrap().to_owned()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_at_deadline_sampling_prevents_publisher_spawn() {
+        let header =
+            parse_dispatch_repo_header_from_input(&json!({"workContext": work_context()})).unwrap();
+        let (tmp, repo) = make_scratch_repo(&header.plan_branch, true);
+        run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+        let state = inspect_scratch_repo(tmp.path()).unwrap();
+        assert!(save_recoverable_commit(
+            tmp.path(),
+            &header,
+            &state,
+            "publication_not_applied",
+            None
+        )
+        .unwrap());
+        let pending = begin_publication(tmp.path(), &header).unwrap();
+        let settings = stub_publisher(
+            tmp.path(),
+            r#"echo ran > "$MESHRIX_PUBLICATION_REPO_DIR/launched""#,
+        );
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let outcome = publish_with_deadline(
+            &settings,
+            &state,
+            None,
+            || {
+                cancel.send_replace(true);
+                None
+            },
+            || *cancel.borrow(),
+        )
+        .await;
+        assert_eq!(outcome.status, "cancelled");
+        assert!(!repo.join("launched").exists());
+        assert!(!finish_unpublished(tmp.path(), &header, &state, pending, &outcome).unwrap());
+        assert!(!publication_pending(tmp.path(), &header));
+        assert_eq!(
+            recoverable_metadata(tmp.path(), &header)
+                .unwrap()
+                .commit_sha,
+            state.commit_sha
+        );
     }
 
     #[tokio::test]
