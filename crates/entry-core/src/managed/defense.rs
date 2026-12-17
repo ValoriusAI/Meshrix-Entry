@@ -174,16 +174,17 @@ pub fn evaluate_command_text(text: &str) -> Vec<String> {
 }
 
 fn is_direct_delete(text: &str) -> bool {
-    let normalized = normalize(text);
-    let windows = normalized.clone();
-    normalized.starts_with("rm ")
-        || normalized.contains(" rm ")
-        || normalized.contains(";rm ")
-        || normalized.contains("&& rm ")
-        || normalized.contains("|| rm ")
-        || windows.contains("del ")
-        || windows.contains("rd ")
-        || normalized.contains("remove-item")
+    text.split(|c: char| c.is_whitespace() || ";&|()`\"'<>".contains(c))
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            // cmd.exe accepts switches without a space, as in DEL/Q.
+            let command = token.split_once('/').map_or(token, |(name, _)| name);
+            ["del", "rd", "rmdir", "erase"]
+                .iter()
+                .any(|name| command.eq_ignore_ascii_case(name))
+                || token.eq_ignore_ascii_case("rm")
+                || token.eq_ignore_ascii_case("remove-item")
+        })
 }
 
 /// Recursively collect every string in a JSON task payload and evaluate it.
@@ -229,6 +230,50 @@ pub fn evaluate_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_delete_ignores_command_fragments_in_prose() {
+        let policy = CommandDefensePolicy::default();
+        for text in [
+            "Commit cleanly so the standard publication flow opens the PR.",
+            "update the model configuration and record the card",
+            "card word record standard model form ",
+            "MODEL selection and STANDARD settings",
+            "format the card;record the model",
+            "rmse deleted rds rmdirs eraser remove-itemized",
+            "pre-remove-item and post-remove-item",
+        ] {
+            let input = serde_json::json!({"parts": [{"text": text}]});
+            assert!(evaluate_json(&policy, &input).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn direct_delete_recognizes_commands_at_token_boundaries() {
+        let policy = CommandDefensePolicy::default();
+        for text in [
+            "rm -rf build/output",
+            "foo && rm bar",
+            "cmd;rm -f x",
+            "del temp.txt",
+            "rd /s /q build",
+            "Remove-Item build",
+            "rmdir empty",
+            "erase temp.txt",
+            "cmd||DEL/Q temp.txt",
+            "cmd|rd/s/q build",
+            "cmd&erase/F output",
+            "cmd\n\tRmDir /S build",
+            "(rm output)",
+            "`rm output`",
+            "sudo rm file",
+            "cmd /c del file",
+            "  rm",
+            "Remove-Item",
+        ] {
+            assert_eq!(policy.evaluate(text), ["delete_requires_trash"], "{text}");
+        }
+    }
 
     #[test]
     fn builtin_detector_catches_destructive_and_remote_execution_commands() {
