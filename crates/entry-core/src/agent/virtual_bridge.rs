@@ -595,11 +595,40 @@ fn harden_serve_config(spec: &mut a4aa::AgentSpec, mode: SandboxMode) {
     }
 }
 
+fn is_optional_runtime_host_env_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "NODE_USE_ENV_PROXY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "TMPDIR"
+    )
+}
+
 fn scrub_spec_environment(
     spec: &mut a4aa::AgentSpec,
     strip_credentials: bool,
     git_environment_scrub: bool,
 ) {
+    {
+        let set = match &mut spec.command.env {
+            a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => set,
+        };
+        set.retain(|_k, v| {
+            if let a4aa::EnvValue::Source(a4aa::EnvSource::HostEnv { host_env }) = v {
+                if is_optional_runtime_host_env_key(host_env)
+                    && std::env::var_os(host_env).is_none_or(|val| val.is_empty())
+                {
+                    return false;
+                }
+            }
+            true
+        });
+    }
     if strip_credentials {
         let mut clean_set = match &spec.command.env {
             a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => {

@@ -146,6 +146,7 @@ const AGENT_SESSION_HOME_SUBPATHS: &[&str] = &[
     ".local/share/opencode",
     ".local/state/opencode",
     ".local/share/devin/cli",
+    ".cache/devin/cli",
     ".dsh/sessions",
     ".dsh/logs",
     ".dsh/cache",
