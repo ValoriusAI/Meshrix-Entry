@@ -139,7 +139,7 @@ fn licopkg_packaging_validates_limits_manifest_and_unix_mode() {
     std::fs::write(&stub_bin, b"#!/bin/sh\necho stub\n").unwrap();
     let out_pkg = dir.path().join("meshrix-entry.licopkg");
 
-    let report = package_licopkg(&stub_bin, &out_pkg, "0.2.0").unwrap();
+    let report = package_licopkg(&stub_bin, &out_pkg, env!("CARGO_PKG_VERSION")).unwrap();
     assert_eq!(report.entries, 4);
     assert!(report.compressed_bytes <= 8 * 1024 * 1024);
 
