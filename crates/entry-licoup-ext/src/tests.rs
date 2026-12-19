@@ -846,3 +846,37 @@ async fn ui_action_error_emits_reason_code_and_missing_exit_code_fails() {
     }
     bridge_task.await.unwrap();
 }
+
+#[test]
+fn select_effective_data_dir_prefers_single_https_profile_over_loopback_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_path_buf();
+    let root_managed = base.join("managed");
+    std::fs::create_dir_all(&root_managed).unwrap();
+    std::fs::write(
+        root_managed.join("managed.config.json"),
+        r#"{"serverOrigin":"http://127.0.0.1:18099"}"#,
+    )
+    .unwrap();
+
+    let cloud_profile = base.join("profiles").join("device.example.test");
+    std::fs::create_dir_all(cloud_profile.join("managed")).unwrap();
+    std::fs::write(
+        cloud_profile.join("managed").join("managed.config.json"),
+        r#"{"serverOrigin":"https://device.example.test"}"#,
+    )
+    .unwrap();
+
+    assert_eq!(crate::select_effective_data_dir(base.clone()), cloud_profile);
+
+    // Explicit active-profile marker wins even when multiple profiles exist.
+    let second_profile = base.join("profiles").join("second.example.test");
+    std::fs::create_dir_all(second_profile.join("managed")).unwrap();
+    std::fs::write(
+        second_profile.join("managed").join("managed.config.json"),
+        r#"{"serverOrigin":"https://second.example.test"}"#,
+    )
+    .unwrap();
+    std::fs::write(base.join("active-profile"), "second.example.test\n").unwrap();
+    assert_eq!(crate::select_effective_data_dir(base), second_profile);
+}

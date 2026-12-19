@@ -53,11 +53,72 @@ enum Command {
     },
 }
 
+fn is_loopback_or_missing_origin(dir: &std::path::Path) -> bool {
+    let cfg_path = dir.join("managed").join("managed.config.json");
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    let Some(origin) = val.get("serverOrigin").and_then(serde_json::Value::as_str) else {
+        return true;
+    };
+    let trimmed = origin.trim().to_ascii_lowercase();
+    trimmed.is_empty()
+        || trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://[::1]")
+}
+
+fn has_https_managed_origin(dir: &std::path::Path) -> bool {
+    let cfg_path = dir.join("managed").join("managed.config.json");
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("serverOrigin")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|origin| origin.trim().to_ascii_lowercase().starts_with("https://"))
+}
+
+pub(crate) fn select_effective_data_dir(base: PathBuf) -> PathBuf {
+    let active_marker = base.join("active-profile");
+    if let Ok(profile_name) = std::fs::read_to_string(&active_marker) {
+        let name = profile_name.trim();
+        if !name.is_empty() && !name.contains('/') && !name.contains('\\') && name != ".." {
+            let candidate = base.join("profiles").join(name);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    if is_loopback_or_missing_origin(&base) {
+        let profiles_dir = base.join("profiles");
+        if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+            let mut https_profiles: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && has_https_managed_origin(p))
+                .collect();
+            https_profiles.sort();
+            if https_profiles.len() == 1 {
+                return https_profiles.remove(0);
+            }
+        }
+    }
+    base
+}
+
 fn resolve_data_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
-    cli.data_dir
-        .clone()
-        .or_else(default_data_dir)
-        .context("no per-user data directory could be resolved; pass --data-dir explicitly")
+    if let Some(explicit) = cli.data_dir.clone() {
+        return Ok(explicit);
+    }
+    let base = default_data_dir()
+        .context("no per-user data directory could be resolved; pass --data-dir explicitly")?;
+    Ok(select_effective_data_dir(base))
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
