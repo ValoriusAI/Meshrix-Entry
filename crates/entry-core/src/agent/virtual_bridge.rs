@@ -81,6 +81,18 @@ const SAFE_HOST_INHERIT_KEYS: &[&str] = &[
     "LC_CTYPE",
     "TERM",
     "NO_COLOR",
+    "TMPDIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "NODE_USE_ENV_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -1059,6 +1071,24 @@ impl VirtualAgentDirectory {
     }
 }
 
+struct ChainedSecretResolver {
+    registry_secrets: awp::RegistrySecretResolver,
+    custody_fallback: Arc<dyn a4aa::SecretResolver>,
+}
+
+#[async_trait::async_trait]
+impl a4aa::SecretResolver for ChainedSecretResolver {
+    async fn resolve(&self, reference: &str) -> Option<String> {
+        if reference.starts_with(crate::managed::config::MANAGED_CREDENTIAL_REF_PREFIX) {
+            return None;
+        }
+        if let Some(value) = self.registry_secrets.resolve(reference).await {
+            return Some(value);
+        }
+        self.custody_fallback.resolve(reference).await
+    }
+}
+
 struct VirtualSelectorExecutor {
     selector_id: String,
     va_home: PathBuf,
@@ -1206,6 +1236,17 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     security.verify_registry_seal,
                     &awp::jiff::Timestamp::now(),
                 )?;
+                let registry_secrets = virtual_agent::Store::open_if_present(&va_home)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.load().ok())
+                    .map(|doc| awp::RegistrySecretResolver::new(doc.secrets))
+                    .unwrap_or_default();
+                let effective_secret_resolver: Arc<dyn a4aa::SecretResolver> =
+                    Arc::new(ChainedSecretResolver {
+                        registry_secrets,
+                        custody_fallback: secret_resolver.clone(),
+                    });
 
                 let ahe_program = Arc::new(build_stage_hook_program(
                     security.allow_git_push,
@@ -1246,7 +1287,7 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     };
 
                     let agent = hardened_agent
-                        .secrets(secret_resolver.clone())
+                        .secrets(effective_secret_resolver.clone())
                         .permission(permission_bridge)
                         .before_turn(Arc::new(before_turn_bridge));
 
@@ -1729,5 +1770,45 @@ pub(crate) mod tests {
         assert!(evaluate_tool_hook(&prog, &make_prompt("git push origin main")).is_some());
         assert!(evaluate_tool_hook(&prog, &make_prompt("git commit -m test")).is_some());
         assert!(evaluate_tool_hook(&prog, &make_prompt("cargo test --workspace")).is_none());
+    }
+
+    #[tokio::test]
+    async fn chained_secret_resolver_preserves_va_registry_secrets_and_blocks_device_credential() {
+        use a4aa::SecretResolver;
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("creds.json");
+        std::fs::write(&secret_file, r#"{"api_key":"va-registry-secret-ok"}"#).unwrap();
+
+        let mut secrets = std::collections::BTreeMap::new();
+        secrets.insert(
+            "TEST_VA_API_KEY".to_string(),
+            vec![awp::SecretRecipe::Json {
+                json: awp::FileSecret {
+                    path: secret_file.to_string_lossy().into_owned(),
+                    key: "api_key".to_string(),
+                },
+            }],
+        );
+        let forbidden_ref = format!("{}fake", crate::managed::config::MANAGED_CREDENTIAL_REF_PREFIX);
+        secrets.insert(
+            forbidden_ref.clone(),
+            vec![awp::SecretRecipe::Json {
+                json: awp::FileSecret {
+                    path: secret_file.to_string_lossy().into_owned(),
+                    key: "api_key".to_string(),
+                },
+            }],
+        );
+
+        let resolver = ChainedSecretResolver {
+            registry_secrets: awp::RegistrySecretResolver::new(secrets),
+            custody_fallback: Arc::new(a4aa::NoSecrets),
+        };
+        assert_eq!(
+            resolver.resolve("TEST_VA_API_KEY").await.as_deref(),
+            Some("va-registry-secret-ok")
+        );
+        assert_eq!(resolver.resolve(&forbidden_ref).await, None);
+        assert_eq!(resolver.resolve("MISSING_KEY").await, None);
     }
 }
