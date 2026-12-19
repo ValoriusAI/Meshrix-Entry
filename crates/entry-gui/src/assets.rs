@@ -14,6 +14,8 @@ pub struct EmbeddedAssets;
 pub mod icons {
     pub const BRAND_LOGO: &str = "brand/logo.png";
     pub const BRAND: &str = "icons/brand.svg";
+    pub const MAILBOX: &str = "icons/mailbox.svg";
+    pub const PIPELINE: &str = "icons/pipeline.svg";
     pub const TASKS: &str = "icons/tasks.svg";
     pub const AGENTS: &str = "icons/agents.svg";
     pub const BOUNDARY: &str = "icons/boundary.svg";
@@ -57,6 +59,10 @@ pub fn embedded_fonts() -> Vec<Cow<'static, [u8]>> {
 
 const BRAND_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2L2.8 5.2v5.6l3.7 2.1M8 2.2l5.2 3v5.6l-3.7 2.1"/><path d="M2.8 5.2L6.5 7.3M13.2 5.2L9.5 7.3M2.8 10.8l3.7-2.1M13.2 10.8L9.5 8.7"/><path d="M6.5 13.4V8.3a1.5 1.5 0 0 1 3 0v5.1" stroke-width="1.4"/></svg>"##;
 
+const MAILBOX_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 8.8l1.6-5h8.4l1.6 5v3.4a1.3 1.3 0 0 1-1.3 1.3H3.5a1.3 1.3 0 0 1-1.3-1.3V8.8z"/><path d="M2.3 9h3.1l1 1.6h3.2l1-1.6h3.1"/></svg>"##;
+
+const PIPELINE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="3.5" cy="8" r="1.7"/><circle cx="8" cy="4.2" r="1.7"/><circle cx="12.5" cy="8" r="1.7"/><circle cx="8" cy="11.8" r="1.7"/><path d="M4.8 6.9l1.9-1.6M9.3 5.3l1.9 1.6M11.2 9.1l-1.9 1.6M6.7 10.7L4.8 9.1"/></svg>"##;
+
 const TASKS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5 6.5l2 1.8-2 1.8"/><path d="M8.5 10.2H11"/></svg>"##;
 
 const AGENTS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 1.5v1.5M10 1.5v1.5M6 13v1.5M10 13v1.5M1.5 6H3M1.5 10H3M13 6h1.5M13 10h1.5"/><rect x="6" y="6" width="4" height="4" rx="0.8"/></svg>"##;
@@ -94,6 +100,8 @@ impl AssetSource for EmbeddedAssets {
         let bytes = match path {
             icons::BRAND_LOGO => Some(BRAND_LOGO_PNG),
             icons::BRAND => Some(BRAND_SVG),
+            icons::MAILBOX => Some(MAILBOX_SVG),
+            icons::PIPELINE => Some(PIPELINE_SVG),
             icons::TASKS => Some(TASKS_SVG),
             icons::AGENTS => Some(AGENTS_SVG),
             icons::BOUNDARY => Some(BOUNDARY_SVG),
@@ -121,6 +129,8 @@ impl AssetSource for EmbeddedAssets {
         }
         Ok(vec![
             icons::BRAND.into(),
+            icons::MAILBOX.into(),
+            icons::PIPELINE.into(),
             icons::TASKS.into(),
             icons::AGENTS.into(),
             icons::BOUNDARY.into(),

@@ -38,25 +38,25 @@ use super::wire::*;
 const DISPATCH: &str = "agent.task.dispatch";
 pub(super) const SIGNER_KEY_ID: &str = "agent.task.signer:0123456789abcdef";
 
-static AGENT_SIGNER: LazyLock<ed25519_dalek::SigningKey> =
-    LazyLock::new(|| ed25519_dalek::SigningKey::from_bytes(&rand::random()));
+static AGENT_SIGNER: LazyLock<crate::keys::MlDsa87Keypair> =
+    LazyLock::new(crate::keys::generate_mldsa87_keypair);
 
 pub(super) fn agent_signer_key() -> super::signature::TrustedSigningKey {
     super::signature::TrustedSigningKey {
         key_id: SIGNER_KEY_ID.to_string(),
-        public_key: crate::b64::b64u_encode(AGENT_SIGNER.verifying_key().as_bytes()),
+        alg: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
+        public_key: AGENT_SIGNER.public_key_b64(),
         label: None,
     }
 }
 
 pub(super) fn fixture_signature(payload: Value) -> ManagedSignature {
-    use ed25519_dalek::Signer;
     let signature = AGENT_SIGNER.sign(&super::signature::canonical_json_bytes(&payload));
     ManagedSignature {
-        algorithm: "ed25519".to_string(),
+        algorithm: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
         key_id: SIGNER_KEY_ID.to_string(),
         payload,
-        signature: crate::b64::b64u_encode(&signature.to_bytes()),
+        signature: crate::b64::b64_std_encode(&signature),
     }
 }
 
@@ -202,6 +202,9 @@ pub(super) fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
         },
         mailbox: super::config::MailboxSettings::default(),
         publication: super::config::PublicationBridgeSettings::default(),
+        virtual_agent_home: None,
+        privacy_gate: super::config::PrivacyGateSettings::default(),
+        approval_gate: super::config::ApprovalGateSettings::default(),
     }
 }
 
@@ -1869,6 +1872,7 @@ impl AgentExecutor for FakeAgentExecutor {
                 text,
                 cleanup_complete,
                 session_id: None,
+                custody_receipt: None,
             }));
             drop(progress_seen);
             drop(permission_reply);
@@ -1941,6 +1945,7 @@ impl AgentExecutor for ProgressAgent {
                 stop_reason: "end_turn".to_string(),
                 cleanup_complete: true,
                 session_id: None,
+                custody_receipt: None,
             });
             let _ = tx.send(result);
         });
@@ -2170,6 +2175,7 @@ impl AgentExecutor for CountingAgentExecutor {
                     stop_reason: "end_turn".to_string(),
                     cleanup_complete: true,
                     session_id: None,
+                    custody_receipt: None,
                 }
             });
             let _ = tx.send(result);
@@ -6068,9 +6074,10 @@ fn managed_schema_union_inheritance_and_enum_cases() {
     assert!(compile_managed_schema(&json!({"enum": [1, 1.0]})).is_err());
 }
 
-/// Actual `FileAgentProfileRegistry::open_explicit` -> `ProfiledAgentExecutor`
+/// Actual sealed `Virtual-Agent` isolated store -> `VirtualAgentDirectory`
 /// -> deterministic AwP/A4AA subprocess fixture through the production
-/// managed Agent path — no installed-Agent discovery, no real external Agent.
+/// managed Agent path — no installed-Agent discovery, no real external Agent,
+/// and never touching `~/.virtual-agent`.
 #[tokio::test]
 async fn managed_open_explicit_agent_profile_runs_real_fixture() {
     run_profile_fixture(
@@ -6144,8 +6151,8 @@ enum CliFixture {
 
 async fn run_profile_fixture(capability: &'static str, input: Value, fixture: CliFixture) {
     let dir = tempfile::tempdir().unwrap();
-    let registry_path = managed_dir(dir.path()).join("agents.json");
-    std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+    let va_home = dir.path().join("virtual-agent-home");
+    std::fs::create_dir_all(&va_home).unwrap();
 
     let executable = std::env::current_exe().unwrap();
     let mut spec = a4aa::AgentSpec {
@@ -6165,7 +6172,7 @@ async fn run_profile_fixture(capability: &'static str, input: Value, fixture: Cl
         command: a4aa::CommandSpec {
             program: executable.display().to_string(),
             args: vec![
-                "agent::executor::tests::a4aa_awp_fixture_agent".to_string(),
+                "agent::virtual_bridge::tests::a4aa_awp_fixture_agent".to_string(),
                 "--exact".to_string(),
                 "--nocapture".to_string(),
             ],
@@ -6193,6 +6200,7 @@ async fn run_profile_fixture(capability: &'static str, input: Value, fixture: Cl
             },
         },
         max_output_bytes: None,
+        seatbelted_permission: None,
     };
     if fixture != CliFixture::Plain {
         let a4aa::EnvPolicy::Sanitized { ref mut set, .. } = spec.command.env else {
@@ -6237,19 +6245,13 @@ async fn run_profile_fixture(capability: &'static str, input: Value, fixture: Cl
             },
         )]),
         bindings: BTreeMap::new(),
+        ..Default::default()
     };
-    let state = json!({
-        "version": 2,
-        "registry": serde_json::to_value(&document).unwrap(),
-        "metadata": {},
-    });
-    crate::private_fs::private_write_atomic(
-        &registry_path,
-        serde_json::to_string(&state).unwrap().as_bytes(),
-    )
-    .unwrap();
+    let store = virtual_agent::Store::open(&va_home).unwrap();
+    store.save(&document, "fixture").unwrap();
 
     let mut config = config_at(dir.path(), "");
+    config.virtual_agent_home = Some(va_home.display().to_string());
     config.agent_profiles = vec![ManagedAgentSpec {
         capability_id: capability.to_string(),
         profile_id: "profile.managed".to_string(),
@@ -6319,11 +6321,10 @@ async fn run_profile_fixture(capability: &'static str, input: Value, fixture: Cl
     // The fixture asserts its reservation marker exists before spawn; the
     // managed before_prompt authorization is the start gate itself.
     std::fs::write(dir.path().join("reserved"), "1").unwrap();
-    let registry = crate::agent::registry::FileAgentProfileRegistry::open_explicit(
-        registry_path,
+    let registry = crate::agent::virtual_bridge::VirtualAgentDirectory::open_at(
+        va_home,
         Arc::new(a4aa::NoSecrets),
-    )
-    .unwrap();
+    );
     let runtime = runtime(dir.path(), &config).with_agent_directory(registry);
     let stop = runtime.stop_handle();
     let local = tokio::task::LocalSet::new();
@@ -6493,15 +6494,10 @@ fn managed_workspace_config_rules() {
 }
 
 #[tokio::test]
-async fn managed_signature_policy_rejects_unsigned_before_start_and_accepts_ed25519_signed() {
-    use ed25519_dalek::{Signer, SigningKey};
-    use rand::TryRngCore;
-
+async fn managed_signature_policy_rejects_unsigned_before_start_and_accepts_mldsa87_signed() {
     let dir = tempfile::tempdir().unwrap();
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.try_fill_bytes(&mut seed).unwrap();
-    let signing_key = SigningKey::from_bytes(&seed);
-    let pub_b64 = crate::b64::b64u_encode(signing_key.verifying_key().as_bytes());
+    let signing_key = crate::keys::generate_mldsa87_keypair();
+    let pub_b64 = signing_key.public_key_b64();
 
     let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let starts_h = starts.clone();
@@ -6534,6 +6530,7 @@ async fn managed_signature_policy_rejects_unsigned_before_start_and_accepts_ed25
         .trusted_keys
         .push(super::signature::TrustedSigningKey {
             key_id: SIGNER_KEY_ID.to_string(),
+            alg: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
             public_key: pub_b64,
             label: Some("Org Root".to_string()),
         });
@@ -6555,7 +6552,7 @@ async fn managed_signature_policy_rejects_unsigned_before_start_and_accepts_ed25
         );
     }
 
-    // 2. Valid Ed25519 detached signature over canonical JSON succeeds.
+    // 2. Valid ML-DSA-87 detached signature over canonical JSON succeeds.
     let mut signed = assignment(json!({"hello": "signed"}));
     signed.task_id = "task_00000000000000000002".to_string();
     let payload = json!({
@@ -6569,10 +6566,10 @@ async fn managed_signature_policy_rejects_unsigned_before_start_and_accepts_ed25
     let canonical = super::signature::canonical_json_bytes(&payload);
     let sig = signing_key.sign(&canonical);
     signed.signature = Some(super::wire::ManagedSignature {
-        algorithm: "ed25519".to_string(),
+        algorithm: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
         key_id: SIGNER_KEY_ID.to_string(),
         payload,
-        signature: crate::b64::b64u_encode(&sig.to_bytes()),
+        signature: crate::b64::b64_std_encode(&sig),
     });
     rt.execute_assignment(&signed).await.unwrap();
     assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -7865,6 +7862,7 @@ async fn managed_unknown_stop_without_git_is_not_a_completed_answer() {
         text: "private partial".into(),
         cleanup_complete: true,
         session_id: None,
+        custody_receipt: None,
     });
     let task = dispatch_task(json!({"prompt": "fixture"}));
     let runtime =
@@ -8032,6 +8030,7 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
                 text: "finished".into(),
                 cleanup_complete: true,
                 session_id: Some("session".into()),
+                custody_receipt: None,
             }
         });
         let rt =
@@ -8523,6 +8522,7 @@ echo '{"status":"published"}'"#
                 text: "done".into(),
                 cleanup_complete: true,
                 session_id: None,
+                custody_receipt: None,
             }
         });
         let runtime =
@@ -8663,6 +8663,7 @@ exit 1"#.into(), "fixture".into(), writes.display().to_string(), code.into(), sa
                 text: "done".into(),
                 cleanup_complete: true,
                 session_id: Some("original-session".into()),
+                custody_receipt: None,
             }
         });
         let run = || {
@@ -8777,6 +8778,7 @@ printf '{{"status":"published","commitSha":"%s"}}\n' "$MESHRIX_PUBLICATION_COMMI
                 text: "committed cleanly".into(),
                 cleanup_complete: true,
                 session_id: Some(resume.unwrap_or_else(|| "native-session-3".into())),
+                custody_receipt: None,
             }
         }
     });
@@ -9023,4 +9025,959 @@ printf '{{"status":"published","commitSha":"%s"}}\n' "$MESHRIX_PUBLICATION_COMMI
             handle.await.unwrap().unwrap();
         })
         .await;
+}
+
+/* ------------- Mailbox, MCP Scanner & Policy v2 Pipeline ------------- */
+
+mod mailbox_and_pipeline_v2_tests {
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use serde_json::json;
+
+    use crate::agent::execution::{
+        AgentDirectory, AgentExecutionSummary, AgentExecutor, Execution, ExecutionHandlers,
+        ExecutionResult,
+    };
+    use crate::b64::b64_std_encode;
+    use crate::envelope::{sign_mldsa87_envelope, SIGNATURE_ALG_ML_DSA_87};
+    use crate::keys::{mldsa87_keypair_from_seed, MlDsa87Keypair};
+    use crate::managed::config::{
+        ApprovalGateSettings, PrivacyGateSettings, DEFAULT_APPROVAL_SIGNING_DOMAIN,
+        DEFAULT_AUDIT_RECEIPT_SIGNING_DOMAIN,
+    };
+    use crate::managed::mailbox::{
+        now_epoch_ms, MailboxItemKind, MailboxItemState, MailboxListFilter, MailboxStore,
+    };
+    use crate::managed::mailbox_rpc::serve_mailbox_stdio;
+    use crate::managed::pipeline::{
+        apply_mailbox_patch_in_worktree, execute_or_resume_pipeline, inspect_worktree_git,
+        load_pipeline_ledger, PipelineExecutionParams, PipelineRunState,
+    };
+    use crate::managed::policy_v2::{
+        compute_endpoint_policy_digest, ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+        ENDPOINT_POLICY_SIGNING_DOMAIN,
+    };
+    use crate::managed::publication::local_git;
+    use crate::managed::signature::TrustedSigningKey;
+
+    use super::config_at;
+
+    /// Subprocess helper invoked by `privacy-gate` and `approval-publish` stages
+    /// during end-to-end pipeline tests: signs real `ML-DSA-87` `pq-mldsa87-v1`
+    /// envelopes bound to the worktree's exact `HEAD` and `tree` SHAs.
+    #[test]
+    #[ignore]
+    fn pipeline_gate_child_helper() {
+        let mode = std::env::var("MESHRIX_TEST_GATE_MODE").unwrap();
+        let seed_hex = std::env::var("MESHRIX_TEST_GATE_SEED_HEX").unwrap();
+        let key_id = std::env::var("MESHRIX_TEST_GATE_KEY_ID").unwrap();
+        let seed_bytes = hex::decode(seed_hex.trim()).unwrap();
+        let seed: [u8; 32] = seed_bytes.try_into().unwrap();
+        let kp = mldsa87_keypair_from_seed(&seed).unwrap();
+
+        if let Ok(counter_path) = std::env::var("MESHRIX_TEST_GATE_COUNTER") {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(counter_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(f, "{mode}").unwrap();
+        }
+
+        let emit = |payload: String| {
+            if let Ok(out_file) = std::env::var("MESHRIX_TEST_GATE_OUT_FILE") {
+                std::fs::write(out_file, payload).unwrap();
+            } else {
+                println!("{payload}");
+            }
+        };
+
+        let now = now_epoch_ms();
+        match mode.as_str() {
+            "privacy_pass" => {
+                let repo_dir = PathBuf::from(std::env::var("MESHRIX_GATE_REPO_DIR").unwrap());
+                let tracked_note =
+                    std::fs::read_to_string(repo_dir.join("feature.txt")).unwrap_or_default();
+                if tracked_note.contains("FORBIDDEN_SECRET_TOKEN") {
+                    let core = json!({
+                        "receiptId": "rcpt_refused_01",
+                        "taskId": std::env::var("MESHRIX_GATE_TASK_ID").unwrap(),
+                        "headSha": std::env::var("MESHRIX_GATE_HEAD_SHA").unwrap(),
+                        "treeSha": std::env::var("MESHRIX_GATE_TREE_SHA").unwrap(),
+                        "verdict": "fail",
+                        "issuedAt": now,
+                        "expiresAt": now + 600_000,
+                    });
+                    let env = sign_mldsa87_envelope(
+                        DEFAULT_AUDIT_RECEIPT_SIGNING_DOMAIN,
+                        core.as_object().unwrap().clone(),
+                        &key_id,
+                        &kp,
+                    )
+                    .unwrap();
+                    emit(serde_json::to_string(&env).unwrap());
+                    return;
+                }
+                let core = json!({
+                    "receiptId": "rcpt_clean_01",
+                    "taskId": std::env::var("MESHRIX_GATE_TASK_ID").unwrap(),
+                    "pipelineId": std::env::var("MESHRIX_GATE_PIPELINE_ID").unwrap(),
+                    "headSha": std::env::var("MESHRIX_GATE_HEAD_SHA").unwrap(),
+                    "treeSha": std::env::var("MESHRIX_GATE_TREE_SHA").unwrap(),
+                    "verdict": "pass",
+                    "issuedAt": now,
+                    "expiresAt": now + 600_000,
+                });
+                let env = sign_mldsa87_envelope(
+                    DEFAULT_AUDIT_RECEIPT_SIGNING_DOMAIN,
+                    core.as_object().unwrap().clone(),
+                    &key_id,
+                    &kp,
+                )
+                .unwrap();
+                emit(serde_json::to_string(&env).unwrap());
+            }
+            "approval_approve" => {
+                let core = json!({
+                    "approvalId": "appr_cand_01",
+                    "decision": "approved",
+                    "force": false,
+                    "taskId": std::env::var("MESHRIX_APPROVAL_TASK_ID").unwrap(),
+                    "pipelineId": std::env::var("MESHRIX_APPROVAL_PIPELINE_ID").unwrap(),
+                    "headSha": std::env::var("MESHRIX_APPROVAL_HEAD_SHA").unwrap(),
+                    "targetRef": std::env::var("MESHRIX_APPROVAL_TARGET_REF").unwrap(),
+                    "auditReceiptDigest": std::env::var("MESHRIX_APPROVAL_AUDIT_DIGEST").unwrap(),
+                    "issuedAt": now,
+                    "expiresAt": now + 600_000,
+                });
+                let env = sign_mldsa87_envelope(
+                    DEFAULT_APPROVAL_SIGNING_DOMAIN,
+                    core.as_object().unwrap().clone(),
+                    &key_id,
+                    &kp,
+                )
+                .unwrap();
+                emit(serde_json::to_string(&env).unwrap());
+            }
+            _ => std::process::exit(64),
+        }
+    }
+
+    fn keypair_and_trust(
+        seed_byte: u8,
+        key_id: &str,
+    ) -> ([u8; 32], MlDsa87Keypair, TrustedSigningKey) {
+        let seed = [seed_byte; 32];
+        let kp = mldsa87_keypair_from_seed(&seed).unwrap();
+        let trusted = TrustedSigningKey {
+            key_id: key_id.to_string(),
+            alg: SIGNATURE_ALG_ML_DSA_87.to_string(),
+            public_key: kp.public_key_b64(),
+            label: None,
+        };
+        (seed, kp, trusted)
+    }
+
+    fn setup_git_origin_and_worktree(root: &Path) -> (PathBuf, PathBuf, String) {
+        let origin = root.join("origin.git");
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&origin).unwrap();
+        assert!(local_git()
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&origin)
+            .status()
+            .unwrap()
+            .success());
+
+        std::fs::create_dir_all(&worktree).unwrap();
+        let run = |args: &[&str]| {
+            assert!(local_git()
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .arg("-C")
+                .arg(&worktree)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Pipeline Fixture"]);
+        run(&["config", "user.email", "fixture@meshrix.local"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["remote", "add", "origin", origin.to_str().unwrap()]);
+        std::fs::write(worktree.join("README.md"), "# Sample Repository\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-qm", "initial base commit"]);
+        run(&["push", "-q", "origin", "main:refs/heads/main"]);
+
+        let snap = inspect_worktree_git(&worktree).unwrap();
+        (origin, worktree, snap.head_sha)
+    }
+
+    fn seed_virtual_agent_store(va_home: &Path) {
+        let store = virtual_agent::Store::open(va_home).unwrap();
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        let doc: awp::RegistryDocument = serde_json::from_value(json!({
+            "agents": {
+                "stage-stub": {
+                    "id": "stage-stub",
+                    "lane": "cli",
+                    "command": {
+                        "program": exe,
+                        "args": ["--help"],
+                        "env": { "sanitized": { "inherit": [], "set": {} } }
+                    }
+                }
+            },
+            "profiles": {
+                "worker.primary": { "name": "Worker Primary", "agent": "stage-stub" },
+                "verifier.primary": { "name": "Verifier Primary", "agent": "stage-stub" }
+            },
+            "bindings": {
+                "worker.default": {
+                    "profile": "worker.primary",
+                    "fallbacks": ["verifier.primary"]
+                },
+                "verifier.default": {
+                    "profile": "verifier.primary"
+                }
+            }
+        }))
+        .unwrap();
+        store.save(&doc, "seed-pipeline").unwrap();
+    }
+
+    struct PipelineStageDirectory {
+        worker_calls: Arc<AtomicUsize>,
+        verifier_calls: Arc<AtomicUsize>,
+        fail_verifier_once: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct StageRoleExecutor {
+        role: String,
+        calls: Arc<AtomicUsize>,
+        readonly: bool,
+        fail_once: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl AgentExecutor for StageRoleExecutor {
+        fn summary(&self) -> AgentExecutionSummary {
+            AgentExecutionSummary {
+                id: self.role.clone(),
+                display_name: self.role.clone(),
+                description: None,
+                enabled: true,
+                detected: Some("virtual-agent".to_string()),
+                transport: None,
+            }
+        }
+
+        fn start(
+            &self,
+            _operation_id: &str,
+            _prompt: &str,
+            _model: Option<String>,
+            _effort: Option<String>,
+            cwd: Option<PathBuf>,
+            _resume: Option<String>,
+            handlers: ExecutionHandlers,
+        ) -> Execution {
+            let calls = self.calls.clone();
+            let readonly = self.readonly;
+            let fail_once = self.fail_once.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_local(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = (handlers.before_prompt)().await;
+                if let Some(ref flag) = fail_once {
+                    if flag.swap(false, Ordering::SeqCst) {
+                        let _ = tx.send(Err(crate::error::entry_error(
+                            "synthetic_disconnect",
+                            "Simulated transient verifier interruption before checkpoint.",
+                        )));
+                        return;
+                    }
+                }
+                if !readonly {
+                    let repo = cwd.expect("worker stage bound to worktree");
+                    std::fs::write(repo.join("feature.txt"), "worker stage output v1\n").unwrap();
+                    assert!(local_git()
+                        .arg("-C")
+                        .arg(&repo)
+                        .args(["add", "feature.txt"])
+                        .status()
+                        .unwrap()
+                        .success());
+                    assert!(local_git()
+                        .arg("-C")
+                        .arg(&repo)
+                        .args(["commit", "-qm", "worker stage commit"])
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+                let _ = tx.send(Ok(ExecutionResult {
+                    stop_reason: "end_turn".to_string(),
+                    text: "stage ok".to_string(),
+                    cleanup_complete: true,
+                    session_id: None,
+                    custody_receipt: None,
+                }));
+            });
+            Execution {
+                cancel: Rc::new(|| Box::pin(async {})),
+                result: rx,
+            }
+        }
+    }
+
+    impl AgentDirectory for PipelineStageDirectory {
+        fn list(
+            &self,
+        ) -> futures_util::future::LocalBoxFuture<
+            '_,
+            crate::error::Result<Vec<AgentExecutionSummary>>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn get(&self, agent_id: &str) -> Option<Rc<dyn AgentExecutor>> {
+            match agent_id {
+                "virtual-agent:binding/worker.default" => Some(Rc::new(StageRoleExecutor {
+                    role: agent_id.to_string(),
+                    calls: self.worker_calls.clone(),
+                    readonly: false,
+                    fail_once: None,
+                })),
+                "virtual-agent:binding/verifier.default" => Some(Rc::new(StageRoleExecutor {
+                    role: agent_id.to_string(),
+                    calls: self.verifier_calls.clone(),
+                    readonly: true,
+                    fail_once: Some(self.fail_verifier_once.clone()),
+                })),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn durable_mailbox_store_and_mcp_stdio_scanner_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, policy_kp, policy_trust) = keypair_and_trust(0x21, "policy.root:2026");
+        let store = MailboxStore::open(dir.path()).unwrap();
+        let now = now_epoch_ms();
+
+        // 1. Signed meshrix.policy.v2 + meshrix.dispatch.v2 ingestion.
+        let policy_core = json!({
+            "policyId": "pol_track_a_01",
+            "organizationId": "org_0000000001",
+            "pipelineId": "pipe_track_a_01",
+            "issuedAt": now - 5_000,
+            "expiresAt": now + 600_000,
+            "repositoryScope": {
+                "allowedRepositories": ["meshrix/sample-repo"],
+                "allowedRefPatterns": ["refs/heads/cand/*"],
+                "protectedRefs": ["refs/heads/main", "refs/heads/release/*"]
+            },
+            "sandboxPosture": {
+                "osIsolation": "required",
+                "stripCredentials": true,
+                "verifyRegistrySeal": true,
+                "gitEnvironmentScrub": true
+            },
+            "stages": [
+                {
+                    "stageSeq": 1,
+                    "stageId": "worker",
+                    "kind": "worker",
+                    "roleBinding": "virtual-agent:binding/worker.default",
+                    "sandboxMode": "isolated-no-push",
+                    "networkAccess": "restricted",
+                    "allowGitPush": false
+                }
+            ]
+        });
+        let signed_policy = sign_mldsa87_envelope(
+            ENDPOINT_POLICY_SIGNING_DOMAIN,
+            policy_core.as_object().unwrap().clone(),
+            "policy.root:2026",
+            &policy_kp,
+        )
+        .unwrap();
+        let policy_digest = compute_endpoint_policy_digest(&signed_policy).unwrap();
+
+        let rec_pol = store
+            .ingest_raw(
+                None,
+                &signed_policy,
+                std::slice::from_ref(&policy_trust),
+                None,
+                Some(now),
+            )
+            .unwrap();
+        assert_eq!(rec_pol.kind, MailboxItemKind::Policy);
+        assert_eq!(
+            rec_pol.metadata.policy_digest.as_deref(),
+            Some(policy_digest.as_str())
+        );
+
+        let dispatch_core = json!({
+            "dispatchId": "disp_track_a_01",
+            "taskId": "task_track_a_01",
+            "pipelineId": "pipe_track_a_01",
+            "policyId": "pol_track_a_01",
+            "policyDigest": policy_digest,
+            "organizationId": "org_0000000001",
+            "endpointId": "end_0000000001",
+            "repository": "meshrix/sample-repo",
+            "baseSha": "a".repeat(40),
+            "targetCandidateRef": "refs/heads/cand/task_track_a_01",
+            "issuedAt": now - 1_000,
+            "expiresAt": now + 600_000,
+        });
+        let signed_dispatch = sign_mldsa87_envelope(
+            ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+            dispatch_core.as_object().unwrap().clone(),
+            "policy.root:2026",
+            &policy_kp,
+        )
+        .unwrap();
+        let rec_disp = store
+            .ingest_raw(None, &signed_dispatch, &[policy_trust], None, Some(now))
+            .unwrap();
+        assert_eq!(rec_disp.kind, MailboxItemKind::Dispatch);
+
+        // 2. Verdict (<= 64 KiB) & gzip+base64 unified text patch (<= 128 KiB).
+        let verdict_payload = json!({
+            "kind": "verdict",
+            "workflowId": "wf_review_01",
+            "stepId": "step_review_01",
+            "baseSha": "a".repeat(40),
+            "headSha": "b".repeat(40),
+            "verdict": "rework",
+            "summary": "Found one edge case in parser.",
+            "findings": [{
+                "code": "edge_case",
+                "severity": "blocking",
+                "message": "Handle empty slice cleanly.",
+                "file": "src/lib.rs",
+                "line": 12
+            }],
+            "submittedAt": now
+        });
+        let rec_verdict = store
+            .ingest_raw(Some("verdict.item.01"), &verdict_payload, &[], None, None)
+            .unwrap();
+        assert_eq!(rec_verdict.kind, MailboxItemKind::Verdict);
+
+        let unified_diff = "\
+diff --git a/feature.txt b/feature.txt
+index 8baef1b..c20f91a 100644
+--- a/feature.txt
++++ b/feature.txt
+@@ -1 +1 @@
+-worker stage output v1
++worker stage output v2 patched
+";
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        use std::io::Write as _;
+        gz.write_all(unified_diff.as_bytes()).unwrap();
+        let gz_b64 = b64_std_encode(&gz.finish().unwrap());
+        let patch_payload = json!({
+            "kind": "patch",
+            "workflowId": "wf_review_01",
+            "stepId": "step_patch_01",
+            "baseSha": "a".repeat(40),
+            "encoding": "gzip+base64",
+            "patch": gz_b64,
+            "summary": "Fix edge case",
+            "submittedAt": now
+        });
+        let rec_patch = store
+            .ingest_raw(Some("patch.item.01"), &patch_payload, &[], None, None)
+            .unwrap();
+        assert_eq!(rec_patch.kind, MailboxItemKind::Patch);
+        assert_eq!(rec_patch.metadata.touched_paths, vec!["feature.txt"]);
+        assert_eq!(rec_patch.decoded_patch_text.as_deref(), Some(unified_diff));
+
+        // Reject binary patch and path traversal patch at ingestion!
+        let bad_patch = json!({
+            "kind": "patch",
+            "workflowId": "wf_review_01",
+            "stepId": "step_bad_01",
+            "baseSha": "a".repeat(40),
+            "encoding": "utf8",
+            "patch": "diff --git a/../escape.txt b/../escape.txt\n--- a/../escape.txt\n+++ b/../escape.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            "submittedAt": now
+        });
+        assert!(store.ingest_raw(None, &bad_patch, &[], None, None).is_err());
+
+        // 3. Drive stdio MCP + JSON-RPC scanner over both NDJSON and Content-Length framing!
+        let ndjson_requests = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mailbox_list", "arguments": {"state": "pending"}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mailbox_claim", "arguments": {"itemId": "patch.item.01", "claimant": "mcp-scanner", "leaseMs": 30000}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "mailbox.read", "params": {"itemId": "patch.item.01"}}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "mailbox_ack", "arguments": {"itemId": "patch.item.01", "claimant": "mcp-scanner", "note": "inspected"}}}),
+        ];
+        let mut input_bytes = Vec::new();
+        for (idx, req) in ndjson_requests.iter().enumerate() {
+            let raw = serde_json::to_vec(req).unwrap();
+            if idx == 4 {
+                // Exercise Content-Length framing mid-stream!
+                input_bytes
+                    .extend_from_slice(format!("Content-Length: {}\r\n\r\n", raw.len()).as_bytes());
+                input_bytes.extend_from_slice(&raw);
+            } else {
+                input_bytes.extend_from_slice(&raw);
+                input_bytes.push(b'\n');
+            }
+        }
+        let mut output_bytes = Vec::new();
+        serve_mailbox_stdio(dir.path(), Cursor::new(input_bytes), &mut output_bytes).unwrap();
+        let out_str = String::from_utf8(output_bytes).unwrap();
+        assert!(out_str.contains("\"meshrix-entry-mailbox\""));
+        assert!(out_str.contains("\"mailbox_apply_patch\""));
+        assert!(out_str.contains("Content-Length:"));
+        assert_eq!(
+            store.read("patch.item.01").unwrap().unwrap().state,
+            MailboxItemState::Acked
+        );
+        assert_eq!(
+            store
+                .list(&MailboxListFilter {
+                    state: Some(MailboxItemState::Pending),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_v2_four_stage_pipeline_reconcile_seal_check_and_patch_reaudit() {
+        let dir = tempfile::tempdir().unwrap();
+        let va_home = dir.path().join("va-isolated-home");
+        seed_virtual_agent_store(&va_home);
+
+        let (origin_bare, worktree, base_sha) = setup_git_origin_and_worktree(dir.path());
+        let (_, policy_kp, policy_trust) = keypair_and_trust(0x31, "policy.signer:01");
+        let (audit_seed, _, audit_trust) = keypair_and_trust(0x32, "privacy.auditor:01");
+        let (appr_seed, appr_kp, appr_trust) = keypair_and_trust(0x33, "approval.authority:01");
+
+        let counter_file = dir.path().join("gate-invocations.log");
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        let helper_cmd = "/bin/sh".to_string();
+        let helper_args = vec![
+            "-c".to_string(),
+            r#"out=$(mktemp); trap 'rm -f "$out"' EXIT; MESHRIX_TEST_GATE_OUT_FILE="$out" "$1" managed::tests::mailbox_and_pipeline_v2_tests::pipeline_gate_child_helper --exact --ignored --nocapture >/dev/null && cat "$out""#
+                .to_string(),
+            "gate-wrapper".to_string(),
+            exe,
+        ];
+
+        let mut config = config_at(dir.path(), "http://127.0.0.1:9");
+        config.virtual_agent_home = Some(va_home.display().to_string());
+        config.security.trusted_keys = vec![policy_trust];
+        config.privacy_gate = PrivacyGateSettings {
+            enabled: true,
+            command: Some(helper_cmd.clone()),
+            args: helper_args.clone(),
+            env: BTreeMap::from([
+                (
+                    "MESHRIX_TEST_GATE_MODE".to_string(),
+                    "privacy_pass".to_string(),
+                ),
+                (
+                    "MESHRIX_TEST_GATE_SEED_HEX".to_string(),
+                    hex::encode(audit_seed),
+                ),
+                (
+                    "MESHRIX_TEST_GATE_KEY_ID".to_string(),
+                    "privacy.auditor:01".to_string(),
+                ),
+                (
+                    "MESHRIX_TEST_GATE_COUNTER".to_string(),
+                    counter_file.display().to_string(),
+                ),
+            ]),
+            signing_domain: DEFAULT_AUDIT_RECEIPT_SIGNING_DOMAIN.to_string(),
+            trusted_keys: vec![audit_trust],
+            timeout_secs: Some(15),
+        };
+        config.approval_gate = ApprovalGateSettings {
+            enabled: true,
+            command: Some(helper_cmd),
+            args: helper_args,
+            env: BTreeMap::from([
+                (
+                    "MESHRIX_TEST_GATE_MODE".to_string(),
+                    "approval_approve".to_string(),
+                ),
+                (
+                    "MESHRIX_TEST_GATE_SEED_HEX".to_string(),
+                    hex::encode(appr_seed),
+                ),
+                (
+                    "MESHRIX_TEST_GATE_KEY_ID".to_string(),
+                    "approval.authority:01".to_string(),
+                ),
+                (
+                    "MESHRIX_TEST_GATE_COUNTER".to_string(),
+                    counter_file.display().to_string(),
+                ),
+            ]),
+            signing_domain: DEFAULT_APPROVAL_SIGNING_DOMAIN.to_string(),
+            trusted_keys: vec![appr_trust],
+            timeout_secs: Some(15),
+        };
+
+        let now = now_epoch_ms();
+        let policy_core = json!({
+            "policyId": "pol_e2e_01",
+            "organizationId": "org_0000000001",
+            "pipelineId": "pipe_e2e_01",
+            "issuedAt": now - 5_000,
+            "expiresAt": now + 600_000,
+            "repositoryScope": {
+                "allowedRepositories": ["meshrix/sample-repo"],
+                "allowedRefPatterns": ["refs/heads/cand/*"],
+                "protectedRefs": ["refs/heads/main", "refs/heads/nightly", "refs/heads/release/*"]
+            },
+            "sandboxPosture": {
+                "osIsolation": "preferred",
+                "stripCredentials": true,
+                "verifyRegistrySeal": true,
+                "gitEnvironmentScrub": true
+            },
+            "stages": [
+                {
+                    "stageSeq": 1,
+                    "stageId": "worker",
+                    "kind": "worker",
+                    "roleBinding": "virtual-agent:binding/worker.default",
+                    "sandboxMode": "isolated-no-push",
+                    "networkAccess": "restricted",
+                    "allowGitPush": false
+                },
+                {
+                    "stageSeq": 2,
+                    "stageId": "verifier",
+                    "kind": "verifier",
+                    "roleBinding": "virtual-agent:binding/verifier.default",
+                    "sandboxMode": "readonly",
+                    "networkAccess": "none",
+                    "allowGitPush": false
+                },
+                {
+                    "stageSeq": 3,
+                    "stageId": "privacy-gate",
+                    "kind": "privacy-gate",
+                    "sandboxMode": "gate-isolated",
+                    "networkAccess": "none",
+                    "allowGitPush": false,
+                    "requiresAuditReceipt": true
+                },
+                {
+                    "stageSeq": 4,
+                    "stageId": "approval-publish",
+                    "kind": "approval-publish",
+                    "sandboxMode": "publish-bridge",
+                    "networkAccess": "candidate-push-only",
+                    "allowGitPush": true,
+                    "requiresAuditReceipt": true
+                }
+            ]
+        });
+        let signed_policy = sign_mldsa87_envelope(
+            ENDPOINT_POLICY_SIGNING_DOMAIN,
+            policy_core.as_object().unwrap().clone(),
+            "policy.signer:01",
+            &policy_kp,
+        )
+        .unwrap();
+        let policy_digest = compute_endpoint_policy_digest(&signed_policy).unwrap();
+
+        let dispatch_core = json!({
+            "dispatchId": "disp_e2e_01",
+            "taskId": "task_e2e_01",
+            "pipelineId": "pipe_e2e_01",
+            "policyId": "pol_e2e_01",
+            "policyDigest": policy_digest,
+            "organizationId": "org_0000000001",
+            "endpointId": "end_0000000001",
+            "repository": "meshrix/sample-repo",
+            "baseSha": base_sha,
+            "targetCandidateRef": "refs/heads/cand/task_e2e_01",
+            "parameters": { "prompt": "Implement feature.txt cleanly." },
+            "issuedAt": now - 1_000,
+            "expiresAt": now + 600_000,
+        });
+        let signed_dispatch = sign_mldsa87_envelope(
+            ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+            dispatch_core.as_object().unwrap().clone(),
+            "policy.signer:01",
+            &policy_kp,
+        )
+        .unwrap();
+
+        let mailbox = MailboxStore::open(dir.path()).unwrap();
+        let worker_calls = Arc::new(AtomicUsize::new(0));
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        let fail_verifier_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let agents: Rc<dyn AgentDirectory> = Rc::new(PipelineStageDirectory {
+            worker_calls: worker_calls.clone(),
+            verifier_calls: verifier_calls.clone(),
+            fail_verifier_once,
+        });
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                // Step A: Tamper with Virtual-Agent registry.json -> MUST fail closed with
+                // `virtual_agent_seal_mismatch` before running any stage!
+                let reg_path = va_home.join("registry.json");
+                let original_reg = std::fs::read(&reg_path).unwrap();
+                std::fs::write(
+                    &reg_path,
+                    b"{\"agents\":{},\"profiles\":{},\"bindings\":{}}\n",
+                )
+                .unwrap();
+                let seal_err = execute_or_resume_pipeline(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &config,
+                    agents: &agents,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_00000001",
+                    lease_seq: 1,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(seal_err.code, "virtual_agent_seal_mismatch");
+                assert_eq!(worker_calls.load(Ordering::SeqCst), 0);
+                // Virtual-Agent's rollback automatically restored `registry.json` from `registry.sealed.json`!
+                assert_eq!(std::fs::read(&reg_path).unwrap(), original_reg);
+
+                // Step B: Run 1 — Stage 1 (`worker`) succeeds and checkpoints, Stage 2 (`verifier`)
+                // hits a simulated disconnect!
+                let run1_err = execute_or_resume_pipeline(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &config,
+                    agents: &agents,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_00000001",
+                    lease_seq: 1,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(run1_err.code, "synthetic_disconnect");
+                assert_eq!(worker_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(verifier_calls.load(Ordering::SeqCst), 1);
+
+                let mid_ledger = load_pipeline_ledger(dir.path(), "task_e2e_01")
+                    .unwrap()
+                    .unwrap();
+                let reconcile_req = mid_ledger.to_reconcile_request().unwrap();
+                assert_eq!(reconcile_req.latest_stage_seq, 2);
+                assert_eq!(reconcile_req.checkpoints.len(), 2);
+
+                // Step C: Resume under renewed lease (`lease_seq: 2`) -> Stage 1 (`worker`) is NOT
+                // re-executed (`worker_calls` stays 1!), Stages 2, 3, and 4 complete and push
+                // `refs/heads/cand/task_e2e_01` to `origin.git`!
+                let completed_ledger = execute_or_resume_pipeline(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &config,
+                    agents: &agents,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_00000002",
+                    lease_seq: 2,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                })
+                .await
+                .unwrap();
+                assert_eq!(completed_ledger.state, PipelineRunState::Succeeded);
+                assert_eq!(worker_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(verifier_calls.load(Ordering::SeqCst), 2);
+                let first_cand_sha = completed_ledger.published_head_sha.clone().unwrap();
+
+                let remote_ref_out = local_git()
+                    .arg("-C")
+                    .arg(&origin_bare)
+                    .args(["rev-parse", "refs/heads/cand/task_e2e_01"])
+                    .output()
+                    .unwrap();
+                assert!(remote_ref_out.status.success());
+                assert_eq!(
+                    String::from_utf8_lossy(&remote_ref_out.stdout).trim(),
+                    first_cand_sha
+                );
+
+                // Step D: Ingest an inbound Mailbox unified text patch (<= 128 KiB) on top of
+                // `first_cand_sha`, apply it in the isolated worktree, verify prior audit receipt
+                // is invalidated, and verify `privacy-gate` MUST re-run before pushing the updated
+                // fast-forward candidate commit!
+                let patch_diff = "\
+diff --git a/feature.txt b/feature.txt
+--- a/feature.txt
++++ b/feature.txt
+@@ -1 +1,2 @@
+ worker stage output v1
++reviewed patch delta v2
+";
+                let patch_rec = mailbox
+                    .ingest_raw(
+                        Some("patch.cand.02"),
+                        &json!({
+                            "kind": "patch",
+                            "workflowId": "wf_e2e_01",
+                            "stepId": "step_patch_02",
+                            "baseSha": first_cand_sha,
+                            "encoding": "utf8",
+                            "patch": patch_diff,
+                            "summary": "Add reviewed delta line",
+                            "submittedAt": now_epoch_ms()
+                        }),
+                        &[],
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let patched_snap = apply_mailbox_patch_in_worktree(
+                    dir.path(),
+                    &mailbox,
+                    &patch_rec.item_id,
+                    &worktree,
+                    Some("task_e2e_01"),
+                )
+                .unwrap();
+                assert_ne!(patched_snap.head_sha, first_cand_sha);
+
+                let post_patch_ledger = load_pipeline_ledger(dir.path(), "task_e2e_01")
+                    .unwrap()
+                    .unwrap();
+                assert!(post_patch_ledger.latest_audit_receipt_digest.is_none());
+                assert!(post_patch_ledger.audited_head_sha.is_none());
+
+                // If `privacy-gate` is disabled, `approval-publish` cannot proceed because the
+                // patched commit has no passing audit receipt (and `privacy-gate` itself fails closed)!
+                let mut config_no_privacy = config.clone();
+                config_no_privacy.privacy_gate.enabled = false;
+                let blocked_err = execute_or_resume_pipeline(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &config_no_privacy,
+                    agents: &agents,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_00000003",
+                    lease_seq: 3,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(blocked_err.code, "privacy_gate_disabled");
+
+                // Also test delivering the signed `approvalConclusion` envelope via Mailbox
+                // (without invoking `approval_gate.command`) while `privacy-gate` re-runs!
+                let mut config_mailbox_approval = config.clone();
+                config_mailbox_approval.approval_gate.command = None;
+                let mailbox_approval = sign_mldsa87_envelope(
+                    DEFAULT_APPROVAL_SIGNING_DOMAIN,
+                    json!({
+                        "approvalId": "appr_mailbox_02",
+                        "decision": "approved",
+                        "force": false,
+                        "taskId": "task_e2e_01",
+                        "pipelineId": "pipe_e2e_01",
+                        "headSha": patched_snap.head_sha,
+                        "targetRef": "refs/heads/cand/task_e2e_01",
+                        "issuedAt": now_epoch_ms(),
+                        "expiresAt": now_epoch_ms() + 600_000,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    "approval.authority:01",
+                    &appr_kp,
+                )
+                .unwrap();
+                mailbox
+                    .ingest_raw(
+                        None,
+                        &mailbox_approval,
+                        &[],
+                        Some(&config_mailbox_approval.approval_gate),
+                        Some(now_epoch_ms()),
+                    )
+                    .unwrap();
+
+                let final_ledger = execute_or_resume_pipeline(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &config_mailbox_approval,
+                    agents: &agents,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_00000004",
+                    lease_seq: 4,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                })
+                .await
+                .unwrap();
+                assert_eq!(final_ledger.state, PipelineRunState::Succeeded);
+                assert_eq!(worker_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    final_ledger.published_head_sha.as_deref(),
+                    Some(patched_snap.head_sha.as_str())
+                );
+
+                // Confirm `origin.git` fast-forwarded `refs/heads/cand/task_e2e_01` and
+                // NEVER touched `refs/heads/main`!
+                let remote_cand = local_git()
+                    .arg("-C")
+                    .arg(&origin_bare)
+                    .args(["rev-parse", "refs/heads/cand/task_e2e_01"])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&remote_cand.stdout).trim(),
+                    patched_snap.head_sha
+                );
+                let remote_main = local_git()
+                    .arg("-C")
+                    .arg(&origin_bare)
+                    .args(["rev-parse", "refs/heads/main"])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&remote_main.stdout).trim(),
+                    base_sha
+                );
+            })
+            .await;
+    }
 }

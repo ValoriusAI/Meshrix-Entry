@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.95"
@@ -15,9 +15,11 @@ rust-version = "1.95"
 [workspace.dependencies]
 meshrix-entry-core = { path = "crates/entry-core" }
 # Keep the public API surface and clean-consumer lockfile reproducible.
-a4aa = "=0.2.0"
-awp = { package = "agents-with-profiles", version = "=0.1.0" }
-a4aa-dialects = "=0.2.0"
+a4aa = "=0.6.0"
+a4aa-dialects = "=0.6.0"
+agents-with-profiles = { version = "=0.3.0", default-features = false, features = ["dialects", "presets"] }
+virtual-agent = "=0.2.0"
+ahe = "=0.2.0"
 
 async-trait = "0.1"
 
@@ -28,17 +30,20 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Crypto — pure Rust, no OpenSSL anywhere (cross-compile friendliness).
-ed25519-dalek = "2.2"
+# Crypto — pure safe Rust, NIST Security Category 5 post-quantum primitives, no OpenSSL anywhere.
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "0.3.2", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
 aes-gcm = "0.10"
 rand = "0.9"
 base64 = "0.22"
+flate2 = "1.0"
+zeroize = { version = "1", features = ["derive"] }
 
 # Transport — blocking HTTPS via ureq (rustls inside the dependency) with
 # native certificate roots plus an optional private CA.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 ureq = { version = "3", default-features = false, features = ["json", "rustls", "socks-proxy"] }

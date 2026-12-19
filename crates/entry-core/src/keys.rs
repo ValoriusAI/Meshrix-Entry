@@ -1,51 +1,117 @@
-//! Ed25519 keypair/signing primitives — port of `apps/entry/src/keys.ts`.
-//! The private key shape kept in custody is the JWK `{kty:OKP,crv:Ed25519,d,x}`
-//! where `d` is the raw 32-byte seed (identical to Node's `exportKey("jwk")`).
+//! Post-quantum NIST Security Category 5 keypair, signature, and KEM primitives:
+//! - Digital signatures: FIPS 204 `ML-DSA-87` (`MlDsa87`, pure mode `ctx = b""`,
+//!   raw 2,592-byte public key / 3,456 standard Base64 chars, raw 4,627-byte
+//!   signature / 6,172 standard Base64 chars).
+//! - Key encapsulation: FIPS 203 `ML-KEM-1024` (`MlKem1024`, raw 1,568-byte
+//!   encapsulation key and 1,568-byte ciphertext).
+//! - KDF & digests: `HKDF-SHA-512` (plus `HKDF-SHA-256` for existing encrypted
+//!   local file-custody compatibility) and `SHA-256` / `SHA-512`.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
-
+use ml_dsa::{
+    EncodedVerifyingKey, KeyExport as _, Keypair as _, MlDsa87, Signature as MlDsaSignature,
+    SignatureEncoding as _, Signer as _, SigningKey as MlDsaSigningKey,
+    VerifyingKey as MlDsaVerifyingKey,
+};
+use ml_kem::{
+    ml_kem_1024::Ciphertext as MlKem1024Ciphertext, Decapsulate as _, EncapsulationKey1024,
+    Key as MlKemKey, MlKem1024, Seed as MlKemSeed, B32,
+};
 use rand::Rng;
-use sha2::Sha256;
+use sha2::{Digest, Sha256, Sha512};
+use zeroize::Zeroize;
 
-use crate::b64::b64u_encode;
+use crate::b64::{b64_std_encode, b64u_encode};
 use crate::error::{entry_error, Result};
 
 pub const ENTRY_KDF_SALT: &[u8] = b"meshrix/entry/recovery-root/v1";
+pub const ENTRY_PQ_KDF_SALT: &[u8] = b"meshrix/entry/pq-kdf-root/v2";
 
-/// DER prefix of an Ed25519 SubjectPublicKeyInfo (`300a`+ the RFC 8410
-/// `id-Ed25519` algorithm OID).
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+pub const ML_DSA_87_PUBLIC_KEY_BYTES: usize = 2_592;
+pub const ML_DSA_87_PUBLIC_KEY_BASE64_CHARS: usize = 3_456;
+pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4_627;
+pub const ML_DSA_87_SIGNATURE_BASE64_CHARS: usize = 6_172;
+pub const ML_DSA_87_SEED_BYTES: usize = 32;
+pub const ML_DSA_87_MAX_MESSAGE_BYTES: usize = 262_144;
+
+pub const ML_DSA_87_SPKI_DER_BYTES: usize = 2_614;
+pub const ML_DSA_87_PKCS8_SEED_DER_BYTES: usize = 54;
+
+/// ASN.1 NIST FIPS 204 `id-ml-dsa-87` SubjectPublicKeyInfo DER header (22 bytes)
+/// preceding the 2,592-byte raw verifying key.
+pub const ML_DSA_87_SPKI_PREFIX: [u8; 22] = [
+    0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
 ];
 
-/// PKCS#8 DER prefix for an Ed25519 private key (`OneAsymmetricKey` with the
-/// RFC 8410 `id-Ed25519` algorithm id); Node's
-/// `export({format:"der",type:"pkcs8"})` produces exactly `prefix || seed`
-/// = 48 bytes.
-const ED25519_PKCS8_PREFIX: [u8; 16] = [
-    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+/// ASN.1 NIST FIPS 204 `id-ml-dsa-87` PKCS#8 v1 seed-form DER header (22 bytes)
+/// preceding a 32-byte private seed.
+pub const ML_DSA_87_PKCS8_SEED_PREFIX: [u8; 22] = [
+    0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+    0x03, 0x13, 0x04, 0x22, 0x80, 0x20,
 ];
 
-/// A device/Ed25519 keypair. The custodied secret is the 48-byte PKCS#8 DER
-/// (`to_pkcs8_der`), byte-identical to what the TypeScript client stores.
-#[derive(Debug, Clone)]
-pub struct Ed25519Keypair {
-    pub signing_key: SigningKey,
+pub const ML_KEM_1024_PUBLIC_KEY_BYTES: usize = 1_568;
+pub const ML_KEM_1024_CIPHERTEXT_BYTES: usize = 1_568;
+pub const ML_KEM_1024_SEED_BYTES: usize = 64;
+pub const ML_KEM_1024_SHARED_SECRET_BYTES: usize = 32;
+
+/// Constant-time byte slice equality check.
+#[must_use]
+pub fn constant_time_bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
-impl Ed25519Keypair {
-    pub fn public_key_raw(&self) -> [u8; 32] {
-        self.signing_key.verifying_key().to_bytes()
+/// Device `ML-DSA-87` keypair backed by a zeroized 32-byte FIPS 204 seed.
+#[derive(Clone)]
+pub struct MlDsa87Keypair {
+    seed: [u8; ML_DSA_87_SEED_BYTES],
+    signing_key: MlDsaSigningKey<MlDsa87>,
+}
+
+impl Drop for MlDsa87Keypair {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl std::fmt::Debug for MlDsa87Keypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsa87Keypair")
+            .field("public_key_bytes", &ML_DSA_87_PUBLIC_KEY_BYTES)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlDsa87Keypair {
+    pub fn signing_key(&self) -> &MlDsaSigningKey<MlDsa87> {
+        &self.signing_key
     }
 
-    /// Raw 32-byte public key as base64url (Node `publicKeyToBase64` result).
-    pub fn public_key_b64u(&self) -> String {
-        b64u_encode(&self.public_key_raw())
+    pub fn public_key_raw(&self) -> Vec<u8> {
+        self.signing_key.verifying_key().to_bytes().to_vec()
     }
 
-    pub fn sign(&self, data: &[u8]) -> Vec<u8> {
-        self.signing_key.sign(data).to_bytes().to_vec()
+    /// Raw 2,592-byte public key encoded as 3,456-char canonical standard Base64.
+    pub fn public_key_b64(&self) -> String {
+        b64_std_encode(&self.public_key_raw())
+    }
+
+    /// PKCS#8 seed-form DER (54 bytes) suitable for OS or encrypted-file custody.
+    pub fn to_pkcs8_der(&self) -> Vec<u8> {
+        mldsa87_pkcs8_seed_der(&self.seed)
+    }
+
+    /// Deterministic FIPS 204 pure-mode (`ctx = b""`) signature (4,627 bytes).
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        sign_mldsa87(&self.signing_key, message)
     }
 }
 
@@ -55,107 +121,257 @@ pub fn random_bytes(len: usize) -> Vec<u8> {
     buf
 }
 
-pub fn generate_ed25519_keypair() -> Ed25519Keypair {
-    let mut seed = [0u8; 32];
+pub fn generate_mldsa87_keypair() -> MlDsa87Keypair {
+    let mut seed = [0u8; ML_DSA_87_SEED_BYTES];
     rand::rng().fill(&mut seed);
-    ed25519_keypair_from_seed(&seed).expect("fresh 32-byte seed is always valid")
+    let kp = mldsa87_keypair_from_seed(&seed).expect("32-byte ML-DSA-87 seed is always valid");
+    seed.zeroize();
+    kp
 }
 
-/// Rebuild a keypair from a raw 32-byte seed — mirrors `ed25519KeypairFromSeed`.
-pub fn ed25519_keypair_from_seed(seed: &[u8; 32]) -> Result<Ed25519Keypair> {
-    Ok(Ed25519Keypair {
-        signing_key: SigningKey::from_bytes(seed),
+pub fn mldsa87_keypair_from_seed(seed: &[u8; ML_DSA_87_SEED_BYTES]) -> Result<MlDsa87Keypair> {
+    let signing_key = MlDsaSigningKey::<MlDsa87>::from_seed(&(*seed).into());
+    Ok(MlDsa87Keypair {
+        seed: *seed,
+        signing_key,
     })
 }
 
-/// Node-compatible PKCS#8 DER (48 bytes) — the exact bytes kept in custody.
-pub fn ed25519_pkcs8_der(signing_key: &SigningKey) -> Vec<u8> {
-    let mut der = Vec::with_capacity(48);
-    der.extend_from_slice(&ED25519_PKCS8_PREFIX);
-    der.extend_from_slice(&signing_key.to_bytes());
+pub fn mldsa87_pkcs8_seed_der(seed: &[u8; ML_DSA_87_SEED_BYTES]) -> Vec<u8> {
+    let mut der = Vec::with_capacity(ML_DSA_87_PKCS8_SEED_DER_BYTES);
+    der.extend_from_slice(&ML_DSA_87_PKCS8_SEED_PREFIX);
+    der.extend_from_slice(seed);
     der
 }
 
-/// Rebuild from the custodied PKCS#8 DER (accepts the 48-byte Node shape or a
-/// bare 32-byte seed for forward compatibility).
-pub fn ed25519_keypair_from_pkcs8(der: &[u8]) -> Result<Ed25519Keypair> {
+/// Rebuild an `ML-DSA-87` keypair from 54-byte PKCS#8 seed-form DER or a raw 32-byte seed.
+pub fn mldsa87_keypair_from_pkcs8(der: &[u8]) -> Result<MlDsa87Keypair> {
     let invalid = || {
         entry_error(
             "custody_payload_invalid",
-            "Custodied key is not PKCS#8 Ed25519.",
+            "Custodied key is not valid PKCS#8 ML-DSA-87 seed material.",
         )
     };
-    let seed: [u8; 32] = if der.len() == 48 && der[..16] == ED25519_PKCS8_PREFIX {
-        der[16..].try_into().map_err(|_| invalid())?
-    } else if der.len() == 32 {
+    let mut seed: [u8; ML_DSA_87_SEED_BYTES] = if der.len() == ML_DSA_87_PKCS8_SEED_DER_BYTES
+        && constant_time_bytes_eq(
+            &der[..ML_DSA_87_PKCS8_SEED_PREFIX.len()],
+            &ML_DSA_87_PKCS8_SEED_PREFIX,
+        ) {
+        der[ML_DSA_87_PKCS8_SEED_PREFIX.len()..]
+            .try_into()
+            .map_err(|_| invalid())?
+    } else if der.len() == ML_DSA_87_SEED_BYTES {
         der.try_into().map_err(|_| invalid())?
     } else {
         return Err(invalid());
     };
-    ed25519_keypair_from_seed(&seed)
+    let res = mldsa87_keypair_from_seed(&seed);
+    seed.zeroize();
+    res
 }
 
-/// Raw public key → SPKI DER (44 bytes, prefix + key).
-pub fn raw_public_key_to_spki_der(public: &[u8; 32]) -> Vec<u8> {
-    let mut der = Vec::with_capacity(44);
-    der.extend_from_slice(&ED25519_SPKI_PREFIX);
+/// Wrap a raw 2,592-byte `ML-DSA-87` public key into 2,614-byte SubjectPublicKeyInfo DER.
+pub fn raw_public_key_to_spki_der(public: &[u8]) -> Result<Vec<u8>> {
+    if public.len() != ML_DSA_87_PUBLIC_KEY_BYTES {
+        return Err(entry_error(
+            "mldsa87_public_key_length_invalid",
+            "Expected a raw 2,592-byte ML-DSA-87 public key.",
+        ));
+    }
+    let mut der = Vec::with_capacity(ML_DSA_87_SPKI_DER_BYTES);
+    der.extend_from_slice(&ML_DSA_87_SPKI_PREFIX);
     der.extend_from_slice(public);
-    der
+    Ok(der)
 }
 
-/// `spkiSha256Fingerprint` — `fp.` + base64url(sha256(SPKI DER of raw key)).
-pub fn spki_sha256_fingerprint_raw(public: &[u8; 32]) -> String {
-    use sha2::Digest;
-    let spki = raw_public_key_to_spki_der(public);
-    let digest = Sha256::digest(&spki);
-    format!("fp.{}", b64u_encode(&digest))
+/// Strip the 22-byte ASN.1 SPKI DER header from a 2,614-byte `ML-DSA-87` SPKI public key.
+pub fn extract_raw_public_key_from_spki_der(spki_der: &[u8]) -> Result<Vec<u8>> {
+    if spki_der.len() != ML_DSA_87_SPKI_DER_BYTES
+        || !constant_time_bytes_eq(
+            &spki_der[..ML_DSA_87_SPKI_PREFIX.len()],
+            &ML_DSA_87_SPKI_PREFIX,
+        )
+    {
+        return Err(entry_error(
+            "mldsa87_spki_invalid",
+            "Expected a 2,614-byte ML-DSA-87 SubjectPublicKeyInfo DER payload.",
+        ));
+    }
+    Ok(spki_der[ML_DSA_87_SPKI_PREFIX.len()..].to_vec())
 }
 
-/// Same fingerprint when the input is already SPKI DER.
+/// `fp.` + base64url(sha256(SPKI DER of raw ML-DSA-87 public key)).
+pub fn spki_sha256_fingerprint_raw(public: &[u8]) -> Result<String> {
+    let spki = raw_public_key_to_spki_der(public)?;
+    Ok(spki_sha256_fingerprint_der(&spki))
+}
+
 pub fn spki_sha256_fingerprint_der(spki_der: &[u8]) -> String {
-    use sha2::Digest;
     let digest = Sha256::digest(spki_der);
     format!("fp.{}", b64u_encode(&digest))
 }
 
-/// HKDF-SHA256: salt = ENTRY_KDF_SALT, ikm = key, info = label.
-/// Mirrors `hkdfLabel` exactly (Node `hkdf("sha256", key, salt, label, len)`).
+pub fn sign_mldsa87(signing_key: &MlDsaSigningKey<MlDsa87>, data: &[u8]) -> Vec<u8> {
+    let sig: MlDsaSignature<MlDsa87> = signing_key.sign(data);
+    sig.to_bytes().to_vec()
+}
+
+/// Verify a raw 2,592-byte `ML-DSA-87` public key and raw 4,627-byte signature
+/// over `data` in FIPS 204 pure mode (`ctx = b""`).
+#[must_use]
+pub fn verify_mldsa87_bool(public: &[u8], data: &[u8], signature: &[u8]) -> bool {
+    if public.len() != ML_DSA_87_PUBLIC_KEY_BYTES
+        || signature.len() != ML_DSA_87_SIGNATURE_BYTES
+        || data.len() > ML_DSA_87_MAX_MESSAGE_BYTES
+    {
+        return false;
+    }
+    let Ok(encoded_key) = EncodedVerifyingKey::<MlDsa87>::try_from(public) else {
+        return false;
+    };
+    let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&encoded_key);
+    let Ok(parsed_sig) = MlDsaSignature::<MlDsa87>::try_from(signature) else {
+        return false;
+    };
+    vk.verify_with_context(data, b"", &parsed_sig)
+}
+
+pub fn verify_mldsa87(public: &[u8], data: &[u8], signature: &[u8]) -> Result<()> {
+    if verify_mldsa87_bool(public, data, signature) {
+        Ok(())
+    } else {
+        Err(entry_error(
+            "signature_invalid",
+            "ML-DSA-87 signature verification failed.",
+        ))
+    }
+}
+
+/// `ML-KEM-1024` (FIPS 203 Category 5) keypair for post-quantum key encapsulation.
+#[derive(Clone)]
+pub struct MlKem1024Keypair {
+    seed: [u8; ML_KEM_1024_SEED_BYTES],
+    public_key: Vec<u8>,
+}
+
+impl Drop for MlKem1024Keypair {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl std::fmt::Debug for MlKem1024Keypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlKem1024Keypair")
+            .field("public_key_bytes", &self.public_key.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlKem1024Keypair {
+    pub fn public_key_raw(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    pub fn public_key_b64(&self) -> String {
+        b64_std_encode(&self.public_key)
+    }
+
+    pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<[u8; ML_KEM_1024_SHARED_SECRET_BYTES]> {
+        mlkem1024_decapsulate(&self.seed, ciphertext)
+    }
+}
+
+pub fn generate_mlkem1024_keypair() -> MlKem1024Keypair {
+    let mut seed = [0u8; ML_KEM_1024_SEED_BYTES];
+    rand::rng().fill(&mut seed);
+    let kp = mlkem1024_from_seed(&seed);
+    seed.zeroize();
+    kp
+}
+
+pub fn mlkem1024_from_seed(seed: &[u8; ML_KEM_1024_SEED_BYTES]) -> MlKem1024Keypair {
+    let (_, ek) = <MlKem1024 as ml_kem::FromSeed>::from_seed(&MlKemSeed::from(*seed));
+    MlKem1024Keypair {
+        seed: *seed,
+        public_key: ek.to_bytes().to_vec(),
+    }
+}
+
+pub fn mlkem1024_encapsulate(
+    encapsulation_key: &[u8],
+    entropy: &[u8; 32],
+) -> Result<(Vec<u8>, [u8; ML_KEM_1024_SHARED_SECRET_BYTES])> {
+    if encapsulation_key.len() != ML_KEM_1024_PUBLIC_KEY_BYTES {
+        return Err(entry_error(
+            "mlkem1024_public_key_invalid",
+            "Expected a raw 1,568-byte ML-KEM-1024 encapsulation key.",
+        ));
+    }
+    let encoded = MlKemKey::<EncapsulationKey1024>::try_from(encapsulation_key).map_err(|_| {
+        entry_error(
+            "mlkem1024_public_key_invalid",
+            "Malformed ML-KEM-1024 encapsulation key.",
+        )
+    })?;
+    let ek = EncapsulationKey1024::new(&encoded).map_err(|_| {
+        entry_error(
+            "mlkem1024_public_key_invalid",
+            "Invalid ML-KEM-1024 encapsulation key modulus.",
+        )
+    })?;
+    let (ct, shared) = ek.encapsulate_deterministic(&B32::from(*entropy));
+    Ok((ct.to_vec(), shared.into()))
+}
+
+pub fn mlkem1024_decapsulate(
+    seed: &[u8; ML_KEM_1024_SEED_BYTES],
+    ciphertext: &[u8],
+) -> Result<[u8; ML_KEM_1024_SHARED_SECRET_BYTES]> {
+    if ciphertext.len() != ML_KEM_1024_CIPHERTEXT_BYTES {
+        return Err(entry_error(
+            "mlkem1024_ciphertext_invalid",
+            "Expected a 1,568-byte ML-KEM-1024 ciphertext.",
+        ));
+    }
+    let ct = MlKem1024Ciphertext::try_from(ciphertext).map_err(|_| {
+        entry_error(
+            "mlkem1024_ciphertext_invalid",
+            "Malformed ML-KEM-1024 ciphertext.",
+        )
+    })?;
+    let (dk, _) = <MlKem1024 as ml_kem::FromSeed>::from_seed(&MlKemSeed::from(*seed));
+    Ok(dk.decapsulate(&ct).into())
+}
+
+/// HKDF-SHA-256 retained for encrypted local file-custody wrap-secret compatibility.
 pub fn hkdf_label(key: &[u8], label: &str, out_len: usize) -> Vec<u8> {
     let hk = Hkdf::<Sha256>::new(Some(ENTRY_KDF_SALT), key);
     let mut out = vec![0u8; out_len];
     hk.expand(label.as_bytes(), &mut out)
-        .expect("HKDF expand with valid length");
+        .expect("HKDF-SHA-256 expand with valid length");
     out
 }
 
-pub fn sign_ed25519(signing_key: &SigningKey, data: &[u8]) -> Vec<u8> {
-    signing_key.sign(data).to_bytes().to_vec()
+/// HKDF-SHA-512 for post-quantum Category 5 symmetric key derivation.
+pub fn hkdf_sha512_label(key: &[u8], label: &str, out_len: usize) -> Vec<u8> {
+    let hk = Hkdf::<Sha512>::new(Some(ENTRY_PQ_KDF_SALT), key);
+    let mut out = vec![0u8; out_len];
+    hk.expand(label.as_bytes(), &mut out)
+        .expect("HKDF-SHA-512 expand with valid length");
+    out
 }
 
-pub fn verify_ed25519(public: &[u8; 32], data: &[u8], signature: &[u8]) -> Result<()> {
-    let vk = VerifyingKey::from_bytes(public)
-        .map_err(|_| entry_error("signature_invalid", "The public key is malformed."))?;
-    let sig_bytes: [u8; 64] = signature
-        .try_into()
-        .map_err(|_| entry_error("signature_invalid", "The signature is malformed."))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(data, &sig)
-        .map_err(|_| entry_error("signature_invalid", "The signature does not verify."))
-}
-
-/// `randomBytes(9).toString("base64url")` → 12-char id suffix.
 pub fn generate_opaque_id() -> String {
     let mut buf = [0u8; 9];
     rand::rng().fill(&mut buf);
     b64u_encode(&buf)
 }
 
-/// `generateDeviceId` — `dev.entry.<opaque>` ≤ 64 chars.
 pub fn generate_device_id() -> String {
     format!("dev.entry.{}", generate_opaque_id())
 }
 
-/// `randomBytes(24).toString("base64url")` — challenge id / nonce material.
 pub fn generate_nonce() -> String {
     let mut buf = [0u8; 24];
     rand::rng().fill(&mut buf);
@@ -163,13 +379,16 @@ pub fn generate_nonce() -> String {
 }
 
 pub fn sha256_b64u(data: &[u8]) -> String {
-    use sha2::Digest;
     b64u_encode(&Sha256::digest(data))
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    use sha2::Digest;
     let d = Sha256::digest(data);
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha512_hex(data: &[u8]) -> String {
+    let d = Sha512::digest(data);
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -178,36 +397,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keypair_roundtrip_via_pkcs8() {
-        let kp = generate_ed25519_keypair();
-        let der = ed25519_pkcs8_der(&kp.signing_key);
-        assert_eq!(der.len(), 48);
-        let back = ed25519_keypair_from_pkcs8(&der).unwrap();
+    fn mldsa87_keypair_roundtrip_via_pkcs8_and_spki() {
+        let kp = generate_mldsa87_keypair();
+        assert_eq!(kp.public_key_raw().len(), ML_DSA_87_PUBLIC_KEY_BYTES);
+        assert_eq!(kp.public_key_b64().len(), ML_DSA_87_PUBLIC_KEY_BASE64_CHARS);
+
+        let der = kp.to_pkcs8_der();
+        assert_eq!(der.len(), ML_DSA_87_PKCS8_SEED_DER_BYTES);
+        let back = mldsa87_keypair_from_pkcs8(&der).unwrap();
         assert_eq!(kp.public_key_raw(), back.public_key_raw());
-        let sig = kp.sign(b"hello");
-        verify_ed25519(&kp.public_key_raw(), b"hello", &sig).unwrap();
-        // A truncated/garbage blob must fail closed.
-        assert!(ed25519_keypair_from_pkcs8(&der[..40]).is_err());
+
+        let sig = kp.sign(b"post-quantum-message");
+        assert_eq!(sig.len(), ML_DSA_87_SIGNATURE_BYTES);
+        verify_mldsa87(&kp.public_key_raw(), b"post-quantum-message", &sig).unwrap();
+        assert!(verify_mldsa87(&kp.public_key_raw(), b"tampered", &sig).is_err());
+
+        let spki = raw_public_key_to_spki_der(&kp.public_key_raw()).unwrap();
+        assert_eq!(spki.len(), ML_DSA_87_SPKI_DER_BYTES);
+        assert_eq!(
+            extract_raw_public_key_from_spki_der(&spki).unwrap(),
+            kp.public_key_raw()
+        );
+        assert!(spki_sha256_fingerprint_raw(&kp.public_key_raw())
+            .unwrap()
+            .starts_with("fp."));
+        assert!(mldsa87_keypair_from_pkcs8(&der[..40]).is_err());
     }
 
     #[test]
-    fn spki_der_shape() {
-        let kp = generate_ed25519_keypair();
-        let der = raw_public_key_to_spki_der(&kp.public_key_raw());
-        assert_eq!(der.len(), 44);
-        assert_eq!(&der[..12], &ED25519_SPKI_PREFIX);
-        assert_eq!(&der[12..], &kp.public_key_raw());
-        assert!(spki_sha256_fingerprint_raw(&kp.public_key_raw()).starts_with("fp."));
+    fn mlkem1024_encapsulate_and_decapsulate_roundtrip() {
+        let kp = generate_mlkem1024_keypair();
+        assert_eq!(kp.public_key_raw().len(), ML_KEM_1024_PUBLIC_KEY_BYTES);
+        let entropy = [0x5au8; 32];
+        let (ct, shared_sender) = mlkem1024_encapsulate(kp.public_key_raw(), &entropy).unwrap();
+        assert_eq!(ct.len(), ML_KEM_1024_CIPHERTEXT_BYTES);
+        let shared_receiver = kp.decapsulate(&ct).unwrap();
+        assert_eq!(shared_sender, shared_receiver);
     }
 
     #[test]
-    fn hkdf_deterministic() {
-        let ikm = rand::random::<[u8; 32]>();
-        let a = hkdf_label(&ikm, "label", 32);
-        let b = hkdf_label(&ikm, "label", 32);
-        let c = hkdf_label(&ikm, "other", 32);
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert_eq!(a.len(), 32);
+    fn hkdf_sha256_and_sha512_deterministic() {
+        let ikm = [0x11u8; 32];
+        assert_eq!(hkdf_label(&ikm, "l", 32), hkdf_label(&ikm, "l", 32));
+        assert_ne!(hkdf_label(&ikm, "l", 32), hkdf_label(&ikm, "o", 32));
+        let pq = hkdf_sha512_label(&ikm, "pq", 64);
+        assert_eq!(pq.len(), 64);
+        assert_eq!(pq, hkdf_sha512_label(&ikm, "pq", 64));
     }
 }

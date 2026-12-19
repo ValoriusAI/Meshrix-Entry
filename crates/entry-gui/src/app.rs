@@ -1,16 +1,17 @@
 //! Root GPUI workspace shell (`EntryWorkspace`): top status/action chrome,
-//! left sidebar rail (`任务`, `代理`, `边界`, `接入`), master–detail main area,
-//! and reflowing right-hand settings side panel.
+//! narrowed 3-view left sidebar rail (`信箱`, `流水线与终端`, `接入与边界`),
+//! master–detail main area, and reflowing right-hand settings side panel.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use a4aa::{LaneSpec, StreamMode};
 use gpui::{
     div, prelude::*, px, AnyElement, App, Context, CursorStyle, Entity, FontWeight, Render,
     ScrollHandle, Task, Window,
 };
+use meshrix_entry_core::agent::{SealHealthState, VirtualAgentCustodySummary};
 use meshrix_entry_core::managed::config::{ApprovalMode, ManagedConfig};
+use meshrix_entry_core::managed::mailbox::MailboxItemState;
 use meshrix_entry_core::managed::runtime::{ManagedOutputStream, ManagedRuntimeEvent};
 use meshrix_entry_core::managed::service::ManagedServiceStatus;
 use meshrix_entry_core::sandbox::{probe_sandbox_posture, SandboxMode};
@@ -23,39 +24,78 @@ use crate::theme::{
     chrome_icon_button, icon, resolve_theme, status_capsule, ui_font_family, CapsuleTone,
     ThemePreference, ThemeTokens,
 };
-use crate::views::boundary::backend_short_label;
-use crate::views::{agents, boundary, endpoint, settings, tasks};
+use crate::views::endpoint_boundary::backend_short_label;
+use crate::views::{endpoint_boundary, mailbox, pipeline, settings};
 use crate::worker::{BackendSnapshot, NoticeTone, WorkerBridge, WorkerCommand, WorkerEvent};
 
+/// Narrowed 3-view navigation tabs (`403` §1.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavTab {
-    Tasks,
-    Agents,
-    Boundary,
-    Endpoint,
+    Mailbox,
+    Pipeline,
+    EndpointBoundary,
 }
 
 impl NavTab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Tasks => "任务",
-            Self::Agents => "代理",
-            Self::Boundary => "边界",
-            Self::Endpoint => "接入",
+            Self::Mailbox => "信箱",
+            Self::Pipeline => "流水线与终端",
+            Self::EndpointBoundary => "接入与边界",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn english_key(self) -> &'static str {
+        match self {
+            Self::Mailbox => "Mailbox",
+            Self::Pipeline => "Pipeline & Terminal",
+            Self::EndpointBoundary => "Endpoint & Boundary",
         }
     }
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Tasks => icons::TASKS,
-            Self::Agents => icons::AGENTS,
-            Self::Boundary => icons::BOUNDARY,
-            Self::Endpoint => icons::ENDPOINT,
+            Self::Mailbox => icons::MAILBOX,
+            Self::Pipeline => icons::PIPELINE,
+            Self::EndpointBoundary => icons::SHIELD,
+        }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::Mailbox, Self::Pipeline, Self::EndpointBoundary]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxFilterState {
+    All,
+    Pending,
+    Claimed,
+    Acked,
+}
+
+impl MailboxFilterState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Pending => "待处理",
+            Self::Claimed => "已认领",
+            Self::Acked => "已确认",
+        }
+    }
+
+    pub fn matches(self, state: MailboxItemState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pending => state == MailboxItemState::Pending,
+            Self::Claimed => state == MailboxItemState::Claimed,
+            Self::Acked => state == MailboxItemState::Acked,
         }
     }
 
     pub fn all() -> [Self; 4] {
-        [Self::Tasks, Self::Agents, Self::Boundary, Self::Endpoint]
+        [Self::All, Self::Pending, Self::Claimed, Self::Acked]
     }
 }
 
@@ -67,53 +107,17 @@ pub enum TaskDetailViewMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgentDetailTarget {
-    Profile(String),
-    CustomAgent(Option<String>),
-    CommandCapability(Option<String>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CustomLaneChoice {
-    PtyCli,
-    StdioCli,
-    Acp,
-    Rpc,
-    Serve,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BoundarySelection {
-    SandboxPosture,
-    Workspace(Option<String>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EndpointSelection {
+pub enum EndpointBoundarySection {
     OriginAndEnroll,
-    SignatureAndKeys(Option<String>),
+    TrustKeys(Option<String>),
+    SandboxAndWorkspaces(Option<String>),
+    VirtualAgentCustody,
 }
 
 pub struct WorkspaceInputs {
-    pub prof_name: Entity<TextInput>,
-    pub prof_desc: Entity<TextInput>,
-    pub prof_model: Entity<TextInput>,
-    pub prof_effort: Entity<TextInput>,
-    pub prof_mode: Entity<TextInput>,
-    pub prof_perm: Entity<TextInput>,
-    pub prof_instructions: Entity<TextInput>,
-
     pub cap_id: Entity<TextInput>,
+    pub cap_profile_selector: Entity<TextInput>,
     pub cap_label: Entity<TextInput>,
-
-    pub secret_ref: Entity<TextInput>,
-    pub secret_val: Entity<TextInput>,
-
-    pub custom_id: Entity<TextInput>,
-    pub custom_name: Entity<TextInput>,
-    pub custom_program: Entity<TextInput>,
-    pub custom_spawn_args: Entity<TextInput>,
-    pub custom_extra: Entity<TextInput>,
 
     pub cmd_id: Entity<TextInput>,
     pub cmd_label: Entity<TextInput>,
@@ -150,30 +154,20 @@ impl WorkspaceInputs {
             TextInput::new(cx, value, placeholder, true, false)
         };
         Self {
-            prof_name: TextInput::new(cx, "", "例如 Codex 主力开发", false, false),
-            prof_desc: TextInput::new(cx, "", "可选职责备注", false, false),
-            prof_model: TextInput::new(cx, "", "留空使用代理默认模型", true, false),
-            prof_effort: TextInput::new(cx, "", "low / medium / high", true, false),
-            prof_mode: TextInput::new(cx, "", "可选执行模式", true, false),
-            prof_perm: TextInput::new(cx, "", "可选代理权限预设", true, false),
-            prof_instructions: TextInput::new(cx, "", "可选固定附加指令", false, false),
-
             cap_id: TextInput::new(cx, "", "例如 agent.task.dispatch", true, false),
-            cap_label: TextInput::new(cx, "", "例如 Codex 研发代理", false, false),
-
-            secret_ref: TextInput::new(cx, "", "例如 openai.api_key", true, false),
-            secret_val: TextInput::new(cx, "", "输入密钥值", true, true),
-
-            custom_id: TextInput::new(cx, "", "例如 local-runner", true, false),
-            custom_name: TextInput::new(cx, "", "例如 本地自定义代理", false, false),
-            custom_program: TextInput::new(cx, "", "/usr/local/bin/my-agent", true, false),
-            custom_spawn_args: TextInput::new(cx, "", "例如 serve --stdio", true, false),
-            custom_extra: TextInput::new(cx, "{prompt}", "{prompt} 或 RPC 方法名", true, false),
+            cap_profile_selector: TextInput::new(
+                cx,
+                "",
+                "例如 virtual-agent:binding/worker.default",
+                true,
+                false,
+            ),
+            cap_label: TextInput::new(cx, "", "例如 隔离执行工作代理", false, false),
 
             cmd_id: TextInput::new(cx, "", "例如 cmd.cargo_test", true, false),
             cmd_label: TextInput::new(cx, "", "例如 运行工作区测试", false, false),
-            cmd_exe: TextInput::new(cx, "", "例如 cargo", true, false),
-            cmd_argv: TextInput::new(cx, "", "例如 test --workspace --locked", true, false),
+            cmd_exe: TextInput::new(cx, "", "/usr/bin/cargo", true, false),
+            cmd_argv: TextInput::new(cx, "", "test --workspace --locked", true, false),
             cmd_cwd: TextInput::new(cx, "", "留空则使用任务绑定的工作区", true, false),
 
             ws_id: TextInput::new(cx, "", "例如 repo.main", true, false),
@@ -188,15 +182,15 @@ impl WorkspaceInputs {
             login_label: TextInput::new(cx, "", "此设备的显示名称", false, false),
             enroll_token: TextInput::new(cx, "", "met_...", true, true),
 
-            key_id: TextInput::new(
+            key_id: TextInput::new(cx, "", "例如 policy.signer:0123456789abcdef", true, false),
+            key_pub: TextInput::new(
                 cx,
                 "",
-                "例如 agent.task.signer:0123456789abcdef",
+                "3,456 字符标准 Base64 编码的 ML-DSA-87 公钥",
                 true,
                 false,
             ),
-            key_pub: TextInput::new(cx, "", "Base64URL 或 64 位 Hex 公钥", true, false),
-            key_label: TextInput::new(cx, "", "例如 组织生产签名密钥", false, false),
+            key_label: TextInput::new(cx, "", "例如 组织策略与派发根密钥", false, false),
 
             tune_concurrency: tuning_input(cx, defaults.concurrency().to_string()),
             tune_poll_ms: tuning_input(cx, defaults.poll_wait_ms().to_string()),
@@ -206,22 +200,9 @@ impl WorkspaceInputs {
 
     fn apply_theme(&self, pref: ThemePreference, cx: &mut App) {
         let all = [
-            &self.prof_name,
-            &self.prof_desc,
-            &self.prof_model,
-            &self.prof_effort,
-            &self.prof_mode,
-            &self.prof_perm,
-            &self.prof_instructions,
             &self.cap_id,
+            &self.cap_profile_selector,
             &self.cap_label,
-            &self.secret_ref,
-            &self.secret_val,
-            &self.custom_id,
-            &self.custom_name,
-            &self.custom_program,
-            &self.custom_spawn_args,
-            &self.custom_extra,
             &self.cmd_id,
             &self.cmd_label,
             &self.cmd_exe,
@@ -282,24 +263,23 @@ pub struct EntryWorkspace {
     pub notice: Option<(NoticeTone, String)>,
     pub logs: Vec<String>,
 
+    pub mailbox_filter: MailboxFilterState,
+    pub selected_mailbox_id: Option<String>,
+
     pub selected_task_id: Option<String>,
+    pub selected_pipeline_task_id: Option<String>,
     pub task_detail_mode: TaskDetailViewMode,
     pub terminal_follow: bool,
     pub terminal_scroll: ScrollHandle,
     terminal_buf: Option<TaskTerminalBuffer>,
     pub live_progress_by_task: HashMap<String, Vec<String>>,
 
-    pub agent_detail_target: AgentDetailTarget,
-    pub custom_lane_choice: CustomLaneChoice,
     pub cap_sandbox_mode: SandboxMode,
     pub cap_approval_mode: ApprovalMode,
     pub cap_require_signature: bool,
     pub cap_prompt_envelope: bool,
-    pub cmd_sandbox_mode: SandboxMode,
-    pub cmd_require_signature: bool,
 
-    pub boundary_selection: BoundarySelection,
-    pub endpoint_selection: EndpointSelection,
+    pub boundary_section: EndpointBoundarySection,
     pub allow_loopback_http: bool,
 
     synced_initial_forms: bool,
@@ -328,7 +308,7 @@ impl EntryWorkspace {
         });
 
         let initial_snapshot = BackendSnapshot {
-            data_dir,
+            data_dir: data_dir.clone(),
             custody_kind: "initializing".to_string(),
             custody_available: true,
             status: ManagedServiceStatus {
@@ -348,40 +328,49 @@ impl EntryWorkspace {
             stopping_runtime: false,
             config: ManagedConfig::default(),
             sandbox_posture: probe_sandbox_posture(),
-            signature_policy: None,
             tasks: Vec::new(),
             active_task_ids: Vec::new(),
             pending_permissions: Vec::new(),
-            profiles: Vec::new(),
-            agents: Vec::new(),
-            discovered_cards: Vec::new(),
+            mailbox_items: Vec::new(),
+            selected_mailbox_record: None,
+            pipelines: Vec::new(),
+            virtual_agent_custody: VirtualAgentCustodySummary {
+                va_home: data_dir,
+                seal_state: SealHealthState::NotInitialized,
+                seal_hash: None,
+                last_op: None,
+                sealed_at_ms: None,
+                agent_count: 0,
+                profile_count: 0,
+                binding_count: 0,
+                bindings: Vec::new(),
+                profiles: Vec::new(),
+            },
         };
 
         Self {
             cmd_tx,
             _event_task: event_task,
-            nav_tab: NavTab::Tasks,
+            nav_tab: NavTab::Mailbox,
             theme_pref: ThemePreference::System,
             settings_open: false,
             snapshot: initial_snapshot,
             notice: None,
             logs: Vec::new(),
+            mailbox_filter: MailboxFilterState::All,
+            selected_mailbox_id: None,
             selected_task_id: None,
+            selected_pipeline_task_id: None,
             task_detail_mode: TaskDetailViewMode::Stdout,
             terminal_follow: true,
             terminal_scroll: ScrollHandle::new(),
             terminal_buf: None,
             live_progress_by_task: HashMap::new(),
-            agent_detail_target: AgentDetailTarget::CustomAgent(None),
-            custom_lane_choice: CustomLaneChoice::PtyCli,
             cap_sandbox_mode: SandboxMode::WorkspaceWrite,
             cap_approval_mode: ApprovalMode::SandboxGuarded,
-            cap_require_signature: false,
+            cap_require_signature: true,
             cap_prompt_envelope: true,
-            cmd_sandbox_mode: SandboxMode::WorkspaceWrite,
-            cmd_require_signature: false,
-            boundary_selection: BoundarySelection::SandboxPosture,
-            endpoint_selection: EndpointSelection::OriginAndEnroll,
+            boundary_section: EndpointBoundarySection::OriginAndEnroll,
             allow_loopback_http: false,
             synced_initial_forms: false,
             inputs,
@@ -398,12 +387,23 @@ impl EntryWorkspace {
         cx.notify();
     }
 
+    pub fn select_mailbox_item(&mut self, item_id: String, cx: &mut Context<Self>) {
+        self.selected_mailbox_id = Some(item_id.clone());
+        self.send_cmd(WorkerCommand::SelectMailboxItem {
+            item_id: Some(item_id),
+        });
+        cx.notify();
+    }
+
     pub fn select_task(&mut self, task_id: String, cx: &mut Context<Self>) {
         let stream = match self.task_detail_mode {
             TaskDetailViewMode::Stderr => ManagedOutputStream::Stderr,
             _ => ManagedOutputStream::Stdout,
         };
         self.selected_task_id = Some(task_id.clone());
+        if self.snapshot.pipelines.iter().any(|p| p.task_id == task_id) {
+            self.selected_pipeline_task_id = Some(task_id.clone());
+        }
         self.terminal_buf = Some(TaskTerminalBuffer::new(task_id.clone(), stream));
         self.send_cmd(WorkerCommand::SelectWatchedTask {
             task_id: Some(task_id),
@@ -458,186 +458,9 @@ impl EntryWorkspace {
             .join("\n")
     }
 
-    pub fn select_profile_editor(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        self.agent_detail_target = AgentDetailTarget::Profile(profile_id.to_string());
-        if let Some(pv) = self
-            .snapshot
-            .profiles
-            .iter()
-            .find(|p| p.profile.id == profile_id)
-            .cloned()
-        {
-            self.inputs
-                .prof_name
-                .update(cx, |i, cx| i.set_text(pv.profile.name.clone(), cx));
-            self.inputs.prof_desc.update(cx, |i, cx| {
-                i.set_text(pv.description.clone().unwrap_or_default(), cx)
-            });
-            self.inputs.prof_model.update(cx, |i, cx| {
-                i.set_text(pv.profile.model.clone().unwrap_or_default(), cx)
-            });
-            self.inputs.prof_effort.update(cx, |i, cx| {
-                i.set_text(pv.profile.effort.clone().unwrap_or_default(), cx)
-            });
-            self.inputs.prof_mode.update(cx, |i, cx| {
-                i.set_text(pv.profile.mode.clone().unwrap_or_default(), cx)
-            });
-            self.inputs.prof_perm.update(cx, |i, cx| {
-                i.set_text(pv.profile.permission.clone().unwrap_or_default(), cx)
-            });
-            self.inputs.prof_instructions.update(cx, |i, cx| {
-                i.set_text(pv.profile.instructions.clone().unwrap_or_default(), cx)
-            });
-
-            if let Some(cap) = self
-                .snapshot
-                .config
-                .agent_profiles
-                .iter()
-                .find(|c| c.profile_id == profile_id)
-                .cloned()
-            {
-                let pol = self.snapshot.config.capability_policy(&cap.capability_id);
-                self.inputs
-                    .cap_id
-                    .update(cx, |i, cx| i.set_text(cap.capability_id.clone(), cx));
-                self.inputs
-                    .cap_label
-                    .update(cx, |i, cx| i.set_text(cap.label.clone(), cx));
-                self.cap_sandbox_mode = pol.sandbox_mode;
-                self.cap_approval_mode = pol.approval_mode;
-                self.cap_require_signature = pol.require_signature;
-                self.cap_prompt_envelope = pol.prompt_envelope;
-            } else {
-                let default_cap_id = format!("agent.{}", pv.profile.id);
-                let default_label = if pv.profile.name.is_empty() {
-                    pv.profile.id.clone()
-                } else {
-                    pv.profile.name.clone()
-                };
-                self.inputs
-                    .cap_id
-                    .update(cx, |i, cx| i.set_text(default_cap_id, cx));
-                self.inputs
-                    .cap_label
-                    .update(cx, |i, cx| i.set_text(default_label, cx));
-                self.cap_sandbox_mode = SandboxMode::WorkspaceWrite;
-                self.cap_approval_mode = ApprovalMode::SandboxGuarded;
-                self.cap_require_signature = false;
-                self.cap_prompt_envelope = true;
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn select_custom_agent_editor(&mut self, agent_id: Option<&str>, cx: &mut Context<Self>) {
-        self.agent_detail_target = AgentDetailTarget::CustomAgent(agent_id.map(str::to_string));
-        if let Some(entry) =
-            agent_id.and_then(|aid| self.snapshot.agents.iter().find(|a| a.id == aid).cloned())
-        {
-            self.inputs
-                .custom_id
-                .update(cx, |i, cx| i.set_text(entry.spec.id.clone(), cx));
-            self.inputs.custom_name.update(cx, |i, cx| {
-                i.set_text(entry.spec.client_name.clone().unwrap_or_default(), cx)
-            });
-            self.inputs.custom_program.update(cx, |i, cx| {
-                i.set_text(entry.spec.command.program.clone(), cx)
-            });
-            self.inputs.custom_spawn_args.update(cx, |i, cx| {
-                i.set_text(entry.spec.command.args.join(" "), cx)
-            });
-            match &entry.spec.lane {
-                LaneSpec::Cli(cli) => {
-                    self.custom_lane_choice = if cli.stream == StreamMode::Pty {
-                        CustomLaneChoice::PtyCli
-                    } else {
-                        CustomLaneChoice::StdioCli
-                    };
-                    self.inputs
-                        .custom_extra
-                        .update(cx, |i, cx| i.set_text(cli.args.join(" "), cx));
-                }
-                LaneSpec::Acp { .. } => {
-                    self.custom_lane_choice = CustomLaneChoice::Acp;
-                    self.inputs
-                        .custom_extra
-                        .update(cx, |i, cx| i.set_text("", cx));
-                }
-                LaneSpec::Rpc(rpc) => {
-                    self.custom_lane_choice = CustomLaneChoice::Rpc;
-                    self.inputs
-                        .custom_extra
-                        .update(cx, |i, cx| i.set_text(rpc.prompt.method.clone(), cx));
-                }
-                LaneSpec::Serve { .. } => {
-                    self.custom_lane_choice = CustomLaneChoice::Serve;
-                    self.inputs
-                        .custom_extra
-                        .update(cx, |i, cx| i.set_text("", cx));
-                }
-            }
-        } else {
-            self.inputs.custom_id.update(cx, |i, cx| i.set_text("", cx));
-            self.inputs
-                .custom_name
-                .update(cx, |i, cx| i.set_text("", cx));
-            self.inputs
-                .custom_program
-                .update(cx, |i, cx| i.set_text("", cx));
-            self.inputs
-                .custom_spawn_args
-                .update(cx, |i, cx| i.set_text("", cx));
-            self.inputs
-                .custom_extra
-                .update(cx, |i, cx| i.set_text("{prompt}", cx));
-            self.custom_lane_choice = CustomLaneChoice::PtyCli;
-        }
-        cx.notify();
-    }
-
-    pub fn select_command_editor(&mut self, cap_id: Option<&str>, cx: &mut Context<Self>) {
-        self.agent_detail_target = AgentDetailTarget::CommandCapability(cap_id.map(str::to_string));
-        if let Some(cmd) = cap_id.and_then(|cid| {
-            self.snapshot
-                .config
-                .commands
-                .iter()
-                .find(|c| c.capability_id == cid)
-                .cloned()
-        }) {
-            let pol = self.snapshot.config.capability_policy(&cmd.capability_id);
-            self.inputs
-                .cmd_id
-                .update(cx, |i, cx| i.set_text(cmd.capability_id, cx));
-            self.inputs
-                .cmd_label
-                .update(cx, |i, cx| i.set_text(cmd.label, cx));
-            self.inputs
-                .cmd_exe
-                .update(cx, |i, cx| i.set_text(cmd.executable, cx));
-            self.inputs
-                .cmd_argv
-                .update(cx, |i, cx| i.set_text(cmd.argv.join(" "), cx));
-            self.inputs.cmd_cwd.update(cx, |i, cx| {
-                i.set_text(cmd.working_dir.unwrap_or_default(), cx)
-            });
-            self.cmd_sandbox_mode = pol.sandbox_mode;
-            self.cmd_require_signature = pol.require_signature;
-        } else {
-            self.inputs.cmd_id.update(cx, |i, cx| i.set_text("", cx));
-            self.inputs.cmd_label.update(cx, |i, cx| i.set_text("", cx));
-            self.inputs.cmd_exe.update(cx, |i, cx| i.set_text("", cx));
-            self.inputs.cmd_argv.update(cx, |i, cx| i.set_text("", cx));
-            self.inputs.cmd_cwd.update(cx, |i, cx| i.set_text("", cx));
-            self.cmd_sandbox_mode = SandboxMode::WorkspaceWrite;
-            self.cmd_require_signature = false;
-        }
-        cx.notify();
-    }
-
     pub fn select_workspace_editor(&mut self, ws_id: Option<&str>, cx: &mut Context<Self>) {
-        self.boundary_selection = BoundarySelection::Workspace(ws_id.map(str::to_string));
+        self.boundary_section =
+            EndpointBoundarySection::SandboxAndWorkspaces(ws_id.map(str::to_string));
         if let Some(w) = ws_id.and_then(|wid| {
             self.snapshot
                 .config
@@ -664,7 +487,7 @@ impl EntryWorkspace {
     }
 
     pub fn select_trusted_key_editor(&mut self, key_id: Option<&str>, cx: &mut Context<Self>) {
-        self.endpoint_selection = EndpointSelection::SignatureAndKeys(key_id.map(str::to_string));
+        self.boundary_section = EndpointBoundarySection::TrustKeys(key_id.map(str::to_string));
         if let Some(k) = key_id.and_then(|kid| {
             self.snapshot
                 .config
@@ -728,7 +551,13 @@ impl EntryWorkspace {
                         .update(cx, |i, cx| i.set_text(hb, cx));
 
                     if self.snapshot.status.state == "unconfigured" {
-                        self.nav_tab = NavTab::Endpoint;
+                        self.nav_tab = NavTab::EndpointBoundary;
+                    }
+                }
+
+                if self.selected_mailbox_id.is_none() {
+                    if let Some(first_item) = self.snapshot.mailbox_items.first() {
+                        self.selected_mailbox_id = Some(first_item.item_id.clone());
                     }
                 }
 
@@ -738,14 +567,9 @@ impl EntryWorkspace {
                         self.select_task(tid, cx);
                     }
                 }
-
-                if matches!(
-                    self.agent_detail_target,
-                    AgentDetailTarget::CustomAgent(None)
-                ) {
-                    if let Some(first_prof) = self.snapshot.profiles.first() {
-                        let pid = first_prof.profile.id.clone();
-                        self.select_profile_editor(&pid, cx);
+                if self.selected_pipeline_task_id.is_none() {
+                    if let Some(first_pipe) = self.snapshot.pipelines.first() {
+                        self.selected_pipeline_task_id = Some(first_pipe.task_id.clone());
                     }
                 }
             }
@@ -842,7 +666,7 @@ impl EntryWorkspace {
                     {
                         self.snapshot.pending_permissions.push(*req);
                     }
-                    self.nav_tab = NavTab::Tasks;
+                    self.nav_tab = NavTab::Pipeline;
                     if self.selected_task_id.as_deref() != Some(tid.as_str()) {
                         self.select_task(tid, cx);
                     }
@@ -852,7 +676,9 @@ impl EntryWorkspace {
                         .pending_permissions
                         .retain(|p| p.permission_id != permission_id);
                 }
-                ManagedRuntimeEvent::PolicySynced { .. } => {
+                ManagedRuntimeEvent::PolicySynced { .. }
+                | ManagedRuntimeEvent::MailboxSynced { .. }
+                | ManagedRuntimeEvent::PipelineUpdated { .. } => {
                     self.send_cmd(WorkerCommand::RefreshAll);
                 }
             },
@@ -877,6 +703,7 @@ impl EntryWorkspace {
     fn render_chrome_bar(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         let status = &self.snapshot.status;
         let posture = &self.snapshot.sandbox_posture;
+        let va_seal = self.snapshot.virtual_agent_custody.seal_state;
 
         let (enroll_tone, enroll_txt) = match status.state.as_str() {
             "enrolled" => (CapsuleTone::Active, "已注册"),
@@ -890,13 +717,22 @@ impl EntryWorkspace {
             (CapsuleTone::Danger, "沙盒缺失")
         };
 
+        let (va_tone, va_txt) = match va_seal {
+            SealHealthState::Verified => (CapsuleTone::Active, "VA 封印完好"),
+            SealHealthState::Mismatch | SealHealthState::Corrupt => {
+                (CapsuleTone::Danger, "VA 封印失配")
+            }
+            SealHealthState::Unsealed => (CapsuleTone::Warn, "VA 未封印"),
+            SealHealthState::NotInitialized => (CapsuleTone::Neutral, "VA 未初始化"),
+        };
+
         let (run_tone, run_txt) = if self.snapshot.stopping_runtime {
             (CapsuleTone::Warn, "排空停止中")
         } else if status.running {
             (
                 CapsuleTone::Active,
                 if self.snapshot.gui_owns_runtime {
-                    "服务运行中"
+                    "唤醒通道运行中"
                 } else {
                     "外部进程运行中"
                 },
@@ -941,6 +777,7 @@ impl EntryWorkspace {
                     .child(gpui::img(icons::BRAND_LOGO).size(px(20.0)).flex_shrink_0())
                     .child(status_capsule(t, enroll_tone, enroll_txt))
                     .child(status_capsule(t, sb_tone, sb_txt))
+                    .child(status_capsule(t, va_tone, va_txt))
                     .child(status_capsule(t, run_tone, run_txt)),
             )
             .child(
@@ -976,6 +813,12 @@ impl EntryWorkspace {
     fn render_sidebar(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         let pending_perm_count = self.snapshot.pending_permissions.len();
         let active_task_count = self.snapshot.active_task_ids.len();
+        let pending_mail_count = self
+            .snapshot
+            .mailbox_items
+            .iter()
+            .filter(|m| m.state == MailboxItemState::Pending)
+            .count();
         let hover_bg = t.hover_bg;
 
         let nav_items: Vec<AnyElement> = NavTab::all()
@@ -990,7 +833,21 @@ impl EntryWorkspace {
                     gpui::rgba(0x00000000).into()
                 };
 
-                let badge: Option<AnyElement> = if tab == NavTab::Tasks && pending_perm_count > 0 {
+                let badge: Option<AnyElement> = if tab == NavTab::Mailbox && pending_mail_count > 0
+                {
+                    Some(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(6.0))
+                            .bg(t.accent_soft)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child(pending_mail_count.to_string())
+                            .into_any_element(),
+                    )
+                } else if tab == NavTab::Pipeline && pending_perm_count > 0 {
                     Some(
                         div()
                             .px(px(5.0))
@@ -1003,7 +860,7 @@ impl EntryWorkspace {
                             .child(pending_perm_count.to_string())
                             .into_any_element(),
                     )
-                } else if tab == NavTab::Tasks && active_task_count > 0 {
+                } else if tab == NavTab::Pipeline && active_task_count > 0 {
                     Some(
                         div()
                             .px(px(5.0))
@@ -1023,7 +880,7 @@ impl EntryWorkspace {
                 let mut btn = div()
                     .id(("sidebar-tab", idx))
                     .w_full()
-                    .h(px(34.0))
+                    .h(px(36.0))
                     .px(px(10.0))
                     .rounded(px(6.0))
                     .bg(bg)
@@ -1064,7 +921,7 @@ impl EntryWorkspace {
             .collect();
 
         div()
-            .w(px(112.0))
+            .w(px(138.0))
             .flex_shrink_0()
             .h_full()
             .bg(t.sidebar_bg)
@@ -1130,10 +987,11 @@ impl Render for EntryWorkspace {
         let sidebar = self.render_sidebar(&t, cx);
 
         let main_surface = match self.nav_tab {
-            NavTab::Tasks => tasks::render_tasks_view(self, &t, cx),
-            NavTab::Agents => agents::render_agents_view(self, &t, cx),
-            NavTab::Boundary => boundary::render_boundary_view(self, &t, cx),
-            NavTab::Endpoint => endpoint::render_endpoint_view(self, &t, cx),
+            NavTab::Mailbox => mailbox::render_mailbox_view(self, &t, cx),
+            NavTab::Pipeline => pipeline::render_pipeline_view(self, &t, cx),
+            NavTab::EndpointBoundary => {
+                endpoint_boundary::render_endpoint_boundary_view(self, &t, cx)
+            }
         };
 
         let settings_side = self
@@ -1175,5 +1033,22 @@ impl Render for EntryWorkspace {
             root = root.child(nb);
         }
         root.child(body_row)
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    #[test]
+    fn narrowed_desktop_shell_exposes_exactly_three_focused_views() {
+        let tabs = NavTab::all();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0].english_key(), "Mailbox");
+        assert_eq!(tabs[1].english_key(), "Pipeline & Terminal");
+        assert_eq!(tabs[2].english_key(), "Endpoint & Boundary");
+        assert_eq!(tabs[0].label(), "信箱");
+        assert_eq!(tabs[1].label(), "流水线与终端");
+        assert_eq!(tabs[2].label(), "接入与边界");
     }
 }

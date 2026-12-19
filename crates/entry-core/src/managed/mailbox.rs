@@ -1,0 +1,928 @@
+//! Durable Cloud→Client Mailbox (`managed/mailbox/`).
+//!
+//! Stores verified inbound `meshrix.policy.v2` policies, `meshrix.dispatch.v2`
+//! dispatches, `workflow.step.ready` notifications, `workflow.step.submit`
+//! verdicts (`<= 64 KiB`), unified git text patches (`<= 128 KiB` in `utf8` or
+//! `gzip+base64`, `<= 256 KiB` outer JSON), and signed external approval
+//! conclusions durably on disk (`0700` owned directories, atomic no-follow writes,
+//! serialized under `KernelFileLock`).
+//!
+//! Supports both runtime wake/poll ingestion and active local Agent scanning
+//! (`list`, `read`, `claim`, `ack`) via CLI or stdio JSON-RPC / MCP without
+//! requiring cloud push inside MCP.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::b64::b64u_encode;
+use crate::custody::lock::KernelFileLock;
+use crate::envelope::{
+    jcs_canonicalize, verify_envelope, VerifyEnvelopeOptions, ENVELOPE_MAX_SERIALIZED_BYTES,
+};
+use crate::error::{entry_error, Result};
+use crate::keys::sha256_hex;
+
+use super::config::{ensure_managed_root, managed_dir, ApprovalGateSettings, ManagedConfig};
+use super::policy_v2::{
+    check_dispatch_against_policy, compute_endpoint_policy_digest, valid_candidate_branch_ref,
+    valid_git_object_sha, valid_policy_id, validate_policy_core_v2, validate_workflow_step_ready,
+    validate_workflow_step_submission, verify_signed_dispatch_v2, verify_signed_policy_v2,
+    WorkflowStepSubmission,
+};
+use super::signature::{resolve_pinned_key_from_slice, TrustedSigningKey};
+
+pub const DEFAULT_MAILBOX_CLAIM_LEASE_MS: u64 = 300_000;
+pub const MAX_MAILBOX_CLAIM_LEASE_MS: u64 = 3_600_000;
+const MAILBOX_LOCK_NAME: &str = "mailbox.writer.lock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MailboxItemKind {
+    Policy,
+    Dispatch,
+    StepReady,
+    Verdict,
+    Patch,
+    Approval,
+}
+
+impl MailboxItemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Dispatch => "dispatch",
+            Self::StepReady => "step-ready",
+            Self::Verdict => "verdict",
+            Self::Patch => "patch",
+            Self::Approval => "approval",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "policy" => Some(Self::Policy),
+            "dispatch" => Some(Self::Dispatch),
+            "step-ready" | "workflow.step.ready" => Some(Self::StepReady),
+            "verdict" => Some(Self::Verdict),
+            "patch" => Some(Self::Patch),
+            "approval" => Some(Self::Approval),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MailboxItemState {
+    Pending,
+    Claimed,
+    Acked,
+}
+
+impl MailboxItemState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Claimed => "claimed",
+            Self::Acked => "acked",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pending" => Some(Self::Pending),
+            "claimed" => Some(Self::Claimed),
+            "acked" => Some(Self::Acked),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxClaimInfo {
+    pub claimed_by: String,
+    pub claim_token: String,
+    pub claimed_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxAckInfo {
+    pub acked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_commit_sha: Option<String>,
+}
+
+/// Extracted metadata indexed on durable ingestion so scanners and UI views
+/// can filter without parsing or decompressing full payloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxItemMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncompressed_patch_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_key_ids: Vec<String>,
+}
+
+/// Full durable Mailbox record persisted on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxRecord {
+    pub item_id: String,
+    pub kind: MailboxItemKind,
+    pub state: MailboxItemState,
+    pub content_digest: String,
+    pub received_at_ms: i64,
+    pub metadata: MailboxItemMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<MailboxClaimInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<MailboxAckInfo>,
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_patch_text: Option<String>,
+}
+
+/// Compact summary returned by `mailbox list` and GPUI Mailbox views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxSummary {
+    pub item_id: String,
+    pub kind: MailboxItemKind,
+    pub state: MailboxItemState,
+    pub content_digest: String,
+    pub received_at_ms: i64,
+    pub metadata: MailboxItemMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<MailboxClaimInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<MailboxAckInfo>,
+}
+
+impl From<&MailboxRecord> for MailboxSummary {
+    fn from(record: &MailboxRecord) -> Self {
+        Self {
+            item_id: record.item_id.clone(),
+            kind: record.kind,
+            state: record.state,
+            content_digest: record.content_digest.clone(),
+            received_at_ms: record.received_at_ms,
+            metadata: record.metadata.clone(),
+            claim: record.claim.clone(),
+            ack: record.ack.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MailboxListFilter {
+    pub kind: Option<MailboxItemKind>,
+    pub state: Option<MailboxItemState>,
+    pub task_id: Option<String>,
+    pub workflow_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxPollRequest {
+    pub batch_size: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged_item_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxWireItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxPollResponse {
+    #[serde(default)]
+    pub items: Vec<MailboxWireItem>,
+}
+
+pub fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn valid_mailbox_item_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (4..=160).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'-'))
+}
+
+fn mailbox_root(data_dir: &Path) -> PathBuf {
+    managed_dir(data_dir).join("mailbox")
+}
+
+fn mailbox_items_dir(data_dir: &Path) -> PathBuf {
+    mailbox_root(data_dir).join("items")
+}
+
+fn item_file_path(data_dir: &Path, item_id: &str) -> PathBuf {
+    mailbox_items_dir(data_dir).join(format!("{}.json", b64u_encode(item_id.as_bytes())))
+}
+
+fn refresh_expired_claim(record: &mut MailboxRecord, now_ms: i64) -> bool {
+    if record.state == MailboxItemState::Claimed {
+        if let Some(ref claim) = record.claim {
+            if now_ms >= claim.expires_at_ms {
+                record.state = MailboxItemState::Pending;
+                record.claim = None;
+                return true;
+            }
+        } else {
+            record.state = MailboxItemState::Pending;
+            return true;
+        }
+    }
+    false
+}
+
+/// Durable file-backed Mailbox store under `managed/mailbox/`.
+#[derive(Debug, Clone)]
+pub struct MailboxStore {
+    data_dir: PathBuf,
+}
+
+impl MailboxStore {
+    pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self> {
+        let data_dir = data_dir.into();
+        ensure_managed_root(&data_dir)?;
+        crate::private_fs::ensure_owned_dir(&data_dir, &mailbox_items_dir(&data_dir))?;
+        Ok(Self { data_dir })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn acquire_lock(&self) -> Result<KernelFileLock> {
+        ensure_managed_root(&self.data_dir)?;
+        let root = mailbox_root(&self.data_dir);
+        for _ in 0..50 {
+            if let Some(lock) = KernelFileLock::try_acquire(&root, MAILBOX_LOCK_NAME)? {
+                return Ok(lock);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(entry_error(
+            "mailbox_busy",
+            "Another process holds the local mailbox writer lock.",
+        ))
+    }
+
+    fn load_unlocked(&self, item_id: &str) -> Result<Option<MailboxRecord>> {
+        if !valid_mailbox_item_id(item_id) {
+            return Err(entry_error(
+                "mailbox_item_id_invalid",
+                "Mailbox itemId does not match protocol identifier bounds.",
+            ));
+        }
+        let path = item_file_path(&self.data_dir, item_id);
+        let raw = match crate::private_fs::open_owned_file(&path) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(|e| {
+                    entry_error("mailbox_read_failed", "Failed reading mailbox record.")
+                        .caused_by(e)
+                })?;
+                bytes
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(
+                    entry_error("mailbox_read_failed", "Failed opening mailbox record.")
+                        .caused_by(e),
+                );
+            }
+        };
+        let mut record: MailboxRecord = serde_json::from_slice(&raw).map_err(|e| {
+            entry_error("mailbox_corrupt", "Persisted mailbox record is malformed.").caused_by(e)
+        })?;
+        let _ = refresh_expired_claim(&mut record, now_epoch_ms());
+        Ok(Some(record))
+    }
+
+    fn save_unlocked(&self, record: &MailboxRecord) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(record).map_err(|e| {
+            entry_error(
+                "mailbox_serialize_failed",
+                "Failed serializing mailbox record.",
+            )
+            .caused_by(e)
+        })?;
+        let path = item_file_path(&self.data_dir, &record.item_id);
+        crate::private_fs::private_write_atomic(&path, &bytes).map_err(|e| {
+            entry_error("mailbox_write_failed", "Failed persisting mailbox record.").caused_by(e)
+        })
+    }
+
+    /// Ingest a wire item using the device's `ManagedConfig` trust roots.
+    pub fn ingest_wire_item(
+        &self,
+        wire: &MailboxWireItem,
+        config: &ManagedConfig,
+    ) -> Result<MailboxRecord> {
+        self.ingest_raw(
+            wire.item_id.as_deref(),
+            &wire.payload,
+            &config.security.trusted_keys,
+            Some(&config.approval_gate),
+            Some(now_epoch_ms()),
+        )
+    }
+
+    /// Validate, cryptographically verify (for signed policy/dispatch/approval
+    /// items), and durably persist an inbound Mailbox payload.
+    pub fn ingest_raw(
+        &self,
+        explicit_item_id: Option<&str>,
+        payload: &Value,
+        trusted_policy_keys: &[TrustedSigningKey],
+        approval_settings: Option<&ApprovalGateSettings>,
+        verify_at_ms: Option<i64>,
+    ) -> Result<MailboxRecord> {
+        let obj = payload.as_object().ok_or_else(|| {
+            entry_error(
+                "mailbox_payload_not_object",
+                "Mailbox item payload must be a JSON object.",
+            )
+        })?;
+
+        let outer_jcs = jcs_canonicalize(payload)?;
+        let content_digest = format!("sha256:{}", sha256_hex(outer_jcs.as_bytes()));
+
+        let (derived_id, kind, metadata, decoded_patch_text) = if obj.contains_key("stages")
+            && obj.contains_key("policyId")
+        {
+            let verified = verify_signed_policy_v2(payload, verify_at_ms, |alg, kid| {
+                resolve_pinned_key_from_slice(trusted_policy_keys, alg, kid)
+            })?;
+            let digest = compute_endpoint_policy_digest(payload)?;
+            let key_ids = verified
+                .verified_signatures
+                .iter()
+                .map(|m| m.key_id.clone())
+                .collect();
+            let id = format!("policy.{}", verified.payload.policy_id);
+            let meta = MailboxItemMetadata {
+                policy_id: Some(verified.payload.policy_id),
+                policy_digest: Some(digest),
+                pipeline_id: Some(verified.payload.pipeline_id),
+                verified_key_ids: key_ids,
+                ..Default::default()
+            };
+            (id, MailboxItemKind::Policy, meta, None)
+        } else if obj.contains_key("dispatchId") && obj.contains_key("policyDigest") {
+            let verified = verify_signed_dispatch_v2(payload, None, verify_at_ms, |alg, kid| {
+                resolve_pinned_key_from_slice(trusted_policy_keys, alg, kid)
+            })?;
+            if let Some(existing_policy) =
+                self.find_policy_by_digest(&verified.payload.policy_digest)?
+            {
+                let mut core_copy = existing_policy.payload.clone();
+                if let Some(m) = core_copy.as_object_mut() {
+                    m.remove("signatures");
+                }
+                let policy_core = validate_policy_core_v2(&core_copy)?;
+                check_dispatch_against_policy(
+                    &policy_core,
+                    &verified.payload.policy_digest,
+                    &verified.payload,
+                )?;
+            }
+            let key_ids = verified
+                .verified_signatures
+                .iter()
+                .map(|m| m.key_id.clone())
+                .collect();
+            let id = format!("dispatch.{}", verified.payload.dispatch_id);
+            let meta = MailboxItemMetadata {
+                policy_id: Some(verified.payload.policy_id),
+                policy_digest: Some(verified.payload.policy_digest),
+                dispatch_id: Some(verified.payload.dispatch_id),
+                pipeline_id: Some(verified.payload.pipeline_id),
+                task_id: Some(verified.payload.task_id),
+                repository: verified.payload.repository,
+                candidate_ref: verified.payload.target_candidate_ref,
+                base_sha: verified.payload.base_sha,
+                verified_key_ids: key_ids,
+                ..Default::default()
+            };
+            (id, MailboxItemKind::Dispatch, meta, None)
+        } else if obj.get("kind").and_then(Value::as_str) == Some("workflow.step.ready") {
+            let ev = validate_workflow_step_ready(payload)?;
+            let id = format!("ready.{}.{}", ev.workflow_id, ev.step_id);
+            let meta = MailboxItemMetadata {
+                workflow_id: Some(ev.workflow_id),
+                step_id: Some(ev.step_id),
+                repository: Some(ev.repository),
+                candidate_ref: Some(ev.candidate_ref),
+                base_sha: Some(ev.base_sha),
+                head_sha: Some(ev.head_sha),
+                tree_sha: Some(ev.tree_sha),
+                ..Default::default()
+            };
+            (id, MailboxItemKind::StepReady, meta, None)
+        } else if matches!(
+            obj.get("kind").and_then(Value::as_str),
+            Some("verdict" | "patch")
+        ) {
+            let (submission, validated_patch) = validate_workflow_step_submission(payload)?;
+            match submission {
+                WorkflowStepSubmission::Verdict(v) => {
+                    let verdict_label = match v.verdict {
+                        super::policy_v2::WorkflowVerdictOutcome::Pass => "pass",
+                        super::policy_v2::WorkflowVerdictOutcome::Rework => "rework",
+                        super::policy_v2::WorkflowVerdictOutcome::Blocked => "blocked",
+                    };
+                    let short_hash = &sha256_hex(outer_jcs.as_bytes())[..16];
+                    let id = format!("verdict.{}.{}.{}", v.workflow_id, v.step_id, short_hash);
+                    let meta = MailboxItemMetadata {
+                        workflow_id: Some(v.workflow_id),
+                        step_id: Some(v.step_id),
+                        base_sha: Some(v.base_sha),
+                        head_sha: Some(v.head_sha),
+                        verdict: Some(verdict_label.to_string()),
+                        summary: Some(v.summary),
+                        ..Default::default()
+                    };
+                    (id, MailboxItemKind::Verdict, meta, None)
+                }
+                WorkflowStepSubmission::Patch(p) => {
+                    let vp =
+                        validated_patch.expect("patch submission always returns validated patch");
+                    let short_hash = &sha256_hex(outer_jcs.as_bytes())[..16];
+                    let id = format!("patch.{}.{}.{}", p.workflow_id, p.step_id, short_hash);
+                    let meta = MailboxItemMetadata {
+                        workflow_id: Some(p.workflow_id),
+                        step_id: Some(p.step_id),
+                        base_sha: Some(p.base_sha),
+                        summary: p.summary,
+                        touched_paths: vp.touched_paths,
+                        uncompressed_patch_bytes: Some(vp.uncompressed_bytes),
+                        ..Default::default()
+                    };
+                    (
+                        id,
+                        MailboxItemKind::Patch,
+                        meta,
+                        Some(vp.uncompressed_patch_text),
+                    )
+                }
+            }
+        } else if obj.get("kind").and_then(Value::as_str) == Some("approval-conclusion")
+            || obj.contains_key("approvalId")
+        {
+            let settings = approval_settings.ok_or_else(|| {
+                entry_error(
+                    "mailbox_approval_unconfigured",
+                    "Approval gate trust keys are not configured on this device.",
+                )
+            })?;
+            let mut opts = VerifyEnvelopeOptions::new(&settings.signing_domain, |alg, kid| {
+                resolve_pinned_key_from_slice(&settings.trusted_keys, alg, kid)
+            });
+            opts.max_serialized_bytes = ENVELOPE_MAX_SERIALIZED_BYTES;
+            let verified = verify_envelope(payload, &opts)?;
+            let approval_id = verified
+                .core
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .filter(|id| valid_policy_id(id))
+                .ok_or_else(|| {
+                    entry_error(
+                        "mailbox_approval_invalid",
+                        "Approval envelope must carry a valid approvalId.",
+                    )
+                })?;
+            let decision = verified
+                .core
+                .get("decision")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if decision != "approved" {
+                return Err(entry_error(
+                    "mailbox_approval_denied",
+                    "Approval envelope decision is not approved.",
+                ));
+            }
+            let task_id = verified
+                .core
+                .get("taskId")
+                .and_then(Value::as_str)
+                .filter(|id| super::policy_v2::valid_task_id(id))
+                .ok_or_else(|| {
+                    entry_error(
+                        "mailbox_approval_invalid",
+                        "Approval envelope must bind a valid taskId.",
+                    )
+                })?
+                .to_string();
+            let head_sha = verified
+                .core
+                .get("headSha")
+                .and_then(Value::as_str)
+                .filter(|sha| valid_git_object_sha(sha))
+                .ok_or_else(|| {
+                    entry_error(
+                        "mailbox_approval_invalid",
+                        "Approval envelope must bind a valid headSha.",
+                    )
+                })?
+                .to_string();
+            let target_ref = verified
+                .core
+                .get("targetRef")
+                .and_then(Value::as_str)
+                .filter(|r| valid_candidate_branch_ref(r))
+                .ok_or_else(|| {
+                    entry_error(
+                        "mailbox_approval_invalid",
+                        "Approval envelope targetRef must match refs/heads/cand/<task-id>.",
+                    )
+                })?
+                .to_string();
+            if let Some(now_ms) = verify_at_ms {
+                if let Some(exp) = verified.core.get("expiresAt").and_then(Value::as_i64) {
+                    if now_ms > exp {
+                        return Err(entry_error(
+                            "mailbox_approval_expired",
+                            "Approval envelope has expired.",
+                        ));
+                    }
+                }
+            }
+            let key_ids = verified
+                .verified_signatures
+                .iter()
+                .map(|m| m.key_id.clone())
+                .collect();
+            let meta = MailboxItemMetadata {
+                task_id: Some(task_id),
+                pipeline_id: verified
+                    .core
+                    .get("pipelineId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                head_sha: Some(head_sha),
+                candidate_ref: Some(target_ref),
+                verified_key_ids: key_ids,
+                ..Default::default()
+            };
+            (
+                format!("approval.{approval_id}"),
+                MailboxItemKind::Approval,
+                meta,
+                None,
+            )
+        } else {
+            return Err(entry_error(
+                "mailbox_item_kind_unknown",
+                "Unrecognized mailbox item payload shape.",
+            ));
+        };
+
+        let item_id = match explicit_item_id {
+            Some(raw_id) => {
+                if !valid_mailbox_item_id(raw_id) {
+                    return Err(entry_error(
+                        "mailbox_item_id_invalid",
+                        "Explicit mailbox itemId violates identifier format.",
+                    ));
+                }
+                raw_id.to_string()
+            }
+            None => derived_id,
+        };
+
+        let _lock = self.acquire_lock()?;
+        if let Some(existing) = self.load_unlocked(&item_id)? {
+            if existing.content_digest != content_digest {
+                return Err(entry_error(
+                    "mailbox_item_conflict",
+                    "A mailbox item with the same itemId already exists with different content.",
+                ));
+            }
+            return Ok(existing);
+        }
+
+        let record = MailboxRecord {
+            item_id,
+            kind,
+            state: MailboxItemState::Pending,
+            content_digest,
+            received_at_ms: now_epoch_ms(),
+            metadata,
+            claim: None,
+            ack: None,
+            payload: payload.clone(),
+            decoded_patch_text,
+        };
+        self.save_unlocked(&record)?;
+        Ok(record)
+    }
+
+    pub fn read(&self, item_id: &str) -> Result<Option<MailboxRecord>> {
+        self.load_unlocked(item_id)
+    }
+
+    pub fn list(&self, filter: &MailboxListFilter) -> Result<Vec<MailboxSummary>> {
+        let dir = mailbox_items_dir(&self.data_dir);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(entry_error(
+                    "mailbox_list_failed",
+                    "Failed listing mailbox directory.",
+                )
+                .caused_by(e));
+            }
+        };
+
+        let now_ms = now_epoch_ms();
+        let mut records = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(mut file) = crate::private_fs::open_owned_file(&path) else {
+                continue;
+            };
+            let mut raw = Vec::new();
+            if file.read_to_end(&mut raw).is_err() {
+                continue;
+            }
+            let Ok(mut record) = serde_json::from_slice::<MailboxRecord>(&raw) else {
+                continue;
+            };
+            let _ = refresh_expired_claim(&mut record, now_ms);
+            if let Some(kind) = filter.kind {
+                if record.kind != kind {
+                    continue;
+                }
+            }
+            if let Some(state) = filter.state {
+                if record.state != state {
+                    continue;
+                }
+            }
+            if let Some(ref tid) = filter.task_id {
+                if record.metadata.task_id.as_deref() != Some(tid.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(ref wid) = filter.workflow_id {
+                if record.metadata.workflow_id.as_deref() != Some(wid.as_str()) {
+                    continue;
+                }
+            }
+            records.push(MailboxSummary::from(&record));
+        }
+
+        records.sort_by(|a, b| {
+            b.received_at_ms
+                .cmp(&a.received_at_ms)
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        if let Some(limit) = filter.limit {
+            records.truncate(limit);
+        }
+        Ok(records)
+    }
+
+    /// Look up a verified `meshrix.policy.v2` record by its `sha256:<hex>` digest.
+    pub fn find_policy_by_digest(&self, policy_digest: &str) -> Result<Option<MailboxRecord>> {
+        let summaries = self.list(&MailboxListFilter {
+            kind: Some(MailboxItemKind::Policy),
+            ..Default::default()
+        })?;
+        for s in summaries {
+            if s.metadata.policy_digest.as_deref() == Some(policy_digest) {
+                return self.read(&s.item_id);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Look up a verified approval conclusion record bound to `(taskId, headSha, targetRef)`.
+    pub fn find_approval_for_commit(
+        &self,
+        task_id: &str,
+        head_sha: &str,
+        target_ref: &str,
+    ) -> Result<Option<MailboxRecord>> {
+        let summaries = self.list(&MailboxListFilter {
+            kind: Some(MailboxItemKind::Approval),
+            ..Default::default()
+        })?;
+        for s in summaries {
+            if s.metadata.task_id.as_deref() == Some(task_id)
+                && s.metadata.head_sha.as_deref() == Some(head_sha)
+                && s.metadata.candidate_ref.as_deref() == Some(target_ref)
+            {
+                return self.read(&s.item_id);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Claim an unacknowledged Mailbox item under a bounded lease for exclusive
+    /// processing by a local scheduled Agent or pipeline worker.
+    pub fn claim(&self, item_id: &str, claimant: &str, lease_ms: u64) -> Result<MailboxRecord> {
+        let claimant = claimant.trim();
+        if claimant.is_empty() || claimant.len() > 128 {
+            return Err(entry_error(
+                "mailbox_claimant_invalid",
+                "Mailbox claimant identifier must be 1..=128 characters.",
+            ));
+        }
+        let lease_ms = if lease_ms == 0 {
+            DEFAULT_MAILBOX_CLAIM_LEASE_MS
+        } else {
+            lease_ms.min(MAX_MAILBOX_CLAIM_LEASE_MS)
+        };
+
+        let _lock = self.acquire_lock()?;
+        let mut record = self
+            .load_unlocked(item_id)?
+            .ok_or_else(|| entry_error("mailbox_item_not_found", "Mailbox item does not exist."))?;
+        let now_ms = now_epoch_ms();
+        let _ = refresh_expired_claim(&mut record, now_ms);
+
+        match record.state {
+            MailboxItemState::Acked => {
+                return Err(entry_error(
+                    "mailbox_item_already_acked",
+                    "Mailbox item has already been acknowledged.",
+                ));
+            }
+            MailboxItemState::Claimed => {
+                if let Some(ref existing) = record.claim {
+                    if existing.claimed_by != claimant {
+                        return Err(entry_error(
+                            "mailbox_item_already_claimed",
+                            format!(
+                                "Mailbox item is currently claimed by '{}'.",
+                                existing.claimed_by
+                            ),
+                        ));
+                    }
+                }
+            }
+            MailboxItemState::Pending => {}
+        }
+
+        let mut token_bytes = [0u8; 16];
+        rand::rng().fill_bytes(&mut token_bytes);
+        let claim_token = format!("mclaim_{}", b64u_encode(&token_bytes));
+        record.state = MailboxItemState::Claimed;
+        record.claim = Some(MailboxClaimInfo {
+            claimed_by: claimant.to_string(),
+            claim_token,
+            claimed_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(lease_ms as i64),
+        });
+        self.save_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Acknowledge completion of a Mailbox item. If the item is currently claimed,
+    /// a non-matching `claim_token` or `claimant` is rejected so another Agent
+    /// cannot accidentally ack an active lease.
+    pub fn ack(
+        &self,
+        item_id: &str,
+        claimant: Option<&str>,
+        claim_token: Option<&str>,
+        note: Option<&str>,
+        applied_commit_sha: Option<&str>,
+    ) -> Result<MailboxRecord> {
+        if let Some(sha) = applied_commit_sha {
+            if !valid_git_object_sha(sha) {
+                return Err(entry_error(
+                    "mailbox_ack_invalid",
+                    "appliedCommitSha must be a valid lowercase hex commit SHA.",
+                ));
+            }
+        }
+        if let Some(n) = note {
+            if n.len() > 4096 {
+                return Err(entry_error(
+                    "mailbox_ack_invalid",
+                    "Acknowledgement note exceeds 4 KiB.",
+                ));
+            }
+        }
+
+        let _lock = self.acquire_lock()?;
+        let mut record = self
+            .load_unlocked(item_id)?
+            .ok_or_else(|| entry_error("mailbox_item_not_found", "Mailbox item does not exist."))?;
+        let now_ms = now_epoch_ms();
+        let _ = refresh_expired_claim(&mut record, now_ms);
+
+        if record.state == MailboxItemState::Acked {
+            return Ok(record);
+        }
+        if let Some(ref active_claim) = record.claim {
+            if let Some(tok) = claim_token {
+                if tok != active_claim.claim_token {
+                    return Err(entry_error(
+                        "mailbox_claim_token_mismatch",
+                        "Provided claimToken does not match the active mailbox claim.",
+                    ));
+                }
+            } else if let Some(who) = claimant {
+                if who.trim() != active_claim.claimed_by {
+                    return Err(entry_error(
+                        "mailbox_claimant_mismatch",
+                        "Mailbox item is actively claimed by another claimant.",
+                    ));
+                }
+            }
+        }
+
+        let acked_by = claimant
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| record.claim.as_ref().map(|c| c.claimed_by.clone()));
+        record.state = MailboxItemState::Acked;
+        record.claim = None;
+        record.ack = Some(MailboxAckInfo {
+            acked_at_ms: now_ms,
+            acked_by,
+            note: note.map(str::to_string),
+            applied_commit_sha: applied_commit_sha.map(str::to_string),
+        });
+        self.save_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Return acknowledged item IDs (bounded up to `max_items`) for upstream poll
+    /// acknowledgement.
+    pub fn acked_item_ids(&self, max_items: usize) -> Result<Vec<String>> {
+        let items = self.list(&MailboxListFilter {
+            state: Some(MailboxItemState::Acked),
+            limit: Some(max_items),
+            ..Default::default()
+        })?;
+        Ok(items.into_iter().map(|i| i.item_id).collect())
+    }
+}

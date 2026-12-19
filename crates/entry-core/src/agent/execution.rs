@@ -1,7 +1,6 @@
-//! Neutral managed-execution contract shared by the A4AA/AwP executor bridge
-//! and the managed endpoint runtime. These types were extracted out of the
-//! retired personal-peer application modules; the serde shape of the
-//! permission records is unchanged so A4AA event translation keeps working.
+//! Neutral managed-execution contract shared by the `Virtual-Agent` / `AwP`
+//! execution bridge, the `meshrix.policy.v2` multi-stage scheduler, and the
+//! managed endpoint runtime.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,6 +12,8 @@ use tokio::sync::oneshot;
 
 use crate::Result;
 
+use super::virtual_bridge::VirtualCustodyReceipt;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentExecutionSummary {
@@ -20,12 +21,8 @@ pub struct AgentExecutionSummary {
     pub display_name: String,
     pub description: Option<String>,
     pub enabled: bool,
-    /// How the capability was found on this device — `cli`, `desktop`,
-    /// `cli+desktop`, `configured`, or absent when no detection evidence applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected: Option<String>,
-    /// Callable A4AA lane — `acp`, `rpc`, `cli`, or `serve`; absent when no
-    /// lane is callable on this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
 }
@@ -95,16 +92,33 @@ pub enum ExecutionProgressKind {
     Session,
 }
 
-/// Controlled execution and anti-injection policy passed into an Agent turn.
-#[derive(Debug, Clone, Default)]
+/// Controlled execution, anti-pollution, and stage hook policy passed into an Agent turn.
+#[derive(Debug, Clone)]
 pub struct AgentExecutionSecurity {
     pub sandbox_plan: Option<crate::sandbox::SandboxPlan>,
     pub prompt_envelope: bool,
+    pub strip_credentials: bool,
+    pub verify_registry_seal: bool,
+    pub git_environment_scrub: bool,
+    pub allow_git_push: bool,
+    pub hook_rule_pack_id: Option<String>,
 }
 
-/// Callback surface the managed runtime hands to every execution. A4AA owns
-/// prompt composition and process supervision; these hooks only connect its
-/// events to the durable managed task channel.
+impl Default for AgentExecutionSecurity {
+    fn default() -> Self {
+        Self {
+            sandbox_plan: None,
+            prompt_envelope: false,
+            strip_credentials: true,
+            verify_registry_seal: true,
+            git_environment_scrub: true,
+            allow_git_push: false,
+            hook_rule_pack_id: None,
+        }
+    }
+}
+
+/// Callback surface the managed runtime and pipeline scheduler hand to every execution.
 pub struct ExecutionHandlers {
     pub before_prompt: Box<dyn Fn() -> LocalBoxFuture<'static, Result<()>>>,
     pub on_progress:
@@ -117,20 +131,15 @@ pub struct ExecutionHandlers {
     pub security: AgentExecutionSecurity,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ExecutionResult {
     pub stop_reason: String,
     pub text: String,
-    /// `session.close` evidence: a `cancelled` stop reason only counts as
-    /// actual termination when cleanup completed.
     pub cleanup_complete: bool,
-    /// Resumable native session ID reported by the underlying agent runtime,
-    /// when available.
     pub session_id: Option<String>,
+    pub custody_receipt: Option<VirtualCustodyReceipt>,
 }
 
-/// One running local execution. `result` is a one-shot channel awaited by the
-/// executor; `cancel` stays callable while running.
 pub struct Execution {
     pub cancel: Rc<dyn Fn() -> LocalBoxFuture<'static, ()>>,
     pub result: oneshot::Receiver<Result<ExecutionResult>>,
@@ -145,8 +154,6 @@ pub trait AgentExecutor {
         prompt: &str,
         model: Option<String>,
         effort: Option<String>,
-        // Real device directory the turn runs in — the resolved managed
-        // workspace overrides the profile's configured cwd when present.
         cwd: Option<PathBuf>,
         resume: Option<String>,
         handlers: ExecutionHandlers,

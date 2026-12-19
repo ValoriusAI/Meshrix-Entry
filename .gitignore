@@ -8,3 +8,6 @@ dist/
 
 # Local data-dir fallback (never commit account/device state)
 .meshrix-entry/
+
+# Developer-only Cargo overrides (never tracked)
+.cargo/local.toml

@@ -1,6 +1,6 @@
 [package]
 name = "meshrix-entry-gui"
-description = "Meshrix Entry desktop GUI (GPUI) — native GPU-accelerated shell."
+description = "Meshrix Entry desktop GUI (GPUI) — native 3-view shell for Mailbox, Policy Pipeline & Terminal, and Endpoint & Boundary."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 meshrix-entry-core.workspace = true
-a4aa.workspace = true
-awp.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -32,3 +30,4 @@ tiny-skia = "0.11"
 
 [dev-dependencies]
 rand.workspace = true
+tempfile = "3"

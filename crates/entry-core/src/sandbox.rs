@@ -1308,6 +1308,7 @@ mod tests {
                 },
             },
             max_output_bytes: None,
+            seatbelted_permission: None,
         };
         prepared.wrap_a4aa_spec(&mut spec);
         match &spec.command.env {

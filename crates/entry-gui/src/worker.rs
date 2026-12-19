@@ -1,5 +1,6 @@
-//! Real backend worker driving `ManagedService`, `FileAgentProfileRegistry`,
-//! OS `CustodyAdapter`, and the single-owner `ManagedRuntime` on a dedicated
+//! Backend worker driving `ManagedService`, `VirtualAgentDirectory`,
+//! durable `MailboxStore`, `meshrix.policy.v2` pipeline ledgers, OS
+//! `CustodyAdapter`, and the single-owner `ManagedRuntime` on a dedicated
 //! Tokio `LocalSet` thread.
 
 use std::path::PathBuf;
@@ -7,22 +8,19 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use a4aa::{
-    AgentSpec, CliLaneSpec, CommandSpec, EnvPolicy, LaneSpec, RpcCallSpec, RpcLaneSpec, StreamMode,
-};
-use awp::{Profile, ProfilePatch};
 use meshrix_entry_core::agent::execution::{AgentDirectory, ExecutionPermissionResolution};
-use meshrix_entry_core::agent::registry::{
-    AgentCardAvailability, AgentLaneSummary, FileAgentProfileRegistry,
-};
 use meshrix_entry_core::agent::secrets::CustodySecretResolver;
-use meshrix_entry_core::custody::{assert_custody_ref, CustodyAdapter};
+use meshrix_entry_core::agent::{VirtualAgentCustodySummary, VirtualAgentDirectory};
+use meshrix_entry_core::custody::CustodyAdapter;
 use meshrix_entry_core::managed::config::{
-    device_credential, managed_dir, select_managed_custody, set_server_origin,
-    ExecutionSecurityPolicy, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig,
-    ManagedWorkspaceSpec,
+    device_credential, select_managed_custody, set_server_origin, ExecutionSecurityPolicy,
+    ManagedAgentSpec, ManagedConfig, ManagedWorkspaceSpec,
 };
 use meshrix_entry_core::managed::journal::ManagedJournalRecord;
+use meshrix_entry_core::managed::mailbox::{
+    MailboxListFilter, MailboxRecord, MailboxSummary, DEFAULT_MAILBOX_CLAIM_LEASE_MS,
+};
+use meshrix_entry_core::managed::pipeline::PipelineLedgerRecord;
 use meshrix_entry_core::managed::runtime::{
     LivePermissionRequest, ManagedOutputChunk, ManagedOutputStream, ManagedRuntimeControl,
     ManagedRuntimeEvent,
@@ -31,55 +29,6 @@ use meshrix_entry_core::managed::service::{ManagedService, ManagedServiceStatus}
 use meshrix_entry_core::managed::signature::TrustedSigningKey;
 use meshrix_entry_core::sandbox::SandboxPostureReport;
 use tokio::sync::mpsc;
-
-/// Custom 4-lane agent form payload submitted from the Agents pane.
-#[derive(Clone, Debug)]
-pub enum CustomLaneForm {
-    Cli { pty: bool, prompt_args: Vec<String> },
-    Acp { prefer_load: bool },
-    Rpc { prompt_method: String },
-    Serve,
-}
-
-#[derive(Clone, Debug)]
-pub struct CustomAgentInput {
-    pub id: String,
-    pub display_name: String,
-    pub program: String,
-    pub spawn_args: Vec<String>,
-    pub lane: CustomLaneForm,
-    pub is_update: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct ProfileFormInput {
-    pub profile_id: String,
-    pub agent_id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub mode: Option<String>,
-    pub permission: Option<String>,
-    pub instructions: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ProfileView {
-    pub profile: Profile,
-    pub enabled: bool,
-    pub description: Option<String>,
-    pub transport: Option<String>,
-    pub detected: Option<String>,
-    pub lanes: Vec<AgentLaneSummary>,
-}
-
-#[derive(Clone, Debug)]
-pub struct AgentEntryView {
-    pub id: String,
-    pub spec: AgentSpec,
-    pub is_card: bool,
-}
 
 #[derive(Clone, Debug)]
 pub struct BackendSnapshot {
@@ -91,13 +40,13 @@ pub struct BackendSnapshot {
     pub stopping_runtime: bool,
     pub config: ManagedConfig,
     pub sandbox_posture: SandboxPostureReport,
-    pub signature_policy: Option<serde_json::Value>,
     pub tasks: Vec<ManagedJournalRecord>,
     pub active_task_ids: Vec<String>,
     pub pending_permissions: Vec<LivePermissionRequest>,
-    pub profiles: Vec<ProfileView>,
-    pub agents: Vec<AgentEntryView>,
-    pub discovered_cards: Vec<AgentCardAvailability>,
+    pub mailbox_items: Vec<MailboxSummary>,
+    pub selected_mailbox_record: Option<MailboxRecord>,
+    pub pipelines: Vec<PipelineLedgerRecord>,
+    pub virtual_agent_custody: VirtualAgentCustodySummary,
 }
 
 pub enum WorkerCommand {
@@ -110,7 +59,16 @@ pub enum WorkerCommand {
         label: String,
     },
     RefreshAll,
-    DiscoverAgents,
+    SyncMailbox,
+    SelectMailboxItem {
+        item_id: Option<String>,
+    },
+    ClaimMailboxItem {
+        item_id: String,
+    },
+    AckMailboxItem {
+        item_id: String,
+    },
     InitOrigin {
         origin: String,
         allow_loopback: bool,
@@ -134,33 +92,6 @@ pub enum WorkerCommand {
         permission_id: String,
         resolution: ExecutionPermissionResolution,
     },
-    EnrollCard {
-        card_id: String,
-    },
-    SelectAgentLane {
-        agent_id: String,
-        lane_index: usize,
-    },
-    SaveCustomAgent {
-        input: CustomAgentInput,
-    },
-    RemoveAgent {
-        agent_id: String,
-    },
-    UpsertProfile {
-        input: ProfileFormInput,
-    },
-    SetProfileEnabled {
-        profile_id: String,
-        enabled: bool,
-    },
-    RemoveProfile {
-        profile_id: String,
-    },
-    StoreSecret {
-        reference: String,
-        value: String,
-    },
     SaveAgentCapability {
         capability_id: String,
         profile_id: String,
@@ -173,22 +104,6 @@ pub enum WorkerCommand {
         enabled: bool,
     },
     RemoveAgentCapability {
-        capability_id: String,
-    },
-    SaveCommandCapability {
-        capability_id: String,
-        label: String,
-        executable: String,
-        argv: Vec<String>,
-        working_dir: Option<String>,
-        enabled: bool,
-        policy: ExecutionSecurityPolicy,
-    },
-    SetCommandCapabilityEnabled {
-        capability_id: String,
-        enabled: bool,
-    },
-    RemoveCommandCapability {
         capability_id: String,
     },
     SaveWorkspace {
@@ -252,7 +167,7 @@ pub fn spawn_worker(
 ) -> anyhow::Result<WorkerBridge> {
     let custody_box: Box<dyn CustodyAdapter> = select_managed_custody(&data_dir, wrap_secret)?;
     let custody: Arc<dyn CustodyAdapter> = Arc::from(custody_box);
-    let service = ManagedService::open(data_dir.clone());
+    let service = ManagedService::open(data_dir);
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WorkerCommand>();
     let (event_tx, event_rx) = mpsc::unbounded_channel::<WorkerEvent>();
@@ -309,40 +224,25 @@ async fn worker_main(
                 let _ = event_tx.send(WorkerEvent::Log(msg));
             };
 
-            let agents_path = managed_dir(service.data_dir()).join("agents.json");
-            let resolver = Arc::new(CustodySecretResolver {
-                custody: custody.clone(),
-            });
-            let registry = match FileAgentProfileRegistry::open_explicit(agents_path, resolver) {
-                Ok(reg) => reg,
-                Err(e) => {
-                    send_notice(&event_tx, NoticeTone::Error, format!("代理注册表打开失败: {e}"));
-                    return;
-                }
-            };
-
-            let mut discovered_cards: Vec<AgentCardAvailability> = registry
-                .available_agent_cards()
-                .unwrap_or_default();
             let mut runtime_slot: Option<ActiveRuntimeSlot> = None;
             let mut watched: Option<WatchedStream> = None;
+            let mut selected_mailbox_id: Option<String> = None;
             let mut login: Option<DesktopLoginTask> = None;
 
             let emit_snapshot = |runtime_slot: &Option<ActiveRuntimeSlot>,
-                                 discovered_cards: &[AgentCardAvailability]| {
+                                 selected_mailbox_id: &Option<String>| {
                 match collect_snapshot(
                     &service,
                     custody.as_ref(),
-                    &registry,
                     runtime_slot,
-                    discovered_cards,
+                    selected_mailbox_id.as_deref(),
                 ) {
                     Ok(snap) => push(WorkerEvent::Snapshot(Box::new(snap))),
                     Err(e) => push_log(format!("状态快照读取失败: {e}")),
                 }
             };
 
-            emit_snapshot(&runtime_slot, &discovered_cards);
+            emit_snapshot(&runtime_slot, &selected_mailbox_id);
 
             let mut live_tail_interval =
                 tokio::time::interval(std::time::Duration::from_millis(750));
@@ -362,7 +262,7 @@ async fn worker_main(
                         if runtime_slot.is_none()
                             && service.runtime_running().unwrap_or(false)
                         {
-                            emit_snapshot(&runtime_slot, &discovered_cards);
+                            emit_snapshot(&runtime_slot, &selected_mailbox_id);
                         }
                     }
                     result = async {
@@ -376,12 +276,12 @@ async fn worker_main(
                             Ok(Ok(receipt)) => {
                                 let _ = event_tx.send(WorkerEvent::EnrollmentConfirmed);
                                 let _ = service.sync_signature_policy(custody.as_ref()).await;
-                                send_notice(&event_tx, NoticeTone::Success, format!("登录成功，设备已登记：{}",receipt.endpoint_id));
+                                send_notice(&event_tx, NoticeTone::Success, format!("登录成功，设备已登记：{}", receipt.endpoint_id));
                             }
                             Ok(Err(e)) => send_notice(&event_tx, NoticeTone::Error, format!("桌面登录失败：{e}")),
                             Err(_) => send_notice(&event_tx, NoticeTone::Error, "桌面登录任务中断"),
                         }
-                        emit_snapshot(&runtime_slot,&discovered_cards);
+                        emit_snapshot(&runtime_slot, &selected_mailbox_id);
                     }
                     finished = async {
                         match runtime_slot.as_mut() {
@@ -402,7 +302,7 @@ async fn worker_main(
                         if let Some(w) = watched.as_mut() {
                             drain_spool_into_ui(&service, w, &event_tx);
                         }
-                        emit_snapshot(&runtime_slot, &discovered_cards);
+                        emit_snapshot(&runtime_slot, &selected_mailbox_id);
                     }
                     cmd = cmd_rx.recv() => {
                         let Some(cmd) = cmd else {
@@ -418,10 +318,9 @@ async fn worker_main(
                             &service,
                             &custody,
                             &mut login,
-                            &registry,
-                            &mut discovered_cards,
                             &mut runtime_slot,
                             &mut watched,
+                            &mut selected_mailbox_id,
                             &event_tx,
                         ).await;
                     }
@@ -433,23 +332,29 @@ async fn worker_main(
 
 fn start_runtime_slot(
     service: &ManagedService,
-    custody: &dyn CustodyAdapter,
-    registry: &Rc<FileAgentProfileRegistry>,
+    custody_handle: &Arc<dyn CustodyAdapter>,
     event_tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) -> anyhow::Result<ActiveRuntimeSlot> {
     let config = service
         .config()?
-        .ok_or_else(|| anyhow::anyhow!("请先在「接入」页配置服务端地址并完成注册"))?;
+        .ok_or_else(|| anyhow::anyhow!("请先在「接入与边界」页配置服务端地址并完成注册"))?;
     if !config.configured() {
         anyhow::bail!("设备尚未完成组织注册，请先提交注册令牌");
     }
-    let credential = device_credential(&config, custody)?;
-    let agents_dir: Rc<dyn AgentDirectory> = registry.clone();
+    let credential = device_credential(&config, custody_handle.as_ref())?;
+    let secret_resolver = Arc::new(CustodySecretResolver {
+        custody: custody_handle.clone(),
+    });
+    let agents_dir: Rc<dyn AgentDirectory> = match config.virtual_agent_home.as_deref() {
+        Some(explicit) => VirtualAgentDirectory::open_at(PathBuf::from(explicit), secret_resolver),
+        None => VirtualAgentDirectory::open_default(secret_resolver),
+    };
     let runtime = service
         .runtime(&config, &credential)?
         .with_agent_directory(agents_dir);
     let stop = runtime.stop_handle();
     let control = runtime.control_handle();
+    control.set_ui_attached(true);
     let mut rx = control.subscribe();
     let tx_clone = event_tx.clone();
     let forwarder = tokio::task::spawn_local(async move {
@@ -497,10 +402,9 @@ async fn handle_command(
     service: &ManagedService,
     custody_handle: &Arc<dyn CustodyAdapter>,
     login: &mut Option<DesktopLoginTask>,
-    registry: &Rc<FileAgentProfileRegistry>,
-    discovered_cards: &mut Vec<AgentCardAvailability>,
     runtime_slot: &mut Option<ActiveRuntimeSlot>,
     watched: &mut Option<WatchedStream>,
+    selected_mailbox_id: &mut Option<String>,
     event_tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
     let custody = custody_handle.as_ref();
@@ -549,8 +453,6 @@ async fn handle_command(
             }
         }
         WorkerCommand::FinishLogin { code } => {
-            // Explicit handoff from polling to manual recovery. Only the
-            // device holding the original credential can consume this code.
             if runtime_slot.is_some() {
                 send_notice(event_tx, NoticeTone::Warn, "请先核对正在运行的设备。");
             } else {
@@ -570,20 +472,54 @@ async fn handle_command(
                 drain_spool_into_ui(service, w, event_tx);
             }
         }
-        WorkerCommand::DiscoverAgents => match registry.available_agent_cards() {
-            Ok(cards) => {
-                let callable_count = cards.iter().filter(|c| c.callable).count();
-                *discovered_cards = cards;
+        WorkerCommand::SyncMailbox => match service.sync_mailbox(custody).await {
+            Ok(n) => send_notice(
+                event_tx,
+                NoticeTone::Success,
+                format!("信箱同步完成，新入库 {n} 条记录"),
+            ),
+            Err(e) => send_notice(event_tx, NoticeTone::Error, format!("信箱同步失败: {e}")),
+        },
+        WorkerCommand::SelectMailboxItem { item_id } => {
+            *selected_mailbox_id = item_id;
+        }
+        WorkerCommand::ClaimMailboxItem { item_id } => match service.mailbox().and_then(|store| {
+            store.claim(
+                &item_id,
+                "entry-gui-operator",
+                DEFAULT_MAILBOX_CLAIM_LEASE_MS,
+            )
+        }) {
+            Ok(_) => {
+                *selected_mailbox_id = Some(item_id.clone());
                 send_notice(
                     event_tx,
                     NoticeTone::Success,
-                    format!("本机扫描完成，发现 {callable_count} 个可调用代理"),
+                    format!("已认领信箱条目 {item_id}"),
                 );
             }
             Err(e) => send_notice(
                 event_tx,
                 NoticeTone::Error,
-                format!("扫描本机代理失败: {e}"),
+                format!("认领信箱条目失败: {e}"),
+            ),
+        },
+        WorkerCommand::AckMailboxItem { item_id } => match service
+            .mailbox()
+            .and_then(|store| store.ack(&item_id, Some("entry-gui-operator"), None, None, None))
+        {
+            Ok(_) => {
+                *selected_mailbox_id = Some(item_id.clone());
+                send_notice(
+                    event_tx,
+                    NoticeTone::Success,
+                    format!("已确认完成信箱条目 {item_id}"),
+                );
+            }
+            Err(e) => send_notice(
+                event_tx,
+                NoticeTone::Error,
+                format!("确认信箱条目失败: {e}"),
             ),
         },
         WorkerCommand::InitOrigin {
@@ -654,7 +590,7 @@ async fn handle_command(
             if runtime_slot.is_some() {
                 send_notice(event_tx, NoticeTone::Warn, "受管执行服务已在运行中");
             } else {
-                match start_runtime_slot(service, custody, registry, event_tx) {
+                match start_runtime_slot(service, custody_handle, event_tx) {
                     Ok(slot) => {
                         *runtime_slot = Some(slot);
                         send_notice(event_tx, NoticeTone::Success, "受管执行服务已启动");
@@ -697,7 +633,6 @@ async fn handle_command(
                 }
             }
         }
-
         WorkerCommand::KillTask { task_id } => {
             let killed = runtime_slot
                 .as_ref()
@@ -736,241 +671,6 @@ async fn handle_command(
                 send_notice(event_tx, NoticeTone::Warn, "本地运行实例未启动");
             }
         }
-        WorkerCommand::EnrollCard { card_id } => match registry.enroll_card(&card_id).await {
-            Ok(profile) => {
-                if let Ok(cards) = registry.available_agent_cards() {
-                    *discovered_cards = cards;
-                }
-                send_notice(
-                    event_tx,
-                    NoticeTone::Success,
-                    format!("已纳管代理 {}（默认配置 {}）", card_id, profile.id),
-                );
-            }
-            Err(e) => send_notice(event_tx, NoticeTone::Error, format!("纳管代理失败: {e}")),
-        },
-        WorkerCommand::SelectAgentLane {
-            agent_id,
-            lane_index,
-        } => match registry.select_primary_lane(&agent_id, lane_index).await {
-            Ok(spec) => {
-                if let Ok(cards) = registry.available_agent_cards() {
-                    *discovered_cards = cards;
-                }
-                send_notice(
-                    event_tx,
-                    NoticeTone::Success,
-                    format!("代理 {} 已切换至通道 {}", agent_id, lane_badge_name(&spec)),
-                );
-            }
-            Err(e) => send_notice(event_tx, NoticeTone::Error, format!("切换通道失败: {e}")),
-        },
-        WorkerCommand::SaveCustomAgent { input } => {
-            let res: anyhow::Result<()> = async {
-                let id = input.id.trim().to_string();
-                let program = input.program.trim().to_string();
-                if id.is_empty() || program.is_empty() {
-                    anyhow::bail!("代理 ID 与可执行程序路径不能为空");
-                }
-                let lane = match input.lane {
-                    CustomLaneForm::Cli { pty, prompt_args } => {
-                        let args = if prompt_args.is_empty() {
-                            vec!["{prompt}".to_string()]
-                        } else {
-                            prompt_args
-                        };
-                        LaneSpec::Cli(Box::new(CliLaneSpec {
-                            args,
-                            stream: if pty {
-                                StreamMode::Pty
-                            } else {
-                                StreamMode::Stdio
-                            },
-                            ..CliLaneSpec::default()
-                        }))
-                    }
-                    CustomLaneForm::Acp { prefer_load } => LaneSpec::Acp {
-                        mcp_servers: Vec::new(),
-                        prefer_load,
-                        auth_key: None,
-                    },
-                    CustomLaneForm::Rpc { prompt_method } => {
-                        let method = if prompt_method.trim().is_empty() {
-                            "prompt".to_string()
-                        } else {
-                            prompt_method.trim().to_string()
-                        };
-                        LaneSpec::Rpc(Box::new(RpcLaneSpec {
-                            prompt: RpcCallSpec {
-                                method,
-                                params: serde_json::json!({ "prompt": "{prompt}" }),
-                            },
-                            kill_on_cancel: true,
-                            ..RpcLaneSpec::default()
-                        }))
-                    }
-                    CustomLaneForm::Serve => LaneSpec::Serve {
-                        mcp_servers: Vec::new(),
-                    },
-                };
-                let spec = AgentSpec {
-                    id: id.clone(),
-                    client_name: (!input.display_name.trim().is_empty())
-                        .then(|| input.display_name.trim().to_string()),
-                    lane,
-                    command: CommandSpec {
-                        program,
-                        args: input.spawn_args,
-                        cwd: None,
-                        env: EnvPolicy::default(),
-                    },
-                    max_output_bytes: None,
-                };
-                if input.is_update {
-                    registry.update_agent(&id, spec).await?;
-                } else {
-                    registry.register_agent(spec).await?;
-                    let profile_name = if input.display_name.trim().is_empty() {
-                        id.clone()
-                    } else {
-                        input.display_name.trim().to_string()
-                    };
-                    if registry.profile_details(&id)?.is_none() {
-                        registry
-                            .upsert_profile(
-                                &id,
-                                ProfilePatch {
-                                    name: Some(profile_name),
-                                    agent: Some(id.clone()),
-                                    ..ProfilePatch::default()
-                                },
-                            )
-                            .await?;
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "自定义代理配置已保存"),
-                Err(e) => send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("保存自定义代理失败: {e}"),
-                ),
-            }
-        }
-        WorkerCommand::RemoveAgent { agent_id } => match registry.remove_agent(&agent_id).await {
-            Ok(true) => {
-                if let Ok(cards) = registry.available_agent_cards() {
-                    *discovered_cards = cards;
-                }
-                send_notice(
-                    event_tx,
-                    NoticeTone::Success,
-                    format!("已移除代理 {agent_id}"),
-                );
-            }
-            Ok(false) => send_notice(event_tx, NoticeTone::Warn, "未找到该代理"),
-            Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除代理失败: {e}")),
-        },
-        WorkerCommand::UpsertProfile { input } => {
-            let res: anyhow::Result<()> = async {
-                let pid = input.profile_id.trim();
-                let aid = input.agent_id.trim();
-                if pid.is_empty() || aid.is_empty() {
-                    anyhow::bail!("Profile ID 与关联代理不能为空");
-                }
-                let mut patch = registry
-                    .profile_details(pid)?
-                    .map(|(existing, _, _)| existing.to_patch())
-                    .unwrap_or_default();
-                patch.agent = Some(aid.to_string());
-                patch.name = Some(if input.name.trim().is_empty() {
-                    pid.to_string()
-                } else {
-                    input.name.trim().to_string()
-                });
-                patch.model = clean_opt(input.model);
-                patch.effort = clean_opt(input.effort);
-                patch.mode = clean_opt(input.mode);
-                patch.permission = clean_opt(input.permission);
-                patch.instructions = clean_opt(input.instructions);
-                registry.upsert_profile(pid, patch).await?;
-                registry
-                    .set_profile_description(pid, clean_opt(input.description))
-                    .await?;
-                Ok(())
-            }
-            .await;
-            match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "Profile 配置已保存"),
-                Err(e) => send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("保存 Profile 失败: {e}"),
-                ),
-            }
-        }
-        WorkerCommand::SetProfileEnabled {
-            profile_id,
-            enabled,
-        } => {
-            if let Err(e) = registry.set_profile_enabled(&profile_id, enabled).await {
-                send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("更新启用状态失败: {e}"),
-                );
-            }
-        }
-        WorkerCommand::RemoveProfile { profile_id } => {
-            let referenced = service.config().ok().flatten().is_some_and(|cfg| {
-                cfg.agent_profiles
-                    .iter()
-                    .any(|c| c.profile_id == profile_id)
-            });
-            if referenced {
-                send_notice(
-                    event_tx,
-                    NoticeTone::Warn,
-                    "请先撤销该 Profile 关联的受管能力发布，再删除 Profile",
-                );
-            } else {
-                match registry.remove_profile(&profile_id).await {
-                    Ok(true) => send_notice(
-                        event_tx,
-                        NoticeTone::Success,
-                        format!("已删除 Profile {profile_id}"),
-                    ),
-                    Ok(false) => send_notice(event_tx, NoticeTone::Warn, "Profile 不存在"),
-                    Err(e) => send_notice(
-                        event_tx,
-                        NoticeTone::Error,
-                        format!("删除 Profile 失败: {e}"),
-                    ),
-                }
-            }
-        }
-        WorkerCommand::StoreSecret { reference, value } => {
-            let ref_trimmed = reference.trim();
-            if value.is_empty() {
-                send_notice(event_tx, NoticeTone::Warn, "凭据值不能为空");
-            } else {
-                let res = assert_custody_ref(ref_trimmed)
-                    .and_then(|valid_ref| custody.store_secret(valid_ref, value.as_bytes()));
-                match res {
-                    Ok(()) => send_notice(
-                        event_tx,
-                        NoticeTone::Success,
-                        format!("密钥引用 {ref_trimmed} 已安全写入系统凭据库"),
-                    ),
-                    Err(e) => {
-                        send_notice(event_tx, NoticeTone::Error, format!("写入凭据失败: {e}"))
-                    }
-                }
-            }
-        }
         WorkerCommand::SaveAgentCapability {
             capability_id,
             profile_id,
@@ -978,49 +678,57 @@ async fn handle_command(
             enabled,
             policy,
         } => {
-            let cap_id = capability_id.trim().to_string();
-            let prof_id = profile_id.trim().to_string();
+            let cid = capability_id.trim().to_string();
+            let pid = profile_id.trim().to_string();
             let lbl = if label.trim().is_empty() {
-                cap_id.clone()
+                cid.clone()
             } else {
                 label.trim().to_string()
             };
-            let res = mutate_managed_config(service, runtime_slot, |config| {
-                if let Some(existing) = config
-                    .agent_profiles
-                    .iter_mut()
-                    .find(|a| a.capability_id == cap_id)
-                {
-                    existing.profile_id = prof_id;
-                    existing.label = lbl;
-                    existing.enabled = enabled;
-                    existing.revision = existing.revision.saturating_add(1);
-                } else {
-                    config.agent_profiles.push(ManagedAgentSpec {
-                        capability_id: cap_id.clone(),
-                        profile_id: prof_id,
-                        label: lbl,
-                        revision: 1,
-                        enabled,
-                    });
+            if cid.is_empty() || pid.is_empty() {
+                send_notice(
+                    event_tx,
+                    NoticeTone::Warn,
+                    "请填写能力 ID 与 Virtual-Agent 绑定/配置选择器",
+                );
+            } else {
+                let res = mutate_managed_config(service, runtime_slot, |config| {
+                    if let Some(existing) = config
+                        .agent_profiles
+                        .iter_mut()
+                        .find(|c| c.capability_id == cid)
+                    {
+                        existing.profile_id = pid;
+                        existing.label = lbl;
+                        existing.enabled = enabled;
+                        existing.revision = existing.revision.saturating_add(1);
+                    } else {
+                        config.agent_profiles.push(ManagedAgentSpec {
+                            capability_id: cid.clone(),
+                            profile_id: pid,
+                            label: lbl,
+                            revision: 1,
+                            enabled,
+                        });
+                    }
+                    config
+                        .security
+                        .capability_policies
+                        .insert(cid.clone(), policy);
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => send_notice(
+                        event_tx,
+                        NoticeTone::Success,
+                        format!("已保存代理能力映射 {cid}"),
+                    ),
+                    Err(e) => send_notice(
+                        event_tx,
+                        NoticeTone::Error,
+                        format!("保存代理能力映射失败: {e}"),
+                    ),
                 }
-                config
-                    .security
-                    .capability_policies
-                    .insert(cap_id.clone(), policy);
-                Ok(())
-            });
-            match res {
-                Ok(()) => send_notice(
-                    event_tx,
-                    NoticeTone::Success,
-                    format!("受管代理能力 {cap_id} 已保存"),
-                ),
-                Err(e) => send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("保存代理能力失败: {e}"),
-                ),
             }
         }
         WorkerCommand::SetAgentCapabilityEnabled {
@@ -1028,12 +736,12 @@ async fn handle_command(
             enabled,
         } => {
             let res = mutate_managed_config(service, runtime_slot, |config| {
-                if let Some(existing) = config
+                if let Some(cap) = config
                     .agent_profiles
                     .iter_mut()
-                    .find(|a| a.capability_id == capability_id)
+                    .find(|c| c.capability_id == capability_id)
                 {
-                    existing.enabled = enabled;
+                    cap.enabled = enabled;
                 }
                 Ok(())
             });
@@ -1041,7 +749,7 @@ async fn handle_command(
                 send_notice(
                     event_tx,
                     NoticeTone::Error,
-                    format!("切换能力开关失败: {e}"),
+                    format!("更新能力状态失败: {e}"),
                 );
             }
         }
@@ -1049,110 +757,17 @@ async fn handle_command(
             let res = mutate_managed_config(service, runtime_slot, |config| {
                 config
                     .agent_profiles
-                    .retain(|a| a.capability_id != capability_id);
+                    .retain(|c| c.capability_id != capability_id);
                 config.security.capability_policies.remove(&capability_id);
-                Ok(())
-            });
-            match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "已移除受管代理能力"),
-                Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除失败: {e}")),
-            }
-        }
-        WorkerCommand::SaveCommandCapability {
-            capability_id,
-            label,
-            executable,
-            argv,
-            working_dir,
-            enabled,
-            policy,
-        } => {
-            let cap_id = capability_id.trim().to_string();
-            let exe = executable.trim().to_string();
-            let lbl = if label.trim().is_empty() {
-                cap_id.clone()
-            } else {
-                label.trim().to_string()
-            };
-            let res = mutate_managed_config(service, runtime_slot, |config| {
-                let wd = clean_opt(working_dir);
-                if let Some(existing) = config
-                    .commands
-                    .iter_mut()
-                    .find(|c| c.capability_id == cap_id)
-                {
-                    existing.label = lbl;
-                    existing.executable = exe;
-                    existing.argv = argv;
-                    existing.working_dir = wd;
-                    existing.enabled = enabled;
-                    existing.revision = existing.revision.saturating_add(1);
-                } else {
-                    config.commands.push(ManagedCommandSpec {
-                        capability_id: cap_id.clone(),
-                        label: lbl,
-                        executable: exe,
-                        argv,
-                        working_dir: wd,
-                        env: Default::default(),
-                        input_schema: serde_json::json!({
-                            "type": "object",
-                            "additionalProperties": true
-                        }),
-                        revision: 1,
-                        enabled,
-                    });
-                }
-                config
-                    .security
-                    .capability_policies
-                    .insert(cap_id.clone(), policy);
                 Ok(())
             });
             match res {
                 Ok(()) => send_notice(
                     event_tx,
                     NoticeTone::Success,
-                    format!("命令能力 {cap_id} 已保存"),
+                    format!("已移除能力 {capability_id}"),
                 ),
-                Err(e) => send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("保存命令能力失败: {e}"),
-                ),
-            }
-        }
-        WorkerCommand::SetCommandCapabilityEnabled {
-            capability_id,
-            enabled,
-        } => {
-            let res = mutate_managed_config(service, runtime_slot, |config| {
-                if let Some(existing) = config
-                    .commands
-                    .iter_mut()
-                    .find(|c| c.capability_id == capability_id)
-                {
-                    existing.enabled = enabled;
-                }
-                Ok(())
-            });
-            if let Err(e) = res {
-                send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("切换命令能力失败: {e}"),
-                );
-            }
-        }
-        WorkerCommand::RemoveCommandCapability { capability_id } => {
-            let res = mutate_managed_config(service, runtime_slot, |config| {
-                config.commands.retain(|c| c.capability_id != capability_id);
-                config.security.capability_policies.remove(&capability_id);
-                Ok(())
-            });
-            match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "已移除受管命令能力"),
-                Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除失败: {e}")),
+                Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除能力失败: {e}")),
             }
         }
         WorkerCommand::SaveWorkspace {
@@ -1160,42 +775,42 @@ async fn handle_command(
             label,
             path,
         } => {
-            let ws_id = workspace_id.trim().to_string();
-            let ws_path = path.trim().to_string();
+            let wid = workspace_id.trim().to_string();
+            let p = path.trim().to_string();
             let lbl = if label.trim().is_empty() {
-                ws_id.clone()
+                wid.clone()
             } else {
                 label.trim().to_string()
             };
-            let res = mutate_managed_config(service, runtime_slot, |config| {
-                let p = PathBuf::from(&ws_path);
-                if !p.is_absolute() || !p.is_dir() {
-                    anyhow::bail!("工作区路径必须是本机已存在的绝对目录");
+            if wid.is_empty() || p.is_empty() {
+                send_notice(event_tx, NoticeTone::Warn, "请填写工作区 ID 与本地绝对目录");
+            } else {
+                let res = mutate_managed_config(service, runtime_slot, |config| {
+                    if let Some(existing) =
+                        config.workspaces.iter_mut().find(|w| w.workspace_id == wid)
+                    {
+                        existing.label = lbl;
+                        existing.path = p;
+                    } else {
+                        config.workspaces.push(ManagedWorkspaceSpec {
+                            workspace_id: wid.clone(),
+                            label: lbl,
+                            path: p,
+                            hint: None,
+                        });
+                    }
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => send_notice(
+                        event_tx,
+                        NoticeTone::Success,
+                        format!("已保存工作区映射 {wid}"),
+                    ),
+                    Err(e) => {
+                        send_notice(event_tx, NoticeTone::Error, format!("保存工作区失败: {e}"))
+                    }
                 }
-                if let Some(existing) = config
-                    .workspaces
-                    .iter_mut()
-                    .find(|w| w.workspace_id == ws_id)
-                {
-                    existing.label = lbl;
-                    existing.path = ws_path;
-                } else {
-                    config.workspaces.push(ManagedWorkspaceSpec {
-                        workspace_id: ws_id.clone(),
-                        label: lbl,
-                        path: ws_path,
-                        hint: None,
-                    });
-                }
-                Ok(())
-            });
-            match res {
-                Ok(()) => send_notice(
-                    event_tx,
-                    NoticeTone::Success,
-                    format!("工作区边界 {ws_id} 已保存"),
-                ),
-                Err(e) => send_notice(event_tx, NoticeTone::Error, format!("保存工作区失败: {e}")),
             }
         }
         WorkerCommand::RemoveWorkspace { workspace_id } => {
@@ -1204,7 +819,11 @@ async fn handle_command(
                 Ok(())
             });
             match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "工作区声明已移除"),
+                Ok(()) => send_notice(
+                    event_tx,
+                    NoticeTone::Success,
+                    format!("已移除工作区 {workspace_id}"),
+                ),
                 Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除工作区失败: {e}")),
             }
         }
@@ -1213,30 +832,63 @@ async fn handle_command(
                 config.security.require_signature = required;
                 Ok(())
             });
-            if let Err(e) = res {
-                send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("更新强制验签开关失败: {e}"),
-                );
-            }
-        }
-        WorkerCommand::AddTrustedKey { key } => {
-            let res = mutate_managed_config(service, runtime_slot, |config| {
-                config
-                    .security
-                    .trusted_keys
-                    .retain(|k| k.key_id != key.key_id);
-                config.security.trusted_keys.push(key);
-                Ok(())
-            });
             match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "可信 Ed25519 公钥已固定"),
+                Ok(()) => send_notice(
+                    event_tx,
+                    NoticeTone::Success,
+                    if required {
+                        "已开启全局强制 ML-DSA-87 验签"
+                    } else {
+                        "已调整全局验签策略"
+                    },
+                ),
                 Err(e) => send_notice(
                     event_tx,
                     NoticeTone::Error,
-                    format!("添加可信公钥失败: {e}"),
+                    format!("更新验签策略失败: {e}"),
                 ),
+            }
+        }
+        WorkerCommand::AddTrustedKey { key } => {
+            let kid = key.key_id.trim().to_string();
+            if kid.is_empty() || key.public_key.trim().is_empty() {
+                send_notice(
+                    event_tx,
+                    NoticeTone::Warn,
+                    "请填写密钥 ID 与 ML-DSA-87 公钥",
+                );
+            } else {
+                let res = mutate_managed_config(service, runtime_slot, |config| {
+                    let clean_key = TrustedSigningKey {
+                        key_id: kid.clone(),
+                        alg: "ml-dsa-87".to_string(),
+                        public_key: key.public_key.trim().to_string(),
+                        label: clean_opt(key.label),
+                    };
+                    if let Some(existing) = config
+                        .security
+                        .trusted_keys
+                        .iter_mut()
+                        .find(|k| k.key_id == kid)
+                    {
+                        *existing = clean_key;
+                    } else {
+                        config.security.trusted_keys.push(clean_key);
+                    }
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => send_notice(
+                        event_tx,
+                        NoticeTone::Success,
+                        format!("已固定 ML-DSA-87 信任密钥 {kid}"),
+                    ),
+                    Err(e) => send_notice(
+                        event_tx,
+                        NoticeTone::Error,
+                        format!("添加信任密钥失败: {e}"),
+                    ),
+                }
             }
         }
         WorkerCommand::RemoveTrustedKey { key_id } => {
@@ -1245,8 +897,12 @@ async fn handle_command(
                 Ok(())
             });
             match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "已移除固定公钥"),
-                Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除公钥失败: {e}")),
+                Ok(()) => send_notice(
+                    event_tx,
+                    NoticeTone::Success,
+                    format!("已移除信任密钥 {key_id}"),
+                ),
+                Err(e) => send_notice(event_tx, NoticeTone::Error, format!("移除密钥失败: {e}")),
             }
         }
         WorkerCommand::UpdateRuntimeTuning {
@@ -1255,30 +911,31 @@ async fn handle_command(
             heartbeat_ms,
         } => {
             let res = mutate_managed_config(service, runtime_slot, |config| {
-                config.concurrency = None;
-                config.max_concurrent_tasks = concurrency;
+                config.max_concurrent_tasks = None;
+                config.concurrency = concurrency;
                 config.poll_wait_ms = poll_wait_ms;
                 config.heartbeat_ms = heartbeat_ms;
                 Ok(())
             });
             match res {
-                Ok(()) => send_notice(event_tx, NoticeTone::Success, "运行调度参数已更新"),
-                Err(e) => send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("更新运行参数失败: {e}"),
-                ),
+                Ok(()) => send_notice(event_tx, NoticeTone::Success, "执行调度参数已生效"),
+                Err(e) => send_notice(event_tx, NoticeTone::Error, format!("调度参数不合法: {e}")),
             }
         }
     }
 
     if need_snapshot {
-        match collect_snapshot(service, custody, registry, runtime_slot, discovered_cards) {
+        match collect_snapshot(
+            service,
+            custody,
+            runtime_slot,
+            selected_mailbox_id.as_deref(),
+        ) {
             Ok(snap) => {
                 let _ = event_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
             }
             Err(e) => {
-                let _ = event_tx.send(WorkerEvent::Log(format!("状态刷新失败: {e}")));
+                let _ = event_tx.send(WorkerEvent::Log(format!("状态快照刷新失败: {e}")));
             }
         }
     }
@@ -1289,31 +946,24 @@ fn drain_spool_into_ui(
     watched: &mut WatchedStream,
     event_tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
-    // Read up to 4 chunks per drain pass so large build logs catch up smoothly
-    // without blocking the worker loop.
-    for _ in 0..4 {
-        match service.task_output(
-            &watched.task_id,
-            watched.stream,
-            watched.next_offset,
-            32_768,
-        ) {
-            Ok(chunk) => {
-                let progressed = chunk.next_offset > watched.next_offset;
-                let first_empty = watched.next_offset == 0 && chunk.bytes.is_empty();
-                watched.next_offset = chunk.next_offset;
-                if progressed || first_empty {
-                    let _ = event_tx.send(WorkerEvent::TaskOutput {
-                        task_id: watched.task_id.clone(),
-                        stream: watched.stream,
-                        chunk: chunk.clone(),
-                    });
-                }
-                if !progressed || chunk.next_offset >= chunk.total_bytes {
-                    break;
-                }
-            }
-            Err(_) => break,
+    while let Ok(chunk) = service.task_output(
+        &watched.task_id,
+        watched.stream,
+        watched.next_offset,
+        16_384,
+    ) {
+        let progressed = chunk.next_offset > watched.next_offset;
+        let first_empty = watched.next_offset == 0 && chunk.bytes.is_empty();
+        watched.next_offset = chunk.next_offset;
+        if progressed || first_empty {
+            let _ = event_tx.send(WorkerEvent::TaskOutput {
+                task_id: watched.task_id.clone(),
+                stream: watched.stream,
+                chunk: chunk.clone(),
+            });
+        }
+        if !progressed || chunk.next_offset >= chunk.total_bytes {
+            break;
         }
     }
 }
@@ -1321,9 +971,8 @@ fn drain_spool_into_ui(
 fn collect_snapshot(
     service: &ManagedService,
     custody: &dyn CustodyAdapter,
-    registry: &Rc<FileAgentProfileRegistry>,
     runtime_slot: &Option<ActiveRuntimeSlot>,
-    discovered_cards: &[AgentCardAvailability],
+    selected_mailbox_id: Option<&str>,
 ) -> anyhow::Result<BackendSnapshot> {
     let mut status = service.status()?;
     let gui_owns_runtime = runtime_slot.is_some();
@@ -1333,7 +982,6 @@ fn collect_snapshot(
     let stopping_runtime = runtime_slot.as_ref().is_some_and(|s| s.stopping);
     let config = service.config()?.unwrap_or_default();
     let sandbox_posture = service.sandbox_posture();
-    let signature_policy = service.signature_policy()?;
     let tasks = service.tasks().unwrap_or_default();
     let (active_task_ids, pending_permissions) = match runtime_slot {
         Some(slot) => (
@@ -1343,43 +991,21 @@ fn collect_snapshot(
         None => (Vec::new(), Vec::new()),
     };
 
-    let raw_agents = registry.list_agents().unwrap_or_default();
-    let card_ids: std::collections::HashSet<&str> =
-        discovered_cards.iter().map(|c| c.id.as_str()).collect();
+    let mailbox_store = service.mailbox().ok();
+    let mailbox_items = mailbox_store
+        .as_ref()
+        .and_then(|s| s.list(&MailboxListFilter::default()).ok())
+        .unwrap_or_default();
+    let effective_mailbox_id = selected_mailbox_id
+        .map(str::to_string)
+        .or_else(|| mailbox_items.first().map(|m| m.item_id.clone()));
+    let selected_mailbox_record = match (&mailbox_store, effective_mailbox_id.as_deref()) {
+        (Some(store), Some(id)) => store.read(id).ok().flatten(),
+        _ => None,
+    };
 
-    let mut agents = Vec::with_capacity(raw_agents.len());
-    for spec in raw_agents {
-        let is_card = card_ids.contains(spec.id.as_str());
-        agents.push(AgentEntryView {
-            id: spec.id.clone(),
-            spec,
-            is_card,
-        });
-    }
-
-    let raw_profiles = registry.list_profiles().unwrap_or_default();
-    let mut profiles = Vec::with_capacity(raw_profiles.len());
-    for p in raw_profiles {
-        let (_, enabled, description) = registry
-            .profile_details(&p.id)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| (p.clone(), true, None));
-        let lanes = registry.agent_lanes(&p.agent).unwrap_or_default();
-        let transport = lanes.iter().find(|l| l.is_primary).map(lane_summary_label);
-        let detected = discovered_cards
-            .iter()
-            .find(|c| c.id == p.agent)
-            .and_then(|c| c.detected.clone());
-        profiles.push(ProfileView {
-            profile: p,
-            enabled,
-            description,
-            transport,
-            detected,
-            lanes,
-        });
-    }
+    let pipelines = service.pipelines().unwrap_or_default();
+    let virtual_agent_custody = service.virtual_agent_custody_status()?;
 
     Ok(BackendSnapshot {
         data_dir: service.data_dir().to_path_buf(),
@@ -1390,38 +1016,14 @@ fn collect_snapshot(
         stopping_runtime,
         config,
         sandbox_posture,
-        signature_policy,
         tasks,
         active_task_ids,
         pending_permissions,
-        profiles,
-        agents,
-        discovered_cards: discovered_cards.to_vec(),
+        mailbox_items,
+        selected_mailbox_record,
+        pipelines,
+        virtual_agent_custody,
     })
-}
-
-pub fn lane_summary_label(lane: &AgentLaneSummary) -> String {
-    if lane.transport == "cli" && lane.pty {
-        "PTY/CLI".to_string()
-    } else {
-        match lane.transport.as_str() {
-            "cli" => "CLI".to_string(),
-            "acp" => "ACP".to_string(),
-            "rpc" => "RPC".to_string(),
-            "serve" => "Serve".to_string(),
-            other => other.to_uppercase(),
-        }
-    }
-}
-
-fn lane_badge_name(spec: &AgentSpec) -> &'static str {
-    match &spec.lane {
-        LaneSpec::Cli(cli) if cli.stream == StreamMode::Pty => "PTY/CLI",
-        LaneSpec::Cli(_) => "CLI",
-        LaneSpec::Acp { .. } => "ACP",
-        LaneSpec::Rpc(_) => "RPC",
-        LaneSpec::Serve { .. } => "Serve",
-    }
 }
 
 fn clean_opt(val: Option<String>) -> Option<String> {

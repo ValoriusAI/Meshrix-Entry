@@ -387,6 +387,66 @@ impl ManagedService {
         crate::sandbox::probe_sandbox_posture()
     }
 
+    /// Durable local Mailbox store rooted under `managed/mailbox/`.
+    pub fn mailbox(&self) -> Result<super::mailbox::MailboxStore> {
+        super::mailbox::MailboxStore::open(&self.data_dir)
+    }
+
+    /// Durable `meshrix.policy.v2` pipeline checkpoint ledgers, newest first.
+    pub fn pipelines(&self) -> Result<Vec<super::pipeline::PipelineLedgerRecord>> {
+        super::pipeline::list_pipeline_ledgers(&self.data_dir)
+    }
+
+    /// Read-only `Virtual-Agent` custody & `registry.seal.json` tamper-evident
+    /// seal health snapshot (honoring `ManagedConfig.virtual_agent_home` when set).
+    pub fn virtual_agent_custody_status(
+        &self,
+    ) -> Result<crate::agent::virtual_bridge::VirtualAgentCustodySummary> {
+        let root = self
+            .config()?
+            .and_then(|c| c.virtual_agent_home)
+            .map(PathBuf::from)
+            .unwrap_or_else(virtual_agent::Store::default_root);
+        Ok(crate::agent::virtual_bridge::inspect_virtual_agent_custody(
+            &root,
+        ))
+    }
+
+    /// Pull inbound Mailbox items from `/api/endpoints/worker/mailbox/poll` and
+    /// persist verified items durably on disk.
+    pub async fn sync_mailbox(&self, custody: &dyn CustodyAdapter) -> Result<usize> {
+        let config = self.config()?.ok_or_else(|| {
+            entry_error(
+                "managed_not_configured",
+                "The managed origin must be configured before syncing the mailbox.",
+            )
+        })?;
+        if !config.configured() {
+            return Err(entry_error(
+                "managed_not_enrolled",
+                "The managed device must be enrolled before syncing the mailbox.",
+            ));
+        }
+        let credential = device_credential(&config, custody)?;
+        let transport = self.transport(&config, Some(&credential))?;
+        let store = self.mailbox()?;
+        let acked = store.acked_item_ids(128).unwrap_or_default();
+        let req = super::mailbox::MailboxPollRequest {
+            batch_size: 32,
+            acknowledged_item_ids: acked,
+        };
+        let Some(resp) = transport.poll_mailbox(&req).await? else {
+            return Ok(0);
+        };
+        let mut ingested = 0usize;
+        for item in &resp.items {
+            if store.ingest_wire_item(item, &config).is_ok() {
+                ingested += 1;
+            }
+        }
+        Ok(ingested)
+    }
+
     /// Cached organization signature policy sheet stored on this device.
     pub fn signature_policy(&self) -> Result<Option<serde_json::Value>> {
         super::signature::load_signature_policy(&self.data_dir)

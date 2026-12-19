@@ -1,9 +1,12 @@
 //! Meshrix Entry — managed-device CLI on `entry-core`.
 //!
-//! The `managed` command family covers the organization-governed device
-//! lifecycle: configure the Meshrix server origin, enroll with an
-//! organization token, run the canonical managed runtime, and read durable
-//! task records and spooled output.
+//! Command families:
+//! - `managed`  organization-governed device lifecycle: configure the Meshrix
+//!   server origin, enroll with an organization token, run the canonical managed
+//!   runtime, and read durable task records and spooled output.
+//! - `mailbox`  active local scanner and stdio JSON-RPC / MCP server over the
+//!   durable Endpoint Mailbox (`list`, `read`, `claim`, `ack`, `apply-patch`,
+//!   `mcp` / `serve-stdio`).
 
 use std::path::PathBuf;
 
@@ -40,6 +43,12 @@ enum Command {
     Managed {
         #[command(subcommand)]
         command: ManagedCommand,
+    },
+    /// Durable Endpoint Mailbox active scanner and stdio JSON-RPC / MCP server
+    /// for scheduled local Agents.
+    Mailbox {
+        #[command(subcommand)]
+        command: MailboxCommand,
     },
 }
 
@@ -89,6 +98,77 @@ enum ManagedCommand {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum MailboxCommand {
+    /// List durable Mailbox items (`policy`, `dispatch`, `step-ready`, `verdict`, `patch`, `approval`).
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        workflow_id: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a durable Mailbox item by `itemId` (including decoded UTF-8 patch text).
+    Read {
+        #[arg(long)]
+        item_id: String,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Claim an unacknowledged Mailbox item under a bounded lease token.
+    Claim {
+        #[arg(long)]
+        item_id: String,
+        #[arg(long, default_value = "local-agent")]
+        claimant: String,
+        #[arg(long, default_value_t = 300_000)]
+        lease_ms: u64,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Acknowledge completion of a Mailbox item.
+    Ack {
+        #[arg(long)]
+        item_id: String,
+        #[arg(long)]
+        claimant: Option<String>,
+        #[arg(long)]
+        claim_token: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        applied_commit_sha: Option<String>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a validated `<= 128 KiB` unified git text patch from the Mailbox in an isolated worktree.
+    ApplyPatch {
+        #[arg(long)]
+        item_id: String,
+        #[arg(long)]
+        worktree: PathBuf,
+        #[arg(long)]
+        task_id: Option<String>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve the local stdio JSON-RPC 2.0 / MCP active Mailbox scanner (`serve-stdio` alias).
+    #[command(visible_alias = "serve-stdio")]
+    Mcp,
+}
+
 fn data_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
     cli.data_dir
         .clone()
@@ -115,22 +195,154 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
 
-    let Command::Managed { command } = &cli.command;
-    run_managed(&cli, command).await
+    match &cli.command {
+        Command::Managed { command } => run_managed(&cli, command).await,
+        Command::Mailbox { command } => mailbox_ops::run(&data_dir(&cli)?, command),
+    }
+}
+
+/* --------------------------- mailbox scanner --------------------------- */
+
+mod mailbox_ops {
+    use std::io::BufReader;
+    use std::path::Path;
+
+    use anyhow::bail;
+    use serde_json::json;
+
+    use meshrix_entry_core::managed::mailbox::{
+        MailboxItemKind, MailboxItemState, MailboxListFilter, MailboxStore,
+    };
+    use meshrix_entry_core::managed::mailbox_rpc::serve_mailbox_stdio;
+    use meshrix_entry_core::managed::pipeline::apply_mailbox_patch_in_worktree;
+
+    use super::MailboxCommand;
+
+    pub fn run(data_dir: &Path, command: &MailboxCommand) -> anyhow::Result<()> {
+        if matches!(command, MailboxCommand::Mcp) {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let reader = BufReader::new(stdin.lock());
+            let writer = stdout.lock();
+            serve_mailbox_stdio(data_dir, reader, writer)?;
+            return Ok(());
+        }
+
+        let output = execute_to_value(data_dir, command)?;
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        Ok(())
+    }
+
+    pub fn execute_to_value(
+        data_dir: &Path,
+        command: &MailboxCommand,
+    ) -> anyhow::Result<serde_json::Value> {
+        let store = MailboxStore::open(data_dir)?;
+        match command {
+            MailboxCommand::List {
+                kind,
+                state,
+                task_id,
+                workflow_id,
+                limit,
+                json: _,
+            } => {
+                let parsed_kind = match kind.as_deref() {
+                    Some(raw) => Some(
+                        MailboxItemKind::parse(raw)
+                            .ok_or_else(|| anyhow::anyhow!("unknown mailbox kind '{raw}'"))?,
+                    ),
+                    None => None,
+                };
+                let parsed_state = match state.as_deref() {
+                    Some(raw) => Some(
+                        MailboxItemState::parse(raw)
+                            .ok_or_else(|| anyhow::anyhow!("unknown mailbox state '{raw}'"))?,
+                    ),
+                    None => None,
+                };
+                let items = store.list(&MailboxListFilter {
+                    kind: parsed_kind,
+                    state: parsed_state,
+                    task_id: task_id.clone(),
+                    workflow_id: workflow_id.clone(),
+                    limit: *limit,
+                })?;
+                Ok(json!({ "items": items }))
+            }
+            MailboxCommand::Read { item_id, json: _ } => {
+                let Some(item) = store.read(item_id)? else {
+                    bail!("mailbox_item_not_found: {item_id}");
+                };
+                Ok(json!({ "item": item }))
+            }
+            MailboxCommand::Claim {
+                item_id,
+                claimant,
+                lease_ms,
+                json: _,
+            } => {
+                let item = store.claim(item_id, claimant, *lease_ms)?;
+                Ok(json!({ "item": item }))
+            }
+            MailboxCommand::Ack {
+                item_id,
+                claimant,
+                claim_token,
+                note,
+                applied_commit_sha,
+                json: _,
+            } => {
+                let item = store.ack(
+                    item_id,
+                    claimant.as_deref(),
+                    claim_token.as_deref(),
+                    note.as_deref(),
+                    applied_commit_sha.as_deref(),
+                )?;
+                Ok(json!({ "item": item }))
+            }
+            MailboxCommand::ApplyPatch {
+                item_id,
+                worktree,
+                task_id,
+                json: _,
+            } => {
+                if !worktree.is_absolute() {
+                    bail!("--worktree must be an absolute directory path");
+                }
+                let snap = apply_mailbox_patch_in_worktree(
+                    data_dir,
+                    &store,
+                    item_id,
+                    worktree,
+                    task_id.as_deref(),
+                )?;
+                Ok(json!({
+                    "itemId": item_id,
+                    "headSha": snap.head_sha,
+                    "treeSha": snap.tree_sha,
+                    "clean": snap.clean,
+                    "requiresPrivacyGateReaudit": true,
+                }))
+            }
+            MailboxCommand::Mcp => Ok(json!({})),
+        }
+    }
 }
 
 /* --------------------------- managed lifecycle --------------------------- */
 
 mod managed_ops {
     use std::io::{IsTerminal, Read};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use anyhow::{bail, Context};
     use serde_json::{json, Value};
 
     use meshrix_entry_core::managed::config::{
-        device_credential, load_managed_config, managed_dir, save_managed_config,
-        select_managed_custody, set_server_origin, ManagedConfig,
+        device_credential, load_managed_config, save_managed_config, select_managed_custody,
+        set_server_origin, ManagedConfig,
     };
     use meshrix_entry_core::managed::runtime::{published_capabilities, ManagedRuntime};
     use meshrix_entry_core::managed::service::ManagedService;
@@ -185,11 +397,14 @@ mod managed_ops {
     ) -> anyhow::Result<()> {
         match command {
             ManagedCommand::Status => {
+                let service = ManagedService::open(data_dir.to_path_buf());
+                let va_custody = service.virtual_agent_custody_status().ok();
                 match load_managed_config(data_dir)? {
                     None => println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
                             "state": "unconfigured",
+                            "virtualAgent": va_custody,
                         }))?
                     ),
                     Some(config) => println!(
@@ -203,6 +418,7 @@ mod managed_ops {
                                 .iter()
                                 .map(|cap| cap.capability_id.clone())
                                 .collect::<Vec<_>>(),
+                            "virtualAgent": va_custody,
                         }))?
                     ),
                 }
@@ -213,13 +429,9 @@ mod managed_ops {
                 allow_loopback_http,
                 private_ca_pem_file,
             } => {
-                // Configuration/registration mutation serializes under the
-                // same runtime owner identity — a held lock refuses
-                // mutation rather than waiting behind a running service.
                 let _owner = ManagedService::open(data_dir.to_path_buf()).registration_lock()?;
                 let mut config = load_managed_config(data_dir)?.unwrap_or_default();
                 config.allow_insecure_loopback_http = *allow_loopback_http;
-                // An existing configured origin cannot be changed in place.
                 set_server_origin(&mut config, origin)?;
                 if let Some(path) = private_ca_pem_file {
                     config.private_ca_pem = Some(std::fs::read_to_string(path)?);
@@ -241,21 +453,26 @@ mod managed_ops {
             } => {
                 let service = ManagedService::open(data_dir.to_path_buf());
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
-                let result = service.login(custody.as_ref(),organization,capability,label,|prompt| {
-                    eprintln!("Open {} in your own browser.\nOne-time device code: {}\nConfirm the device, organization and operation. Waiting for approval...",prompt.url,prompt.code);
-                }).await?;
+                let result = service
+                    .login(custody.as_ref(), organization, capability, label, |prompt| {
+                        eprintln!(
+                            "Open {} in your own browser.\nOne-time device code: {}\nConfirm the device, organization and operation. Waiting for approval...",
+                            prompt.url, prompt.code
+                        );
+                    })
+                    .await?;
                 println!(
                     "{}",
-                    serde_json::to_string(
-                        &json!({"state":"enrolled","organizationId":result.organization_id,"endpointId":result.endpoint_id})
-                    )?
+                    serde_json::to_string(&json!({
+                        "state": "enrolled",
+                        "organizationId": result.organization_id,
+                        "endpointId": result.endpoint_id,
+                    }))?
                 );
                 Ok(())
             }
             ManagedCommand::Finish => {
-                let service = meshrix_entry_core::managed::service::ManagedService::open(
-                    data_dir.to_path_buf(),
-                );
+                let service = ManagedService::open(data_dir.to_path_buf());
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
                 eprintln!("Enter the completion code shown on the account website:");
                 let mut code = String::new();
@@ -263,9 +480,11 @@ mod managed_ops {
                 let receipt = service.finish_login(custody.as_ref(), code.trim()).await?;
                 println!(
                     "{}",
-                    serde_json::to_string(
-                        &json!({"state":"enrolled","organizationId":receipt.organization_id,"endpointId":receipt.endpoint_id})
-                    )?
+                    serde_json::to_string(&json!({
+                        "state": "enrolled",
+                        "organizationId": receipt.organization_id,
+                        "endpointId": receipt.endpoint_id,
+                    }))?
                 );
                 Ok(())
             }
@@ -274,9 +493,6 @@ mod managed_ops {
                 let mut config = load_managed_config(data_dir)?
                     .context("run `managed init --origin <https://...>` first")?;
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
-                // Mint and durably store the credential BEFORE enrollment;
-                // the conditional-insert winner is preserved, never
-                // rewritten or deleted after a successful bind.
                 let credential = device_credential(&config, custody.as_ref())?;
                 let token = enrollment_token()?;
                 let transport = transport_for(&config, None)?;
@@ -287,7 +503,6 @@ mod managed_ops {
                 config.organization_id = Some(response.device.organization_id.clone());
                 config.tenant_id = Some(response.device.tenant_id.clone());
                 save_managed_config(data_dir, &config)?;
-                // Enrollment output carries no credential material.
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -299,9 +514,7 @@ mod managed_ops {
                 Ok(())
             }
             ManagedCommand::Tasks => {
-                let service = meshrix_entry_core::managed::service::ManagedService::open(
-                    data_dir.to_path_buf(),
-                );
+                let service = ManagedService::open(data_dir.to_path_buf());
                 let records = service.tasks()?;
                 let rows: Vec<Value> = records
                     .iter()
@@ -350,17 +563,20 @@ mod managed_ops {
                 }
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
                 let credential = device_credential(&config, custody.as_ref())?;
-                // Single-owner kernel lock is taken inside the runtime
-                // constructor; a second contender fails managed_runtime_busy.
-                let registry =
-                    meshrix_entry_core::agent::registry::FileAgentProfileRegistry::open_explicit(
-                        managed_dir(data_dir).join("agents.json"),
-                        std::sync::Arc::new(
-                            meshrix_entry_core::agent::secrets::CustodySecretResolver {
-                                custody: std::sync::Arc::from(custody),
-                            },
-                        ),
-                    )?;
+                let secret_resolver = std::sync::Arc::new(
+                    meshrix_entry_core::agent::secrets::CustodySecretResolver {
+                        custody: std::sync::Arc::from(custody),
+                    },
+                );
+                let registry = match config.virtual_agent_home.as_deref() {
+                    Some(explicit) => meshrix_entry_core::agent::VirtualAgentDirectory::open_at(
+                        PathBuf::from(explicit),
+                        secret_resolver,
+                    ),
+                    None => meshrix_entry_core::agent::VirtualAgentDirectory::open_default(
+                        secret_resolver,
+                    ),
+                };
                 let runtime = if config.allow_insecure_loopback_http {
                     ManagedRuntime::new_development(data_dir, config, &credential)?
                 } else {
@@ -412,11 +628,14 @@ async fn run_managed(cli: &Cli, command: &ManagedCommand) -> anyhow::Result<()> 
 
 #[cfg(test)]
 mod managed_cli_tests {
+    use clap::Parser;
     use meshrix_entry_core::custody::lock::KernelFileLock;
     use meshrix_entry_core::managed::config::managed_dir;
+    use meshrix_entry_core::managed::mailbox::MailboxStore;
+    use serde_json::json;
 
-    /// CLI registration mutation refuses a held runtime owner lock —
-    /// init/enroll never mutate configuration behind a running runtime.
+    use super::{mailbox_ops, Cli, Command, MailboxCommand};
+
     #[test]
     fn managed_init_refuses_held_runtime_lock() {
         let dir =
@@ -445,6 +664,110 @@ mod managed_cli_tests {
             .unwrap_err()
             .to_string()
             .contains("managed_runtime_busy"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mailbox_cli_list_read_claim_ack_and_mcp_subcommands() {
+        let mcp_cli = Cli::try_parse_from(["meshrix-entry", "mailbox", "mcp"]).unwrap();
+        assert!(matches!(
+            mcp_cli.command,
+            Command::Mailbox {
+                command: MailboxCommand::Mcp
+            }
+        ));
+        let alias_cli = Cli::try_parse_from(["meshrix-entry", "mailbox", "serve-stdio"]).unwrap();
+        assert!(matches!(
+            alias_cli.command,
+            Command::Mailbox {
+                command: MailboxCommand::Mcp
+            }
+        ));
+
+        let dir =
+            std::env::temp_dir().join(format!("meshrix-cli-mailbox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = MailboxStore::open(&dir).unwrap();
+        let ready = store
+            .ingest_raw(
+                Some("item.ready.cli01"),
+                &json!({
+                    "kind": "workflow.step.ready",
+                    "workflowId": "wf_cli_01",
+                    "stepId": "step_verify_01",
+                    "repository": "meshrix/client",
+                    "candidateRef": "refs/heads/cand/task-cli-01",
+                    "baseSha": "1".repeat(40),
+                    "headSha": "2".repeat(40),
+                    "treeSha": "3".repeat(40),
+                    "issuedAt": 1700000000000i64
+                }),
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ready.item_id, "item.ready.cli01");
+
+        let listed = mailbox_ops::execute_to_value(
+            &dir,
+            &MailboxCommand::List {
+                kind: Some("step-ready".to_string()),
+                state: Some("pending".to_string()),
+                task_id: None,
+                workflow_id: Some("wf_cli_01".to_string()),
+                limit: Some(10),
+                json: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+
+        let claimed = mailbox_ops::execute_to_value(
+            &dir,
+            &MailboxCommand::Claim {
+                item_id: "item.ready.cli01".to_string(),
+                claimant: "scheduled-reviewer".to_string(),
+                lease_ms: 60_000,
+                json: true,
+            },
+        )
+        .unwrap();
+        let token = claimed["item"]["claim"]["claimToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(claimed["item"]["state"], "claimed");
+
+        let read_res = mailbox_ops::execute_to_value(
+            &dir,
+            &MailboxCommand::Read {
+                item_id: "item.ready.cli01".to_string(),
+                json: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_res["item"]["metadata"]["candidateRef"],
+            "refs/heads/cand/task-cli-01"
+        );
+
+        let acked = mailbox_ops::execute_to_value(
+            &dir,
+            &MailboxCommand::Ack {
+                item_id: "item.ready.cli01".to_string(),
+                claimant: Some("scheduled-reviewer".to_string()),
+                claim_token: Some(token),
+                note: Some("reviewed candidate".to_string()),
+                applied_commit_sha: None,
+                json: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(acked["item"]["state"], "acked");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

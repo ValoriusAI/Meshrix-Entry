@@ -8,6 +8,10 @@
 pub mod config;
 pub mod defense;
 pub mod journal;
+pub mod mailbox;
+pub mod mailbox_rpc;
+pub mod pipeline;
+pub mod policy_v2;
 pub mod publication;
 pub mod runtime;
 pub mod schema;

@@ -5,26 +5,47 @@ crates provide the core library, the CLI and the GPUI desktop app. A device
 registers with the organization's Meshrix server, publishes its capabilities,
 parks on the hibernating WebSocket wake channel `/api/endpoints/worker/wake`
 with zero idle requests (falling back to bounded HTTP polling only when
-WebSocket upgrade is unavailable), executes claimed tasks locally inside an OS
-sandbox and durably reports coalesced progress and results. The native client
-uses A4AA for Agent adaptation and AwP for
-behavior profiles. This repository is the client's standalone home — it was
-extracted from the Meshrix.js monorepo's `apps/entry-native` tree with its
-history intact.
+WebSocket upgrade is unavailable), synchronizes durable inbound Mailbox items,
+executes claimed tasks and `meshrix.policy.v2` pipelines locally inside an OS
+sandbox and durably reports coalesced progress, stage checkpoints and results.
+The native client delegates local Agent discovery, role-binding fallback and
+tamper-evident `registry.seal.json` seal checks to `Virtual-Agent`, uses A4AA
+for Agent adaptation, AwP for behavior profiles, and AHE for hook evaluation.
+This repository is the client's standalone home — it was extracted from the
+Meshrix.js monorepo's `apps/entry-native` tree with its history intact.
 
 | Crate | Binary | Purpose |
 |---|---|---|
-| `meshrix-entry-core` | (lib) | Custody adapters, Ed25519 signature policy, OS sandbox, managed configuration/journal/runtime, server transport, A4AA/AwP Agent execution |
-| `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle |
-| `meshrix-entry-gui` | `meshrix-entry-gui` | GPUI desktop shell (tasks, Agent profiles, OS sandbox boundary, endpoint enrollment) |
+| `meshrix-entry-core` | (lib) | Custody adapters, `ML-DSA-87` (`pq-mldsa87-v1`) JCS multi-signature policy, OS sandbox, durable Mailbox & JSON-RPC/MCP scanner, `meshrix.policy.v2` pipeline & `reconcile`, managed configuration/journal/runtime, server transport, `Virtual-Agent`/A4AA/AwP/AHE execution bridge |
+| `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle and durable Mailbox CLI/MCP scanner |
+| `meshrix-entry-gui` | `meshrix-entry-gui` | Narrowed 3-view GPUI desktop shell (`Mailbox`, `Pipeline & Terminal`, `Endpoint & Boundary`) |
 
-## Managed Agent tasks
+## Managed Agent tasks and `meshrix.policy.v2` pipelines
 
 `agent.task.dispatch`, `agent.task.verify` and `agent.task.review` require a
-trusted Ed25519 signature over exactly six string claims: `taskId`,
-`organizationId`, `endpointId`, `capabilityId`, `workspaceId` (empty when
-unbound) and `inputDigest` (unpadded base64url of SHA-256 over the canonical
-JSON input). Raw `input` and extra claims are not accepted.
+valid `ML-DSA-87` (`pq-mldsa87-v1`) RFC 8785 JCS multi-signature envelope
+(`signatures: 1..4`, FIPS 204 pure mode `ctx = b""`, constant-time caller-pinned
+public key verification) over `meshrix.task-authorization.v1\0` and the six
+string claims: `taskId`, `organizationId`, `endpointId`, `capabilityId`,
+`workspaceId` (empty when unbound) and `inputDigest` (unpadded base64url of
+SHA-256 over the canonical JSON input). Raw `input` and extra claims are not
+accepted.
+
+Multi-stage `meshrix.policy.v2` carriers and `meshrix.dispatch.v2` commands
+use the same `pq-mldsa87-v1` JCS multi-signature envelope with domain tags
+`meshrix.policy.v2\0` and `meshrix.dispatch.v2\0`, binding `policyDigest`
+across policy and dispatch and enforcing stage anti-escalation invariants:
+ordered stages (`worker` [isolated-no-push] → `verifier` [readonly] →
+`privacy-gate` [local privacy-audit command producing a signed `ML-DSA-87`
+`auditReceipt` envelope] → `approval-publish` [pushing exclusively to
+`refs/heads/cand/<task-id>` with `force: false` only after verifying a signed
+`ML-DSA-87` `approvalConclusion` envelope]). Stage execution verifies the local
+`Virtual-Agent` `registry.seal.json` tamper-evident seal before every stage
+(failing closed on mismatch), appends durable `EndpointStageCheckpoint`
+records (`stageSeq`, `headSha`, `treeSha`, receipt digests), and builds
+`EndpointPipelineReconcileRequest` payloads so disconnected or restarted
+pipelines resume from the next incomplete stage without replaying completed
+stages.
 
 An ordinary `agent.task.dispatch` accepts a nonblank prompt and optional `model`, `effort`, `resume`
 and `workContext` fields. To continue a native conversation, submit a new
@@ -298,6 +319,7 @@ processes and temporary roots are removed when it finishes.
 | Variable | CLI flag | Meaning |
 |---|---|---|
 | `MESHRIX_ENTRY_DATA_DIR` | `--data-dir` | Managed config + file-custody directory (default: platform config dir) |
+| `VIRTUAL_AGENT_HOME` | — | Local `Virtual-Agent` custody home directory (`registry.json` + `registry.seal.json`) |
 | `MESHRIX_CUSTODY` | `--custody` | `auto` (default) or `file` |
 | `MESHRIX_CUSTODY_SECRET` | `--custody-secret` | 64-hex wrap secret, required for `file` custody |
 | `MESHRIX_MANAGED_ENROLLMENT_TOKEN` | — | Organization enrollment token (env or stdin, never argv) |
@@ -319,7 +341,23 @@ meshrix-entry managed enroll                                # enroll with MESHRI
 meshrix-entry managed run                                   # canonical managed runtime (single owner)
 meshrix-entry managed tasks                                 # durable task journal (JSON)
 meshrix-entry managed output --task-id <id> [--stream stderr] [--offset N]
+
+# Durable inbound Mailbox & active scanner for scheduled local Agents
+meshrix-entry mailbox list [--state unread|claimed|acked] --json
+meshrix-entry mailbox read --item-id <id> --json
+meshrix-entry mailbox claim --item-id <id> --lease-owner <agent_id> [--lease-ttl-secs 300] --json
+meshrix-entry mailbox ack --item-id <id> --lease-owner <agent_id> --json
+meshrix-entry mailbox apply-patch --item-id <id> --pipeline-id <id> --worktree <dir> --json
+meshrix-entry mailbox mcp                                   # stdio JSON-RPC 2.0 / MCP scanner (`serve-stdio` alias)
 ```
+
+Inbound `workflow.step.submit` Mailbox items accept `verdict` payloads up to
+64 KiB and unified Git text `patch` payloads up to 128 KiB (`utf8` or
+`gzip+base64`, 256 KiB outer JSON ceiling), rejecting binary patches, Git
+bundles, gzip expansion bombs, and `../` or `.git/` path traversals. Applying a
+validated Mailbox text patch inside an isolated pipeline worktree resets any
+prior `privacy-gate` approval and requires a fresh local `privacy-gate` stage
+pass before any `refs/heads/cand/<task-id>` candidate push.
 
 `managed run` holds a kernel-owned lock for the device state — a second
 concurrent launch, CLI or GUI, refuses to start a competing owner. `init`
@@ -392,19 +430,21 @@ service. Old enrollment tokens remain available for existing integrations.
 
 ## GUI
 
-`meshrix-entry-gui` opens a single GPUI desktop window with four primary
-surfaces and a reflowing settings side panel:
+`meshrix-entry-gui` opens a single GPUI desktop window narrowed to three
+focused views and a reflowing settings side panel:
 
-- **Tasks (`任务`)** — durable managed task journal, read-only ANSI-safe live
-  stdout/stderr stream, inline local operator approval/denial for out-of-bounds
-  or high-risk tool requests, and process-tree Kill-Switch.
-- **Agents (`代理`)** — detected local CLI/ACP/RPC/Serve Agents, AwP profiles,
-  published capability security policies, custom Agent specs and fixed command
-  capabilities.
-- **Boundary (`边界`)** — OS sandbox posture (`sandbox-exec`, `bwrap`, Windows
-  Job Object), read-only self-escalation locks, and named local workspaces.
-- **Endpoint (`接入`)** — server origin, private CA bundle, organization
-  enrollment token, and Ed25519 task signature policy and trusted keys.
+- **Mailbox (`信箱`)** — durable inbound policies, dispatches, step-ready
+  events, review verdicts, validated unified text patches (up to 128 KiB), and
+  signed approval envelopes with claim/ack state.
+- **Pipeline & Terminal (`流水线与终端`)** — active `meshrix.policy.v2` ordered
+  stage progress (`worker` → `verifier` → `privacy-gate` → `approval-publish`),
+  append-only stage checkpoint & `reconcile` ledger, durable managed task
+  journal, read-only ANSI-safe live terminal stream, inline local operator
+  approval/denial, and process-tree Kill-Switch.
+- **Endpoint & Boundary (`接入与边界`)** — endpoint enrollment & `/wake`
+  connection posture, OS sandbox isolation boundary (`sandbox-exec`, `bwrap`,
+  Windows Job Object), pinned `ML-DSA-87` (`pq-mldsa87-v1`) trust keys, and
+  read-only `Virtual-Agent` custody & `registry.seal.json` seal health.
 
 The render loop is fully message-driven; all `ManagedService` calls run on a
 background tokio worker that also owns the single `ManagedRuntime` under the

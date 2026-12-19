@@ -380,6 +380,39 @@ impl ManagedTransport {
             .await
     }
 
+    /// Poll the server's durable Cloud→Client Mailbox endpoint. Servers that do
+    /// not expose `/api/endpoints/worker/mailbox/poll` (`404`/`405`) return `Ok(None)`.
+    pub async fn poll_mailbox(
+        &self,
+        request: &super::mailbox::MailboxPollRequest,
+    ) -> Result<Option<super::mailbox::MailboxPollResponse>> {
+        match self
+            .send("/api/endpoints/worker/mailbox/poll", request.clone())
+            .await
+        {
+            Ok(resp) => Ok(Some(resp)),
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "managed_request_denied_404" | "managed_request_denied_405"
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Reconcile durable stage checkpoints for a `meshrix.policy.v2` pipeline
+    /// across disconnects or client restarts.
+    pub async fn reconcile_pipeline(
+        &self,
+        request: &super::policy_v2::EndpointPipelineReconcileRequest,
+    ) -> Result<serde_json::Value> {
+        self.send("/api/endpoints/worker/pipeline/reconcile", request.clone())
+            .await
+    }
+
     /// Parks on `/api/endpoints/worker/wake` (`Upgrade: websocket`) until a
     /// server wake frame arrives, `stop` is requested, or the connection drops.
     pub async fn wait_for_wake(

@@ -283,6 +283,115 @@ impl PublicationBridgeSettings {
     }
 }
 
+pub const DEFAULT_AUDIT_RECEIPT_SIGNING_DOMAIN: &str = "meshrix.audit.receipt.v2\0";
+pub const DEFAULT_APPROVAL_SIGNING_DOMAIN: &str = "meshrix.approval.v2\0";
+
+fn default_audit_signing_domain() -> String {
+    DEFAULT_AUDIT_RECEIPT_SIGNING_DOMAIN.to_string()
+}
+
+fn is_default_audit_signing_domain(value: &str) -> bool {
+    value == DEFAULT_AUDIT_RECEIPT_SIGNING_DOMAIN
+}
+
+fn default_approval_signing_domain() -> String {
+    DEFAULT_APPROVAL_SIGNING_DOMAIN.to_string()
+}
+
+fn is_default_approval_signing_domain(value: &str) -> bool {
+    value == DEFAULT_APPROVAL_SIGNING_DOMAIN
+}
+
+/// Device-local `privacy-gate` settings for verifying candidate commits before
+/// any candidate branch publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrivacyGateSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absolute executable path invoked locally without shell interpolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(
+        default = "default_audit_signing_domain",
+        skip_serializing_if = "is_default_audit_signing_domain"
+    )]
+    pub signing_domain: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_keys: Vec<TrustedSigningKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl Default for PrivacyGateSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            signing_domain: default_audit_signing_domain(),
+            trusted_keys: Vec::new(),
+            timeout_secs: None,
+        }
+    }
+}
+
+impl PrivacyGateSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Device-local `approval-publish` gate settings for verifying signed external
+/// approval conclusions before pushing `refs/heads/cand/<task-id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalGateSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional local approval helper command returning a signed approval envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(
+        default = "default_approval_signing_domain",
+        skip_serializing_if = "is_default_approval_signing_domain"
+    )]
+    pub signing_domain: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_keys: Vec<TrustedSigningKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl Default for ApprovalGateSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            signing_domain: default_approval_signing_domain(),
+            trusted_keys: Vec::new(),
+            timeout_secs: None,
+        }
+    }
+}
+
+impl ApprovalGateSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 impl ManagedSecuritySettings {
     pub fn is_default(&self) -> bool {
         !self.require_signature
@@ -430,6 +539,15 @@ pub struct ManagedConfig {
     /// Opt-in local post-worker publication command.
     #[serde(default, skip_serializing_if = "PublicationBridgeSettings::is_default")]
     pub publication: PublicationBridgeSettings,
+    /// Optional explicit Virtual-Agent custody root override (defaults to `$VIRTUAL_AGENT_HOME` / `~/.virtual-agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_agent_home: Option<String>,
+    /// Local privacy-audit gate settings for `meshrix.policy.v2` pipelines.
+    #[serde(default, skip_serializing_if = "PrivacyGateSettings::is_default")]
+    pub privacy_gate: PrivacyGateSettings,
+    /// Local approval-conclusion gate settings for `meshrix.policy.v2` candidate pushes.
+    #[serde(default, skip_serializing_if = "ApprovalGateSettings::is_default")]
+    pub approval_gate: ApprovalGateSettings,
 }
 
 impl Default for ManagedConfig {
@@ -459,6 +577,9 @@ impl Default for ManagedConfig {
             security: ManagedSecuritySettings::default(),
             mailbox: MailboxSettings::default(),
             publication: PublicationBridgeSettings::default(),
+            virtual_agent_home: None,
+            privacy_gate: PrivacyGateSettings::default(),
+            approval_gate: ApprovalGateSettings::default(),
         }
     }
 }
@@ -586,7 +707,9 @@ pub(super) fn config_path(data_dir: &Path) -> PathBuf {
 pub fn ensure_managed_root(data_dir: &Path) -> Result<()> {
     let root = managed_dir(data_dir);
     crate::private_fs::ensure_owned_dir(data_dir, &root.join("journal"))?;
-    crate::private_fs::ensure_owned_dir(data_dir, &root.join("spool"))
+    crate::private_fs::ensure_owned_dir(data_dir, &root.join("spool"))?;
+    crate::private_fs::ensure_owned_dir(data_dir, &root.join("mailbox"))?;
+    crate::private_fs::ensure_owned_dir(data_dir, &root.join("pipelines"))
 }
 
 pub fn load_managed_config(data_dir: &Path) -> Result<Option<ManagedConfig>> {
@@ -777,6 +900,79 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
     }
     if config.publication.enabled {
         super::publication::validate_settings(&config.publication).map_err(invalid)?;
+    }
+    if let Some(ref va_home) = config.virtual_agent_home {
+        if va_home.is_empty() || va_home.contains('\0') || !Path::new(va_home).is_absolute() {
+            return Err(invalid(
+                "virtualAgentHome must be a nonempty absolute path without NUL",
+            ));
+        }
+    }
+    if config.privacy_gate.timeout_secs == Some(0) {
+        return Err(invalid(
+            "privacyGate timeoutSecs must be positive when specified",
+        ));
+    }
+    if !crate::envelope::valid_domain_separator(&config.privacy_gate.signing_domain) {
+        return Err(invalid(
+            "privacyGate signingDomain must be a NUL-terminated protocol domain separator",
+        ));
+    }
+    if config.privacy_gate.enabled
+        && !config
+            .privacy_gate
+            .command
+            .as_deref()
+            .is_some_and(|cmd| Path::new(cmd).is_absolute() && !cmd.contains('\0'))
+    {
+        return Err(invalid(
+            "enabled privacyGate requires an absolute command path without NUL",
+        ));
+    }
+    if config
+        .privacy_gate
+        .args
+        .iter()
+        .chain(config.privacy_gate.env.values())
+        .any(|v| v.contains('\0'))
+        || config
+            .privacy_gate
+            .env
+            .keys()
+            .any(|k| k.is_empty() || k.contains('=') || k.contains('\0'))
+    {
+        return Err(invalid("privacyGate args and env must not contain NUL"));
+    }
+    if config.approval_gate.timeout_secs == Some(0) {
+        return Err(invalid(
+            "approvalGate timeoutSecs must be positive when specified",
+        ));
+    }
+    if !crate::envelope::valid_domain_separator(&config.approval_gate.signing_domain) {
+        return Err(invalid(
+            "approvalGate signingDomain must be a NUL-terminated protocol domain separator",
+        ));
+    }
+    if let Some(ref cmd) = config.approval_gate.command {
+        if !Path::new(cmd).is_absolute() || cmd.contains('\0') {
+            return Err(invalid(
+                "approvalGate command must be an absolute path without NUL",
+            ));
+        }
+    }
+    if config
+        .approval_gate
+        .args
+        .iter()
+        .chain(config.approval_gate.env.values())
+        .any(|v| v.contains('\0'))
+        || config
+            .approval_gate
+            .env
+            .keys()
+            .any(|k| k.is_empty() || k.contains('=') || k.contains('\0'))
+    {
+        return Err(invalid("approvalGate args and env must not contain NUL"));
     }
     if config.concurrency.is_some() && config.max_concurrent_tasks.is_some() {
         return Err(invalid(
@@ -986,24 +1182,33 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
             }
         }
     }
-    if config.security.trusted_keys.len() > 64 {
-        return Err(invalid("at most 64 trusted signing keys may be configured"));
-    }
-    let mut key_ids = std::collections::HashSet::new();
-    for key in &config.security.trusted_keys {
-        if key.key_id.is_empty()
-            || key.key_id.len() > 160
-            || !key
-                .key_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-            || !key_ids.insert(key.key_id.clone())
-        {
-            return Err(invalid(
-                "trusted signing key identifiers must be unique and bounded",
-            ));
+    for key_group in [
+        &config.security.trusted_keys,
+        &config.privacy_gate.trusted_keys,
+        &config.approval_gate.trusted_keys,
+    ] {
+        if key_group.len() > 64 {
+            return Err(invalid("at most 64 trusted signing keys may be configured"));
         }
-        parse_verifying_key(&key.public_key)?;
+        let mut key_ids = std::collections::HashSet::new();
+        for key in key_group {
+            if key.key_id.is_empty()
+                || key.key_id.len() > 160
+                || !key
+                    .key_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+                || !key_ids.insert(key.key_id.clone())
+            {
+                return Err(invalid(
+                    "trusted signing key identifiers must be unique and bounded",
+                ));
+            }
+            if key.alg != crate::envelope::SIGNATURE_ALG_ML_DSA_87 {
+                return Err(invalid("trusted signing key alg must equal 'ml-dsa-87'"));
+            }
+            parse_verifying_key(&key.public_key)?;
+        }
     }
     for cap_id in config.security.capability_policies.keys() {
         if !capability_id_ok(cap_id) {

@@ -156,6 +156,8 @@ pub struct ManagedPollResponse {
     pub assignments: Vec<ManagedTaskAssignment>,
     pub controls: Vec<ManagedPollControl>,
     pub permission_resolutions: Vec<ManagedPermissionResolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mailbox_items: Vec<super::mailbox::MailboxWireItem>,
 }
 
 /// Start is an explicit authorization gate: the worker must not launch on

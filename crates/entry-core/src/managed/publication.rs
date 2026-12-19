@@ -29,7 +29,7 @@ use crate::custody::{select_custody_adapter, CustodyOptions, CustodyPreference};
 use super::config::{PublicationBridgeSettings, DEFAULT_PUBLICATION_CREDENTIAL_ENV};
 
 const PROTECTED_BRANCHES: &[&str] = &["main", "master", "release", "stable"];
-const MAX_REPLY_BYTES: u64 = 16 * 1024;
+pub const MAX_REPLY_BYTES: u64 = 64 * 1024;
 const REPO_DIR_ENV: &str = "MESHRIX_PUBLICATION_REPO_DIR";
 const BRANCH_ENV: &str = "MESHRIX_PUBLICATION_BRANCH";
 const COMMIT_SHA_ENV: &str = "MESHRIX_PUBLICATION_COMMIT_SHA";
@@ -82,7 +82,7 @@ fn is_protected_branch(branch: &str) -> bool {
 
 // Inspection and bundle recovery are strictly local. In particular a missing
 // object in a partial clone must never trigger a fetch using host credentials.
-fn local_git() -> Command {
+pub(super) fn local_git() -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
     for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT"] {
