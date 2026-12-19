@@ -8,12 +8,15 @@
 //! belong to Meshrix Entry.
 
 pub mod execution;
+#[cfg(feature = "local-agent-runtime")]
 pub mod secrets;
+#[cfg(feature = "local-agent-runtime")]
 pub mod virtual_bridge;
 
+pub use execution::{prompt_envelope_text, select_sandbox_auto_option, VirtualCustodyReceipt};
+#[cfg(feature = "local-agent-runtime")]
 pub use virtual_bridge::{
     build_stage_hook_program, evaluate_tool_hook, inspect_virtual_agent_custody,
-    prompt_envelope_text, verify_virtual_agent_seal, SealHealthState, VirtualAgentCustodySummary,
-    VirtualAgentDirectory, VirtualAgentSealHealth, VirtualBindingSummary, VirtualCustodyReceipt,
-    VirtualProfileSummary,
+    verify_virtual_agent_seal, SealHealthState, VirtualAgentCustodySummary, VirtualAgentDirectory,
+    VirtualAgentSealHealth, VirtualBindingSummary, VirtualProfileSummary,
 };

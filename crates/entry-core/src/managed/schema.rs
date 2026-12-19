@@ -772,7 +772,7 @@ pub(super) fn validated_work_context(
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-agent-runtime"))]
 mod tests {
     use super::*;
     use crate::managed::tests::{evaluation_input, work_context};

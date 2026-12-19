@@ -359,6 +359,7 @@ impl PreparedSandbox {
     /// (`cli`, `pty`, `acp`, `rpc`, `serve`) executes inside this OS sandbox
     /// with isolated temp directories while preserving the card's declared
     /// `EnvPolicy` (`InheritAll` vs `Sanitized`) for full Agent fidelity.
+    #[cfg(feature = "local-agent-runtime")]
     pub fn wrap_a4aa_spec(&self, spec: &mut a4aa::AgentSpec) {
         let orig_program = spec.command.program.clone();
         let (wrapped_program, wrapped_args) =
@@ -1273,6 +1274,7 @@ mod tests {
         assert_eq!(err.code, "managed_sandbox_unavailable");
     }
 
+    #[cfg(feature = "local-agent-runtime")]
     #[test]
     fn wrap_a4aa_spec_preserves_resume_spawn_args_and_env_policy() {
         let dir = tempfile::tempdir().unwrap();

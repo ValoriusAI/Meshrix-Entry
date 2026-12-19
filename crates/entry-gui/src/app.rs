@@ -11,6 +11,7 @@ use gpui::{
 };
 use meshrix_entry_core::agent::{SealHealthState, VirtualAgentCustodySummary};
 use meshrix_entry_core::managed::config::{ApprovalMode, ManagedConfig};
+use meshrix_entry_core::managed::coordination::CoordinationConfig;
 use meshrix_entry_core::managed::mailbox::MailboxItemState;
 use meshrix_entry_core::managed::runtime::{ManagedOutputStream, ManagedRuntimeEvent};
 use meshrix_entry_core::managed::service::ManagedServiceStatus;
@@ -327,6 +328,8 @@ impl EntryWorkspace {
             gui_owns_runtime: false,
             stopping_runtime: false,
             config: ManagedConfig::default(),
+            coordination: CoordinationConfig::default(),
+            licoup_peer: None,
             sandbox_posture: probe_sandbox_posture(),
             tasks: Vec::new(),
             active_task_ids: Vec::new(),
@@ -517,6 +520,7 @@ impl EntryWorkspace {
     fn apply_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
         match ev {
             WorkerEvent::EnrollmentConfirmed => cx.activate(true),
+            WorkerEvent::ShutdownRequested => cx.quit(),
             WorkerEvent::OpenAccountPortal(url) => {
                 cx.open_url(&url);
                 self.notice = Some((

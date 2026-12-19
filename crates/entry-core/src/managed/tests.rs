@@ -9980,4 +9980,701 @@ diff --git a/feature.txt b/feature.txt
             })
             .await;
     }
+
+    #[tokio::test]
+    async fn standalone_auto_forward_to_licoup_forwards_stage_and_skips_local_agent_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let va_home = dir.path().join("va_home");
+        seed_virtual_agent_store(&va_home);
+
+        let (_origin_bare, worktree, base_sha) = setup_git_origin_and_worktree(dir.path());
+
+        let (_, kp, trusted_key) = keypair_and_trust(0x41, "org.signer:fwd0123456789abcd");
+        let mut config = config_at(dir.path(), "https://device.meshrix.example");
+        config.virtual_agent_home = Some(va_home.display().to_string());
+        config.security.trusted_keys = vec![trusted_key];
+        crate::managed::config::save_managed_config(dir.path(), &config).unwrap();
+
+        // Enable auto_forward_to_licoup
+        crate::managed::coordination::update_coordination(
+            dir.path(),
+            crate::managed::coordination::CoordinationPeerKind::Standalone,
+            Some(0),
+            None,
+            Some(true),
+        )
+        .unwrap();
+
+        let forwarded_stages = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        struct MockLicoupForwardPeer {
+            worktree: PathBuf,
+            forwarded: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::managed::coordination::PeerControlHandler for MockLicoupForwardPeer {
+            async fn describe(&self) -> crate::managed::coordination::PeerDescribeResult {
+                crate::managed::coordination::PeerDescribeResult {
+                    peer: crate::managed::coordination::CoordinationPeerKind::LicoupPlugin,
+                    pid: std::process::id(),
+                    carrier_active: false,
+                    forwarding_to_licoup: false,
+                    in_flight_stage: None,
+                    coordination_revision: 1,
+                    last_checkpoint_seq: 0,
+                    endpoint_id: None,
+                }
+            }
+            async fn on_coordination_changed(&self, _revision: u64) {}
+            async fn on_handoff_request(
+                &self,
+                _target: crate::managed::coordination::CoordinationPeerKind,
+                _drain: bool,
+            ) -> crate::error::Result<crate::managed::coordination::HandoffReadyResult>
+            {
+                Ok(crate::managed::coordination::HandoffReadyResult {
+                    endpoint_id: None,
+                    last_checkpoint_seq: 0,
+                    drained: true,
+                    transition: "standby".to_string(),
+                })
+            }
+            async fn on_forward_stage(
+                &self,
+                req: crate::managed::coordination::ForwardStageRequest,
+            ) -> crate::error::Result<crate::managed::coordination::ForwardStageResult>
+            {
+                self.forwarded
+                    .lock()
+                    .unwrap()
+                    .push(req.stage.stage_id.clone());
+                if req.stage.kind == crate::managed::policy_v2::EndpointStageKind::Worker {
+                    std::fs::write(self.worktree.join("FORWARDED.txt"), "via licoup\n").unwrap();
+                    assert!(local_git()
+                        .arg("-C")
+                        .arg(&self.worktree)
+                        .args(["add", "FORWARDED.txt"])
+                        .status()
+                        .unwrap()
+                        .success());
+                    assert!(local_git()
+                        .arg("-C")
+                        .arg(&self.worktree)
+                        .args(["commit", "-q", "-m", "forwarded commit"])
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+                let head_sha = String::from_utf8(
+                    local_git()
+                        .arg("-C")
+                        .arg(&self.worktree)
+                        .args(["rev-parse", "HEAD"])
+                        .output()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap()
+                .trim()
+                .to_string();
+                let tree_sha = String::from_utf8(
+                    local_git()
+                        .arg("-C")
+                        .arg(&self.worktree)
+                        .args(["rev-parse", "HEAD^{tree}"])
+                        .output()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap()
+                .trim()
+                .to_string();
+                Ok(crate::managed::coordination::ForwardStageResult {
+                    stop_reason: "end_turn".to_string(),
+                    text: "forwarded ok".to_string(),
+                    session_id: Some("sess_licoup_1".to_string()),
+                    head_sha,
+                    tree_sha,
+                })
+            }
+        }
+
+        let _peer_guard = crate::managed::coordination::start_peer_server(
+            dir.path(),
+            crate::managed::coordination::CoordinationPeerKind::LicoupPlugin,
+            Arc::new(MockLicoupForwardPeer {
+                worktree: worktree.clone(),
+                forwarded: forwarded_stages.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        struct PanicIfCalledLocalDirectory;
+        impl AgentDirectory for PanicIfCalledLocalDirectory {
+            fn list(
+                &self,
+            ) -> futures_util::future::LocalBoxFuture<
+                '_,
+                crate::error::Result<Vec<AgentExecutionSummary>>,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get(&self, agent_id: &str) -> Option<Rc<dyn AgentExecutor>> {
+                panic!("local AgentDirectory must not be invoked when auto_forward_to_licoup is enabled (got {agent_id})");
+            }
+        }
+
+        let now_ms = 1_700_000_000_000i64;
+        let exp_ms = 4_000_000_000_000i64;
+        let signed_policy = sign_mldsa87_envelope(
+            ENDPOINT_POLICY_SIGNING_DOMAIN,
+            json!({
+                "v": 2,
+                "cryptoSuite": "pq-mldsa87-v1",
+                "policyId": "pol_fwd_01",
+                "organizationId": "org_0000000001",
+                "pipelineId": "pipe_fwd_01",
+                "issuedAt": now_ms,
+                "expiresAt": exp_ms,
+                "repositoryScope": {
+                    "allowedRepositories": ["meshrix/client"],
+                    "allowedRefPatterns": ["refs/heads/cand/*"]
+                },
+                "sandboxPosture": {
+                    "osIsolation": "preferred",
+                    "stripCredentials": true,
+                    "verifyRegistrySeal": true,
+                    "gitEnvironmentScrub": true
+                },
+                "stages": [
+                    {
+                        "stageSeq": 1,
+                        "stageId": "worker",
+                        "kind": "worker",
+                        "roleBinding": "worker.default",
+                        "sandboxMode": "isolated-no-push",
+                        "networkAccess": "none",
+                        "allowGitPush": false
+                    },
+                    {
+                        "stageSeq": 2,
+                        "stageId": "verifier",
+                        "kind": "verifier",
+                        "roleBinding": "verifier.default",
+                        "sandboxMode": "readonly",
+                        "networkAccess": "none",
+                        "allowGitPush": false
+                    }
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            "org.signer:fwd0123456789abcd",
+            &kp,
+        )
+        .unwrap();
+        let policy_digest = compute_endpoint_policy_digest(&signed_policy).unwrap();
+        let signed_dispatch = sign_mldsa87_envelope(
+            ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+            json!({
+                "v": 2,
+                "cryptoSuite": "pq-mldsa87-v1",
+                "dispatchId": "disp_fwd_01",
+                "taskId": "task_fwd_01",
+                "pipelineId": "pipe_fwd_01",
+                "policyId": "pol_fwd_01",
+                "policyDigest": policy_digest,
+                "organizationId": "org_0000000001",
+                "endpointId": "end_0000000001",
+                "capabilityId": "agent.task.dispatch",
+                "repository": "meshrix/client",
+                "baseSha": base_sha,
+                "targetCandidateRef": "refs/heads/cand/task_fwd_01",
+                "parameters": { "prompt": "Forward test." },
+                "issuedAt": now_ms,
+                "expiresAt": exp_ms
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            "org.signer:fwd0123456789abcd",
+            &kp,
+        )
+        .unwrap();
+        let mailbox = MailboxStore::open(dir.path()).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let agents: Rc<dyn AgentDirectory> = Rc::new(PanicIfCalledLocalDirectory);
+                let ledger = execute_or_resume_pipeline(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &config,
+                    agents: &agents,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_fwd_1",
+                    lease_seq: 1,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                })
+                .await
+                .unwrap();
+                assert_eq!(ledger.state, PipelineRunState::Succeeded);
+                assert_eq!(
+                    forwarded_stages.lock().unwrap().as_slice(),
+                    &["worker".to_string(), "verifier".to_string()]
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn smooth_handoff_drains_in_flight_stage_closes_wake_and_resumes_from_checkpoint() {
+        use super::{poll_body, runtime as make_runtime, FakeServer, ReleaseFixtureReply};
+        use crate::error::entry_error;
+        use crate::managed::pipeline::execute_or_resume_pipeline_direct;
+        use crate::managed::runtime;
+        use crate::managed::service::ManagedService;
+        use serde_json::Value;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_origin_bare, worktree, base_sha) = setup_git_origin_and_worktree(dir.path());
+
+        let wake_connected = Arc::new(tokio::sync::Notify::new());
+        let wake_connected_srv = wake_connected.clone();
+        let wake_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let wake_held = wake_release.clone();
+        let poll_batches = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let poll_batches_srv = poll_batches.clone();
+
+        let server = FakeServer::start(Arc::new(move |path, body| match path {
+            "/api/endpoints/worker/catalog" => (200, json!({})),
+            "/api/endpoints/worker/poll" => {
+                if let Some(bs) = body.get("batchSize").and_then(Value::as_u64) {
+                    poll_batches_srv.lock().unwrap().push(bs);
+                }
+                (200, poll_body(json!([]), json!([]), json!([])))
+            }
+            "/api/endpoints/worker/wake" => {
+                wake_connected_srv.notify_one();
+                let _g = wake_held
+                    .1
+                    .wait_while(wake_held.0.lock().unwrap(), |ready| !*ready)
+                    .unwrap();
+                (404, json!({}))
+            }
+            _ => (404, json!({})),
+        }));
+        let wake_guard = ReleaseFixtureReply(wake_release);
+
+        let config = config_at(dir.path(), &server.origin);
+        let service = ManagedService::open(dir.path().to_owned());
+        service.save_config(&config).unwrap();
+        let runtime_inst = make_runtime(dir.path(), &config);
+        let control = runtime_inst.control_handle();
+        let stop = runtime_inst.stop_handle();
+
+        // Simulate an in-flight stage 1 running concurrently while wake is parked.
+        let stage_started = Arc::new(tokio::sync::Notify::new());
+        let allow_stage_finish = Arc::new(tokio::sync::Notify::new());
+        let drained_rx_flag = Arc::new(AtomicBool::new(false));
+        let (drained_tx, drained_rx) = tokio::sync::watch::channel(false);
+
+        struct RuntimeHandoffHandler {
+            data_dir: PathBuf,
+            control: runtime::ManagedRuntimeControl,
+            stop: Arc<AtomicBool>,
+            drained_rx: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait::async_trait]
+        impl crate::managed::coordination::PeerControlHandler for RuntimeHandoffHandler {
+            async fn describe(&self) -> crate::managed::coordination::PeerDescribeResult {
+                crate::managed::coordination::PeerDescribeResult {
+                    peer: crate::managed::coordination::CoordinationPeerKind::Standalone,
+                    pid: std::process::id(),
+                    carrier_active: !*self.drained_rx.borrow(),
+                    forwarding_to_licoup: false,
+                    in_flight_stage: None,
+                    coordination_revision: 0,
+                    last_checkpoint_seq: crate::managed::coordination::latest_checkpoint_seq(
+                        &self.data_dir,
+                    ),
+                    endpoint_id: Some("ep_handoff_01".to_string()),
+                }
+            }
+            async fn on_coordination_changed(&self, _rev: u64) {}
+            async fn on_handoff_request(
+                &self,
+                _target: crate::managed::coordination::CoordinationPeerKind,
+                drain_current_stage: bool,
+            ) -> crate::error::Result<crate::managed::coordination::HandoffReadyResult>
+            {
+                self.stop.store(true, Ordering::SeqCst);
+                self.control.reload_config();
+                if drain_current_stage {
+                    let mut rx = self.drained_rx.clone();
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(crate::managed::coordination::HandoffReadyResult {
+                    endpoint_id: Some("ep_handoff_01".to_string()),
+                    last_checkpoint_seq: crate::managed::coordination::latest_checkpoint_seq(
+                        &self.data_dir,
+                    ),
+                    drained: true,
+                    transition: "shutdown".to_string(),
+                })
+            }
+        }
+
+        let _peer_guard = crate::managed::coordination::start_peer_server(
+            dir.path(),
+            crate::managed::coordination::CoordinationPeerKind::Standalone,
+            Arc::new(RuntimeHandoffHandler {
+                data_dir: dir.path().to_path_buf(),
+                control: control.clone(),
+                stop: stop.clone(),
+                drained_rx,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (_, kp, trusted_key) = keypair_and_trust(0x42, "org.signer:handoff01234567");
+        let mut pipe_config = config.clone();
+        pipe_config.security.trusted_keys = vec![trusted_key];
+        let now_ms = 1_700_000_000_000i64;
+        let exp_ms = 4_000_000_000_000i64;
+        let signed_policy = sign_mldsa87_envelope(
+            ENDPOINT_POLICY_SIGNING_DOMAIN,
+            json!({
+                "v": 2,
+                "cryptoSuite": "pq-mldsa87-v1",
+                "policyId": "pol_ho_01",
+                "organizationId": "org_0000000001",
+                "pipelineId": "pipe_ho_01",
+                "issuedAt": now_ms,
+                "expiresAt": exp_ms,
+                "sandboxPosture": {
+                    "osIsolation": "preferred",
+                    "stripCredentials": true,
+                    "verifyRegistrySeal": false,
+                    "gitEnvironmentScrub": true
+                },
+                "stages": [
+                    {
+                        "stageSeq": 1,
+                        "stageId": "worker",
+                        "kind": "worker",
+                        "roleBinding": "worker.default",
+                        "sandboxMode": "isolated-no-push",
+                        "networkAccess": "none",
+                        "allowGitPush": false
+                    },
+                    {
+                        "stageSeq": 2,
+                        "stageId": "verifier",
+                        "kind": "verifier",
+                        "roleBinding": "verifier.default",
+                        "sandboxMode": "readonly",
+                        "networkAccess": "none",
+                        "allowGitPush": false
+                    }
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            "org.signer:handoff01234567",
+            &kp,
+        )
+        .unwrap();
+        let policy_digest = compute_endpoint_policy_digest(&signed_policy).unwrap();
+        let signed_dispatch = sign_mldsa87_envelope(
+            ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+            json!({
+                "v": 2,
+                "cryptoSuite": "pq-mldsa87-v1",
+                "dispatchId": "disp_ho_01",
+                "taskId": "task_ho_01",
+                "pipelineId": "pipe_ho_01",
+                "policyId": "pol_ho_01",
+                "policyDigest": policy_digest,
+                "organizationId": "org_0000000001",
+                "endpointId": "end_0000000001",
+                "capabilityId": "agent.task.dispatch",
+                "baseSha": base_sha,
+                "targetCandidateRef": "refs/heads/cand/task_ho_01",
+                "parameters": { "prompt": "Handoff stage 1 then resume stage 2." },
+                "issuedAt": now_ms,
+                "expiresAt": exp_ms
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            "org.signer:handoff01234567",
+            &kp,
+        )
+        .unwrap();
+
+        let stage1_calls = Arc::new(AtomicUsize::new(0));
+        let stage2_calls = Arc::new(AtomicUsize::new(0));
+
+        struct GatedStageExecutor {
+            stage_id: String,
+            worktree: PathBuf,
+            stage_started: Arc<tokio::sync::Notify>,
+            allow_finish: Arc<tokio::sync::Notify>,
+            stage1_calls: Arc<AtomicUsize>,
+            stage2_calls: Arc<AtomicUsize>,
+        }
+        impl AgentExecutor for GatedStageExecutor {
+            fn summary(&self) -> AgentExecutionSummary {
+                AgentExecutionSummary {
+                    id: self.stage_id.clone(),
+                    display_name: self.stage_id.clone(),
+                    description: None,
+                    enabled: true,
+                    detected: None,
+                    transport: None,
+                }
+            }
+            fn start(
+                &self,
+                operation_id: &str,
+                _prompt: &str,
+                _model: Option<String>,
+                _effort: Option<String>,
+                _cwd: Option<PathBuf>,
+                _resume: Option<String>,
+                _handlers: ExecutionHandlers,
+            ) -> Execution {
+                let (tx, rx) = oneshot::channel();
+                let is_worker = operation_id.ends_with(":worker");
+                let worktree = self.worktree.clone();
+                let started = self.stage_started.clone();
+                let allow = self.allow_finish.clone();
+                let c1 = self.stage1_calls.clone();
+                let c2 = self.stage2_calls.clone();
+                tokio::task::spawn_local(async move {
+                    if is_worker {
+                        c1.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        allow.notified().await;
+                        std::fs::write(worktree.join("STAGE1.txt"), "s1\n").unwrap();
+                        assert!(local_git()
+                            .arg("-C")
+                            .arg(&worktree)
+                            .args(["add", "STAGE1.txt"])
+                            .status()
+                            .unwrap()
+                            .success());
+                        assert!(local_git()
+                            .arg("-C")
+                            .arg(&worktree)
+                            .args(["commit", "-q", "-m", "stage1"])
+                            .status()
+                            .unwrap()
+                            .success());
+                        let _ = tx.send(Ok(ExecutionResult {
+                            stop_reason: "end_turn".to_string(),
+                            text: "stage 1 done".to_string(),
+                            cleanup_complete: true,
+                            session_id: None,
+                            custody_receipt: None,
+                        }));
+                    } else {
+                        c2.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx.send(Err(entry_error(
+                            "simulated_disconnect_before_stage2",
+                            "pause before stage 2",
+                        )));
+                    }
+                });
+                Execution {
+                    cancel: Rc::new(|| Box::pin(async {})),
+                    result: rx,
+                }
+            }
+        }
+        struct GatedDirectory {
+            worktree: PathBuf,
+            stage_started: Arc<tokio::sync::Notify>,
+            allow_finish: Arc<tokio::sync::Notify>,
+            stage1_calls: Arc<AtomicUsize>,
+            stage2_calls: Arc<AtomicUsize>,
+        }
+        impl AgentDirectory for GatedDirectory {
+            fn list(
+                &self,
+            ) -> futures_util::future::LocalBoxFuture<
+                '_,
+                crate::error::Result<Vec<AgentExecutionSummary>>,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get(&self, agent_id: &str) -> Option<Rc<dyn AgentExecutor>> {
+                Some(Rc::new(GatedStageExecutor {
+                    stage_id: agent_id.to_string(),
+                    worktree: self.worktree.clone(),
+                    stage_started: self.stage_started.clone(),
+                    allow_finish: self.allow_finish.clone(),
+                    stage1_calls: self.stage1_calls.clone(),
+                    stage2_calls: self.stage2_calls.clone(),
+                }))
+            }
+        }
+
+        let mailbox = MailboxStore::open(dir.path()).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let agents: Rc<dyn AgentDirectory> = Rc::new(GatedDirectory {
+                    worktree: worktree.clone(),
+                    stage_started: stage_started.clone(),
+                    allow_finish: allow_stage_finish.clone(),
+                    stage1_calls: stage1_calls.clone(),
+                    stage2_calls: stage2_calls.clone(),
+                });
+
+                let run_fut = runtime_inst.run();
+                let stage_fut = execute_or_resume_pipeline(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &pipe_config,
+                    agents: &agents,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_ho_1",
+                    lease_seq: 1,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                });
+
+                let (rt_res, stage_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(run_fut, stage_fut, async {
+                        wake_connected.notified().await;
+                        stage_started.notified().await;
+
+                        // Issue peer.handoff_request while stage 1 is in-flight & /wake is parked
+                        let handoff_fut = crate::managed::coordination::request_handoff(
+                            dir.path(),
+                            crate::managed::coordination::CoordinationPeerKind::Standalone,
+                            crate::managed::coordination::CoordinationPeerKind::LicoupPlugin,
+                            true,
+                        );
+                        tokio::pin!(handoff_fut);
+                        // Ensure handoff waits until stage 1 completes & checkpoint is written
+                        assert!(
+                            tokio::time::timeout(Duration::from_millis(80), &mut handoff_fut)
+                                .await
+                                .is_err()
+                        );
+                        allow_stage_finish.notify_one();
+                        // Wait slightly for stage 1 checkpoint to flush, then release runtime drain signal
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        drained_rx_flag.store(true, Ordering::SeqCst);
+                        let _ = drained_tx.send(true);
+                        let ready = handoff_fut.await.unwrap();
+                        assert!(ready.drained);
+                        assert!(ready.last_checkpoint_seq >= 1);
+                        drop(wake_guard);
+                    })
+                })
+                .await
+                .expect("handoff join timed out");
+                rt_res.unwrap();
+                assert!(stage_res.is_err()); // stage 2 simulated pause
+            })
+            .await;
+
+        assert_eq!(stage1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stage2_calls.load(Ordering::SeqCst), 1);
+
+        // Now peer resumes from checkpoint: stage 1 MUST be skipped (stage1_calls stays 1), stage 2 runs!
+        struct ResumeStage2Directory;
+        impl AgentDirectory for ResumeStage2Directory {
+            fn list(
+                &self,
+            ) -> futures_util::future::LocalBoxFuture<
+                '_,
+                crate::error::Result<Vec<AgentExecutionSummary>>,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get(&self, agent_id: &str) -> Option<Rc<dyn AgentExecutor>> {
+                assert_eq!(
+                    agent_id, "verifier.default",
+                    "stage 1 worker must be skipped on resume!"
+                );
+                struct OkExec;
+                impl AgentExecutor for OkExec {
+                    fn summary(&self) -> AgentExecutionSummary {
+                        AgentExecutionSummary {
+                            id: "verifier.default".to_string(),
+                            display_name: "verifier".to_string(),
+                            description: None,
+                            enabled: true,
+                            detected: None,
+                            transport: None,
+                        }
+                    }
+                    fn start(
+                        &self,
+                        _operation_id: &str,
+                        _prompt: &str,
+                        _model: Option<String>,
+                        _effort: Option<String>,
+                        _cwd: Option<PathBuf>,
+                        _resume: Option<String>,
+                        _handlers: ExecutionHandlers,
+                    ) -> Execution {
+                        let (tx, rx) = oneshot::channel();
+                        let _ = tx.send(Ok(ExecutionResult {
+                            stop_reason: "end_turn".to_string(),
+                            text: "stage 2 verified".to_string(),
+                            cleanup_complete: true,
+                            session_id: None,
+                            custody_receipt: None,
+                        }));
+                        Execution {
+                            cancel: Rc::new(|| Box::pin(async {})),
+                            result: rx,
+                        }
+                    }
+                }
+                Some(Rc::new(OkExec))
+            }
+        }
+        let local2 = tokio::task::LocalSet::new();
+        local2
+            .run_until(async {
+                let agents2: Rc<dyn AgentDirectory> = Rc::new(ResumeStage2Directory);
+                let resumed = execute_or_resume_pipeline_direct(PipelineExecutionParams {
+                    data_dir: dir.path(),
+                    config: &pipe_config,
+                    agents: &agents2,
+                    mailbox: &mailbox,
+                    signed_policy: &signed_policy,
+                    signed_dispatch: &signed_dispatch,
+                    lease_id: "lease_ho_2",
+                    lease_seq: 2,
+                    worktree_dir: &worktree,
+                    explicit_approval_envelope: None,
+                })
+                .await
+                .unwrap();
+                assert_eq!(resumed.state, PipelineRunState::Succeeded);
+            })
+            .await;
+    }
 }

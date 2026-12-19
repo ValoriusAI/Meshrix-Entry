@@ -4,6 +4,7 @@ members = [
     "crates/entry-core",
     "crates/entry-cli",
     "crates/entry-gui",
+    "crates/entry-licoup-ext",
 ]
 
 [workspace.package]

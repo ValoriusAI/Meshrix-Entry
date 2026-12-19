@@ -11,13 +11,13 @@ use crate::custody::CustodyAdapter;
 use crate::error::{entry_error, Result};
 
 use super::config::{
-    device_credential, ensure_managed_root, load_managed_config, managed_dir, save_managed_config,
-    set_server_origin, ManagedConfig, DEFAULT_HOSTED_SERVER_ORIGIN,
+    device_credential, ensure_managed_root, load_managed_config, managed_dir,
+    published_capabilities, save_managed_config, set_server_origin, ManagedConfig,
+    DEFAULT_HOSTED_SERVER_ORIGIN,
 };
 use super::journal::{self, ManagedJournalRecord};
-use super::runtime::{
-    published_capabilities, ManagedOutputChunk, ManagedOutputStream, ManagedRuntime,
-};
+#[cfg(feature = "local-agent-runtime")]
+use super::runtime::{ManagedOutputChunk, ManagedOutputStream, ManagedRuntime};
 use super::transport::ManagedTransport;
 
 /// Aggregated device status for UI surfaces — derived from the durable
@@ -328,6 +328,7 @@ impl ManagedService {
 
     /// Bounded output chunk for one known task — task ownership is
     /// verified inside the reader.
+    #[cfg(feature = "local-agent-runtime")]
     pub fn task_output(
         &self,
         task_id: &str,
@@ -352,6 +353,7 @@ impl ManagedService {
     /// The runtime for this service root — the kernel owner lock inside
     /// refuses a second owner, so a UI and a daemon can never execute
     /// the same device state concurrently.
+    #[cfg(feature = "local-agent-runtime")]
     pub fn runtime(&self, config: &ManagedConfig, credential: &str) -> Result<ManagedRuntime> {
         if config.allow_insecure_loopback_http {
             ManagedRuntime::new_development(&self.data_dir, config.clone(), credential)
@@ -399,6 +401,7 @@ impl ManagedService {
 
     /// Read-only `Virtual-Agent` custody & `registry.seal.json` tamper-evident
     /// seal health snapshot (honoring `ManagedConfig.virtual_agent_home` when set).
+    #[cfg(feature = "local-agent-runtime")]
     pub fn virtual_agent_custody_status(
         &self,
     ) -> Result<crate::agent::virtual_bridge::VirtualAgentCustodySummary> {

@@ -6,6 +6,7 @@
 //! unconfigured.
 
 pub mod config;
+pub mod coordination;
 pub mod defense;
 pub mod journal;
 pub mod mailbox;
@@ -13,6 +14,7 @@ pub mod mailbox_rpc;
 pub mod pipeline;
 pub mod policy_v2;
 pub mod publication;
+#[cfg(feature = "local-agent-runtime")]
 pub mod runtime;
 pub mod schema;
 pub mod service;
@@ -21,8 +23,9 @@ pub mod transport;
 pub mod wake;
 pub mod wire;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-agent-runtime"))]
 mod tests;
 
 #[cfg(test)]
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 mod test_hooks;

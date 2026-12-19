@@ -888,6 +888,7 @@ fn recovery_action(code: &str) -> RecoveryAction {
     }
 }
 
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 impl PublicationOutcome {
     pub(super) fn write_result(&self, result: &mut serde_json::Value, bundle_saved: bool) {
         result["publication"] = serde_json::json!(self);
@@ -921,6 +922,7 @@ impl PublicationOutcome {
     }
 }
 
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 pub(super) fn publication_pending(data_dir: &Path, header: &DispatchRepoHeader) -> bool {
     !matches!(
         std::fs::symlink_metadata(recoverable_entry_dir(data_dir, header).join("publication.pending")),
@@ -930,6 +932,7 @@ pub(super) fn publication_pending(data_dir: &Path, header: &DispatchRepoHeader) 
 
 // A new task ID can address the same recovery entry. The task journal alone
 // cannot fence that retry if the process dies after a push but before its reply.
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 pub(super) fn begin_publication(
     data_dir: &Path,
     header: &DispatchRepoHeader,
@@ -948,6 +951,7 @@ pub(super) fn begin_publication(
     Ok(pending)
 }
 
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 pub(super) fn finish_unpublished(
     data_dir: &Path,
     header: &DispatchRepoHeader,
@@ -1074,7 +1078,7 @@ pub fn save_recoverable_commit(
         last_error_code: error_code.to_owned(),
         last_error_detail: detail,
         remote_branch_sha,
-        saved_at: super::runtime::now_iso8601_utc(),
+        saved_at: super::config::now_iso8601_utc(),
     };
     let encoded = serde_json::to_vec_pretty(&meta).map_err(|e| {
         crate::error::entry_error(
@@ -1147,12 +1151,14 @@ pub fn materialize_recoverable_commit(
     Some(meta)
 }
 
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 pub(super) enum RecoveryRequest {
     Dispatch,
     Resume { reuse: bool },
     PublicationOnly(String),
 }
 
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 pub(super) enum PreparedRecovery {
     Hold,
     Native,
@@ -1163,6 +1169,7 @@ pub(super) enum PreparedRecovery {
     Republish(ScratchRepoState),
 }
 
+#[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
 pub(super) fn prepare_recovery(
     data_dir: &Path,
     header: &DispatchRepoHeader,
@@ -1313,7 +1320,7 @@ fn restore_bundle(
     Some(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "local-agent-runtime"))]
 mod tests {
     use super::*;
     use crate::managed::tests::work_context;
@@ -1922,7 +1929,7 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-agent-runtime"))]
 mod work_context_tests {
     use super::parse_dispatch_repo_header_from_input;
     use crate::managed::schema::{agent_input_schema, compile_managed_schema, MAX_SAFE_INTEGER};

@@ -3928,6 +3928,7 @@ name = "meshrix-entry-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "meshrix-entry-core",
  "serde_json",
@@ -3978,6 +3979,7 @@ name = "meshrix-entry-gui"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "futures-util",
  "gpui-pre",
  "gpui-pre-platform",
@@ -3992,6 +3994,25 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "meshrix-entry-licoup-ext"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "crc32fast",
+ "flate2",
+ "meshrix-entry-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

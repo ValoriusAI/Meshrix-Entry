@@ -23,9 +23,10 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::agent::execution::{
-    AgentDirectory, AgentExecutionSecurity, ExecutionHandlers, ExecutionPermissionPrompt,
-    ExecutionPermissionResolution,
+    select_sandbox_auto_option, AgentDirectory, AgentExecutionSecurity, ExecutionHandlers,
+    ExecutionPermissionPrompt, ExecutionPermissionResolution,
 };
+#[cfg(feature = "local-agent-runtime")]
 use crate::agent::virtual_bridge::verify_virtual_agent_seal;
 use crate::b64::b64u_encode;
 use crate::custody::lock::KernelFileLock;
@@ -39,6 +40,9 @@ use crate::sandbox::{SandboxMode, SandboxPlan};
 use super::config::{
     ensure_managed_root, managed_dir, ApprovalGateSettings, ManagedConfig, PrivacyGateSettings,
 };
+use super::coordination::{
+    forward_stage_to_peer, load_coordination, probe_peer, CoordinationPeerKind, ForwardStageRequest,
+};
 use super::mailbox::{now_epoch_ms, MailboxItemKind, MailboxStore};
 use super::policy_v2::{
     check_dispatch_against_policy, compute_endpoint_policy_digest, valid_candidate_branch_ref,
@@ -49,7 +53,6 @@ use super::policy_v2::{
     MailboxTextPatchInput, WorkflowStepSubmission,
 };
 use super::publication::{local_git, MAX_REPLY_BYTES};
-use super::runtime::select_sandbox_auto_option;
 use super::signature::resolve_pinned_key_from_slice;
 
 const PIPELINE_LOCK_NAME: &str = "pipeline.owner.lock";
@@ -580,6 +583,7 @@ pub struct PipelineExecutionParams<'a> {
     pub explicit_approval_envelope: Option<&'a Value>,
 }
 
+#[cfg(feature = "local-agent-runtime")]
 impl PipelineExecutionParams<'_> {
     fn virtual_agent_home(&self) -> PathBuf {
         self.config
@@ -595,6 +599,21 @@ impl PipelineExecutionParams<'_> {
 /// the ordered stage pipeline.
 pub async fn execute_or_resume_pipeline(
     params: PipelineExecutionParams<'_>,
+) -> Result<PipelineLedgerRecord> {
+    execute_or_resume_pipeline_inner(params, cfg!(feature = "local-agent-runtime")).await
+}
+
+/// Execute or resume a `meshrix.policy.v2` pipeline directly through the
+/// caller-supplied `AgentDirectory` without peer forwarding.
+pub async fn execute_or_resume_pipeline_direct(
+    params: PipelineExecutionParams<'_>,
+) -> Result<PipelineLedgerRecord> {
+    execute_or_resume_pipeline_inner(params, false).await
+}
+
+async fn execute_or_resume_pipeline_inner(
+    params: PipelineExecutionParams<'_>,
+    allow_peer_forwarding: bool,
 ) -> Result<PipelineLedgerRecord> {
     ensure_managed_root(params.data_dir)?;
     let now_ms = now_epoch_ms();
@@ -644,9 +663,19 @@ pub async fn execute_or_resume_pipeline(
         ));
     }
 
-    // Fail closed on Virtual-Agent registry seal tampering before any stage runs.
+    let forwarding_active = allow_peer_forwarding
+        && load_coordination(params.data_dir)
+            .map(|c| c.auto_forward_to_licoup)
+            .unwrap_or(false)
+        && probe_peer(params.data_dir, CoordinationPeerKind::LicoupPlugin)
+            .await
+            .is_some();
+
+    // Fail closed on Virtual-Agent registry seal tampering before any local stage runs.
+    #[cfg(feature = "local-agent-runtime")]
     let va_home = params.virtual_agent_home();
-    if policy.sandbox_posture.verify_registry_seal {
+    #[cfg(feature = "local-agent-runtime")]
+    if !forwarding_active && policy.sandbox_posture.verify_registry_seal {
         verify_virtual_agent_seal(&va_home)?;
     }
 
@@ -722,12 +751,14 @@ pub async fn execute_or_resume_pipeline(
             continue;
         }
 
-        // Re-verify Virtual-Agent custody seal before EVERY stage execution.
-        if policy.sandbox_posture.verify_registry_seal
-            || matches!(
-                stage.kind,
-                EndpointStageKind::Worker | EndpointStageKind::Verifier
-            )
+        // Re-verify Virtual-Agent custody seal before EVERY local stage execution.
+        #[cfg(feature = "local-agent-runtime")]
+        if !forwarding_active
+            && (policy.sandbox_posture.verify_registry_seal
+                || matches!(
+                    stage.kind,
+                    EndpointStageKind::Worker | EndpointStageKind::Verifier
+                ))
         {
             if let Err(err) = verify_virtual_agent_seal(&va_home) {
                 return fail_stage(
@@ -758,10 +789,28 @@ pub async fn execute_or_resume_pipeline(
 
         let stage_res = match stage.kind {
             EndpointStageKind::Worker => {
-                run_agent_stage(&params, &policy, &dispatch, stage, &mut ledger, false).await
+                run_agent_stage(
+                    &params,
+                    &policy,
+                    &dispatch,
+                    stage,
+                    &mut ledger,
+                    false,
+                    forwarding_active,
+                )
+                .await
             }
             EndpointStageKind::Verifier => {
-                run_agent_stage(&params, &policy, &dispatch, stage, &mut ledger, true).await
+                run_agent_stage(
+                    &params,
+                    &policy,
+                    &dispatch,
+                    stage,
+                    &mut ledger,
+                    true,
+                    forwarding_active,
+                )
+                .await
             }
             EndpointStageKind::PrivacyGate => {
                 run_privacy_gate_stage(&params, &dispatch, stage, &mut ledger).await
@@ -853,6 +902,7 @@ async fn run_agent_stage(
     stage: &EndpointPolicyStage,
     ledger: &mut PipelineLedgerRecord,
     readonly: bool,
+    forwarding_active: bool,
 ) -> Result<()> {
     if stage.allow_git_push {
         return Err(entry_error(
@@ -876,6 +926,72 @@ async fn run_agent_stage(
     }
     if ledger.base_sha.is_none() {
         ledger.base_sha = Some(pre_git.head_sha.clone());
+    }
+
+    let prompt_text = build_stage_prompt(policy, dispatch, stage, ledger, readonly);
+
+    if forwarding_active {
+        let allowed_repositories = policy
+            .repository_scope
+            .as_ref()
+            .map(|s| s.allowed_repositories.clone())
+            .unwrap_or_default();
+        let forward_req = ForwardStageRequest {
+            task_id: dispatch.task_id.clone(),
+            stage: stage.clone(),
+            workspace_path: params.worktree_dir.to_string_lossy().into_owned(),
+            policy_digest: ledger.policy_digest.clone(),
+            base_sha: ledger.base_sha.clone(),
+            allowed_repositories,
+            pipeline_id: Some(ledger.pipeline_id.clone()),
+            policy_id: Some(ledger.policy_id.clone()),
+            dispatch_id: Some(ledger.dispatch_id.clone()),
+            head_sha: ledger.current_head_sha.clone(),
+            target_candidate_ref: Some(ledger.target_candidate_ref.clone()),
+            prompt: Some(prompt_text),
+        };
+        let forwarded = forward_stage_to_peer(
+            params.data_dir,
+            CoordinationPeerKind::LicoupPlugin,
+            &forward_req,
+        )
+        .await?;
+        if forwarded.stop_reason != "end_turn" {
+            return Err(entry_error(
+                "pipeline_stage_incomplete",
+                format!(
+                    "Forwarded stage '{}' ended with stopReason '{}'.",
+                    stage.stage_id, forwarded.stop_reason
+                ),
+            ));
+        }
+        let post_git = inspect_worktree_git(params.worktree_dir)?;
+        if !post_git.clean {
+            return Err(entry_error(
+                "pipeline_worktree_dirty",
+                format!(
+                    "Forwarded stage '{}' left uncommitted changes in the worktree.",
+                    stage.stage_id
+                ),
+            ));
+        }
+        if readonly
+            && (post_git.head_sha != pre_git.head_sha || post_git.tree_sha != pre_git.tree_sha)
+        {
+            return Err(entry_error(
+                "pipeline_readonly_violation",
+                "Readonly verifier stage mutated worktree HEAD or tree SHA.",
+            ));
+        }
+        if ledger.current_head_sha.as_deref() != Some(post_git.head_sha.as_str()) {
+            ledger.audited_head_sha = None;
+            ledger.latest_audit_receipt_digest = None;
+            ledger.approved_head_sha = None;
+            ledger.latest_approval_receipt_digest = None;
+        }
+        ledger.current_head_sha = Some(post_git.head_sha);
+        ledger.current_tree_sha = Some(post_git.tree_sha);
+        return Ok(());
     }
 
     let executor = params.agents.get(role_binding).ok_or_else(|| {
@@ -909,7 +1025,6 @@ async fn run_agent_stage(
         shielded_read_paths: shielded,
     };
 
-    let prompt_text = build_stage_prompt(policy, dispatch, stage, ledger, readonly);
     let handlers = ExecutionHandlers {
         before_prompt: Box::new(|| Box::pin(async { Ok(()) })),
         on_progress: Box::new(|_, _| Box::pin(async { Ok(()) })),

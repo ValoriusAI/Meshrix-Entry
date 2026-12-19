@@ -758,7 +758,7 @@ fn collect_trusted_keys(
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-agent-runtime"))]
 mod tests {
     use super::*;
     use crate::b64::{b64_std_encode, b64u_encode};

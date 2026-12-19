@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::time::Instant as TokioInstant;
 
+pub use super::config::{published_capabilities, published_workspaces};
+pub(super) use crate::agent::execution::select_sandbox_auto_option;
 use crate::agent::execution::{
     AgentDirectory, AgentExecutionSecurity, AgentExecutor, ExecutionHandlers,
     ExecutionPermissionOption, ExecutionPermissionPrompt, ExecutionPermissionResolution,
@@ -38,9 +40,9 @@ use super::schema::{compile_managed_schema, CompiledManagedSchema};
 use super::signature;
 use super::transport::ManagedTransport;
 use super::wire::{
-    ManagedCapability, ManagedCapabilityKind, ManagedCompletionResponse, ManagedPollControl,
-    ManagedPollRequest, ManagedPollResponse, ManagedTaskAssignment, ManagedTaskEvent,
-    ManagedTaskOutcome, ManagedTaskOutcomeState, ManagedWorkspace,
+    ManagedCapability, ManagedCompletionResponse, ManagedPollControl, ManagedPollRequest,
+    ManagedPollResponse, ManagedTaskAssignment, ManagedTaskEvent, ManagedTaskOutcome,
+    ManagedTaskOutcomeState, ManagedWorkspace,
 };
 
 fn exponential_delay(base_ms: u64, streak: u32, max_shift: u32, cap_ms: u64) -> Duration {
@@ -155,31 +157,7 @@ impl PollFingerprint {
     }
 }
 
-/// RFC 3339 UTC timestamp — no external time dependency.
-fn iso8601_utc(secs: u64) -> String {
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-pub(super) fn now_iso8601_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    iso8601_utc(secs)
-}
+pub(super) use super::config::now_iso8601_utc;
 
 /// One timeline event under the task's device-owned sequence — every
 /// `worker.event` call also renews the server-side lease.
@@ -252,46 +230,7 @@ fn capability_targets(config: &ManagedConfig) -> Result<HashMap<String, Capabili
     Ok(targets)
 }
 
-pub fn published_capabilities(config: &ManagedConfig) -> Vec<ManagedCapability> {
-    let mut capabilities: Vec<ManagedCapability> = config
-        .commands
-        .iter()
-        .filter(|command| command.enabled)
-        .map(|command| ManagedCapability {
-            capability_id: command.capability_id.clone(),
-            label: command.label.clone(),
-            kind: ManagedCapabilityKind::Command,
-            input_schema: command.input_schema.clone(),
-            revision: command.revision,
-        })
-        .collect();
-    for agent in &config.agent_profiles {
-        if agent.enabled {
-            capabilities.push(ManagedCapability {
-                capability_id: agent.capability_id.clone(),
-                label: agent.label.clone(),
-                kind: ManagedCapabilityKind::Agent,
-                input_schema: super::schema::agent_input_schema_for(&agent.capability_id),
-                revision: agent.revision,
-            });
-        }
-    }
-    capabilities
-}
-
-/// Public workspace declarations — the local `path` binding is stripped;
-/// only ids, labels and hints ever leave the device.
-pub fn published_workspaces(config: &ManagedConfig) -> Vec<ManagedWorkspace> {
-    config
-        .workspaces
-        .iter()
-        .map(|workspace| ManagedWorkspace {
-            workspace_id: workspace.workspace_id.clone(),
-            label: workspace.label.clone(),
-            hint: workspace.hint.clone(),
-        })
-        .collect()
-}
+// published_capabilities & published_workspaces are defined in super::config and re-exported above.
 
 /// UTF-8-safe byte bound — never slice a string at a non-char boundary.
 fn text_prefix(value: &str, max_bytes: usize) -> &str {
@@ -2912,51 +2851,7 @@ pub(super) async fn request_permission_lane(
     .await
 }
 
-/// Pick the least-escalating permission option for unattended `SandboxAuto`
-/// execution: prefer a session-scoped grant, then allow-once, then reject,
-/// and never select always/global/bypass escalations.
-pub(super) fn select_sandbox_auto_option(
-    options: &[ExecutionPermissionOption],
-) -> ExecutionPermissionResolution {
-    let mut allow_once: Option<&str> = None;
-    let mut deny: Option<&str> = None;
-    for option in options {
-        let id_lower = option.option_id.to_ascii_lowercase();
-        let kind_lower = option.kind.to_ascii_lowercase();
-        if id_lower.contains("always")
-            || id_lower.contains("global")
-            || id_lower.contains("bypass")
-            || id_lower.contains("server")
-        {
-            continue;
-        }
-        if kind_lower == "reject_once" || kind_lower == "reject_always" {
-            if deny.is_none() {
-                deny = Some(option.option_id.as_str());
-            }
-            continue;
-        }
-        if id_lower.contains("session") || kind_lower == "allow_session" {
-            return ExecutionPermissionResolution::Selected {
-                option_id: option.option_id.clone(),
-            };
-        }
-        if (kind_lower == "allow_once" || id_lower == "allow_once") && allow_once.is_none() {
-            allow_once = Some(option.option_id.as_str());
-        }
-    }
-    if let Some(option_id) = allow_once {
-        return ExecutionPermissionResolution::Selected {
-            option_id: option_id.to_string(),
-        };
-    }
-    if let Some(option_id) = deny {
-        return ExecutionPermissionResolution::Selected {
-            option_id: option_id.to_string(),
-        };
-    }
-    ExecutionPermissionResolution::Cancelled
-}
+// select_sandbox_auto_option is defined in crate::agent::execution.
 
 /// Fail-closed deny selector for headless `SandboxAuto` when a prompt is
 /// classified as high-risk (e.g. an external host MCP server or protected path).

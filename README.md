@@ -1,7 +1,8 @@
 # Meshrix Client — managed-device client workspace
 
-The maintained Meshrix Entry client is Rust-native: one workspace and three
-crates provide the core library, the CLI and the GPUI desktop app. A device
+The maintained Meshrix Entry client is Rust-native: one workspace and four
+crates provide the core library, the CLI, the GPUI desktop app, and the
+thin-shell LicoUp host-bridge plugin. A device
 registers with the organization's Meshrix server, publishes its capabilities,
 parks on the hibernating WebSocket wake channel `/api/endpoints/worker/wake`
 with zero idle requests (falling back to bounded HTTP polling only when
@@ -17,8 +18,9 @@ Meshrix.js monorepo's `apps/entry-native` tree with its history intact.
 | Crate | Binary | Purpose |
 |---|---|---|
 | `meshrix-entry-core` | (lib) | Custody adapters, `ML-DSA-87` (`pq-mldsa87-v1`) JCS multi-signature policy, OS sandbox, durable Mailbox & JSON-RPC/MCP scanner, `meshrix.policy.v2` pipeline & `reconcile`, managed configuration/journal/runtime, server transport, `Virtual-Agent`/A4AA/AwP/AHE execution bridge |
-| `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle and durable Mailbox CLI/MCP scanner |
+| `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle, durable Mailbox CLI/MCP scanner, and peer coordination/handoff |
 | `meshrix-entry-gui` | `meshrix-entry-gui` | Narrowed 3-view GPUI desktop shell (`Mailbox`, `Pipeline & Terminal`, `Endpoint & Boundary`) |
+| `meshrix-entry-licoup-ext` | `licoup-ext-meshrix-entry` | Thin-shell LicoUp `C14 (host-bridge)` / `C13 (declarative-ui)` plugin (`default-features = false`, zero embedded Agent runtime) and `.licopkg` packager |
 
 ## Managed Agent tasks and `meshrix.policy.v2` pipelines
 
@@ -449,3 +451,26 @@ focused views and a reflowing settings side panel:
 The render loop is fully message-driven; all `ManagedService` calls run on a
 background tokio worker that also owns the single `ManagedRuntime` under the
 kernel owner lock, never aborting in-flight tasks when configuration is updated.
+
+## Thin-Shell LicoUp Plugin & Unified Peer Coordination
+
+`meshrix-entry-core` gates its local Agent runtime dependencies (`a4aa`,
+`a4aa-dialects`, `agents-with-profiles`, `virtual-agent`, `ahe`) behind the
+default `local-agent-runtime` feature. Standalone `meshrix-entry` and
+`meshrix-entry-gui` use default features, whereas `meshrix-entry-licoup-ext`
+depends on `meshrix-entry-core` with `default-features = false` so the plugin
+binary contains zero embedded Agent runtime or GPUI crates.
+
+- **`.licopkg` Packaging**: `licoup-ext-meshrix-entry pack --output <file.licopkg>`
+  emits a deterministic Deflated ZIP archive (`manifest.json`, `ui/navigation.json`,
+  `ui/page.json`, and executable `bin/licoup-ext-meshrix-entry` with `0755` mode)
+  conforming to `licoup.extension-package.v1` and `licoup.ui.page-resource.v1`.
+- **Canonical Coordination & Smooth Handoff**: Both standalone and plugin peers
+  read and atomically update `<data-dir>/managed/coordination.json` (`0600`,
+  monotonic `revision` CAS) and communicate over `<data-dir>/managed/peers/`
+  (`standalone.sock` / `licoup-plugin.sock` on Unix, authenticated loopback TCP
+  on Windows) for bidirectional settings sync, stage-boundary `/wake` handoff,
+  and stage forwarding (`autoForwardToLicoup`):
+  - `meshrix-entry coordination status`
+  - `meshrix-entry coordination set [--auto-takeover true|false] [--auto-forward true|false]`
+  - `meshrix-entry coordination handoff --to <standalone|licoup-plugin>`

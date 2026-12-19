@@ -118,6 +118,7 @@ impl ManagedTransport {
         })
     }
 
+    #[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
     pub(super) fn device_credential(&self) -> Option<&str> {
         self.device_credential.as_deref()
     }

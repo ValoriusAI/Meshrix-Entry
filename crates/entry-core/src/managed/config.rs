@@ -648,6 +648,7 @@ impl ManagedConfig {
         self.progress_flush_ms.unwrap_or(DEFAULT_PROGRESS_FLUSH_MS)
     }
 
+    #[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
     pub(super) fn idle_poll_intervals_ms(&self) -> (u64, u64) {
         // A pinned interval or short server wait also keeps the client-side
         // idle gaps short unless the operator explicitly raises their cap.
@@ -1338,4 +1339,73 @@ pub fn select_managed_custody(
             wrap_secret: secret,
         }),
     })
+}
+
+pub fn published_capabilities(config: &ManagedConfig) -> Vec<super::wire::ManagedCapability> {
+    use super::wire::{ManagedCapability, ManagedCapabilityKind};
+
+    let mut capabilities: Vec<ManagedCapability> = config
+        .commands
+        .iter()
+        .filter(|command| command.enabled)
+        .map(|command| ManagedCapability {
+            capability_id: command.capability_id.clone(),
+            label: command.label.clone(),
+            kind: ManagedCapabilityKind::Command,
+            input_schema: command.input_schema.clone(),
+            revision: command.revision,
+        })
+        .collect();
+    for agent in &config.agent_profiles {
+        if agent.enabled {
+            capabilities.push(ManagedCapability {
+                capability_id: agent.capability_id.clone(),
+                label: agent.label.clone(),
+                kind: ManagedCapabilityKind::Agent,
+                input_schema: super::schema::agent_input_schema_for(&agent.capability_id),
+                revision: agent.revision,
+            });
+        }
+    }
+    capabilities
+}
+
+/// Public workspace declarations — the local `path` binding is stripped;
+/// only ids, labels and hints ever leave the device.
+pub fn published_workspaces(config: &ManagedConfig) -> Vec<super::wire::ManagedWorkspace> {
+    config
+        .workspaces
+        .iter()
+        .map(|workspace| super::wire::ManagedWorkspace {
+            workspace_id: workspace.workspace_id.clone(),
+            label: workspace.label.clone(),
+            hint: workspace.hint.clone(),
+        })
+        .collect()
+}
+
+/// RFC 3339 UTC timestamp — no external time dependency.
+pub(super) fn iso8601_utc(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub(super) fn now_iso8601_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    iso8601_utc(secs)
 }

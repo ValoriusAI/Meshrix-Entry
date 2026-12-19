@@ -6,6 +6,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["local-agent-runtime"]
+local-agent-runtime = [
+    "dep:a4aa",
+    "dep:a4aa-dialects",
+    "dep:agents-with-profiles",
+    "dep:virtual-agent",
+    "dep:ahe",
+]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -30,11 +40,11 @@ url.workspace = true
 futures-util.workspace = true
 directories.workspace = true
 async-trait.workspace = true
-a4aa.workspace = true
-a4aa-dialects.workspace = true
-agents-with-profiles.workspace = true
-virtual-agent.workspace = true
-ahe.workspace = true
+a4aa = { workspace = true, optional = true }
+a4aa-dialects = { workspace = true, optional = true }
+agents-with-profiles = { workspace = true, optional = true }
+virtual-agent = { workspace = true, optional = true }
+ahe = { workspace = true, optional = true }
 jsonschema = { version = "0.29.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
