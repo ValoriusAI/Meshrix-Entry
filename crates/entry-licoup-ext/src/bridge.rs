@@ -144,7 +144,7 @@ impl HostRpcClient {
         if let Some(err) = frame.get("error") {
             let code = err
                 .get("data")
-                .and_then(|d| d.get("code"))
+                .and_then(|d| d.get("reasonCode").or_else(|| d.get("code")))
                 .and_then(Value::as_str)
                 .unwrap_or("host_rpc_error");
             let msg = err
@@ -421,7 +421,7 @@ impl BridgeState {
             "roleProfile": req.role_profile,
             "workspacePath": req.workspace_path.to_string_lossy(),
             "prompt": req.prompt,
-            "sandboxMode": if req.readonly { "readonly" } else { "workspace-write" },
+            "sandboxMode": if req.readonly { "read-only" } else { "workspace-write" },
             "readonly": req.readonly,
             "allowGitPush": false,
             "stageId": req.stage_id,
@@ -430,13 +430,14 @@ impl BridgeState {
             "baseSha": req.base_sha,
         });
         let res = self.rpc.request("host.agent.execute", params).await?;
-        let stop_reason = res
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .unwrap_or("end_turn")
-            .to_string();
-        let text = res
-            .get("text")
+        let exit_code = res.get("exitCode").and_then(Value::as_i64).ok_or_else(|| {
+            entry_error(
+                "host_agent_execute_invalid_result",
+                "LicoUp host.agent.execute response missing integer exitCode.",
+            )
+        })?;
+        let output_summary = res
+            .get("outputSummary")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
@@ -444,16 +445,26 @@ impl BridgeState {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let exit_status = res.get("exitStatus").and_then(Value::as_i64).unwrap_or(0);
-        if exit_status != 0 {
-            return Err(entry_error(
-                "host_agent_execute_failed",
-                format!("LicoUp host.agent.execute exited with status {exit_status}."),
-            ));
+        let _head_sha = res.get("headSha").and_then(Value::as_str);
+        let _tree_sha = res.get("treeSha").and_then(Value::as_str);
+        let _fallback_from_agent = res.get("fallbackFromAgent").and_then(Value::as_str);
+        let _fallback_to_agent = res.get("fallbackToAgent").and_then(Value::as_str);
+        let stop_reason = res
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_string();
+        if exit_code != 0 {
+            let detail = if output_summary.trim().is_empty() {
+                format!("LicoUp host.agent.execute exited with code {exit_code}.")
+            } else {
+                format!("LicoUp host.agent.execute exited with code {exit_code}: {output_summary}")
+            };
+            return Err(entry_error("host_agent_execute_failed", detail));
         }
         Ok(ExecutionResult {
             stop_reason,
-            text,
+            text: output_summary,
             cleanup_complete: true,
             session_id,
             custody_receipt: None,
@@ -1269,7 +1280,11 @@ where
                                     let _ = rpc.write_frame(&json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
-                                        "error": { "code": -32002, "message": "not_initialized" }
+                                        "error": {
+                                            "code": -32002,
+                                            "message": "not_initialized",
+                                            "data": { "reasonCode": "not_initialized" }
+                                        }
                                     })).await;
                                 }
                                 return;
@@ -1290,7 +1305,11 @@ where
                                     let _ = rpc.write_frame(&json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
-                                        "error": { "code": -32002, "message": "not_initialized" }
+                                        "error": {
+                                            "code": -32002,
+                                            "message": "not_initialized",
+                                            "data": { "reasonCode": "not_initialized" }
+                                        }
                                     })).await;
                                 }
                                 return;
@@ -1302,15 +1321,21 @@ where
                                     "id": id,
                                     "result": page
                                 }),
-                                Err(err) => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {
-                                        "code": -32000,
-                                        "message": err.message,
-                                        "data": { "code": err.code }
-                                    }
-                                }),
+                                Err(err) => {
+                                    let reason_code = normalize_reason_code(&err.code);
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": err.message,
+                                            "data": {
+                                                "reasonCode": reason_code,
+                                                "code": err.code
+                                            }
+                                        }
+                                    })
+                                }
                             };
                             if has_id {
                                 let _ = rpc.write_frame(&reply).await;
@@ -1334,4 +1359,29 @@ where
     state.stop_wake_carrier().await;
     *state.peer_guard.lock().await = None;
     Ok(())
+}
+
+/// Normalize an error code into `^[a-z][a-z0-9_]{0,63}$` for JSON-RPC `error.data.reasonCode`.
+fn normalize_reason_code(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        let mapped = match ch {
+            'a'..='z' | '0'..='9' | '_' => ch,
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            '-' | '.' | ' ' => '_',
+            _ => continue,
+        };
+        if out.is_empty() && !mapped.is_ascii_lowercase() {
+            continue;
+        }
+        out.push(mapped);
+    }
+    if out.is_empty() {
+        "plugin_action_failed".to_string()
+    } else {
+        out
+    }
 }

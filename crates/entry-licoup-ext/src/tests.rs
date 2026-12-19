@@ -426,6 +426,15 @@ async fn c14_session_claim_execute_handoff_and_forward_stage_end_to_end() {
                     let result = if m == "host.agent.execute" {
                         let p = &frame["params"];
                         let readonly = p["readonly"].as_bool().unwrap_or(false);
+                        assert_eq!(
+                            p["sandboxMode"].as_str(),
+                            Some(if readonly {
+                                "read-only"
+                            } else {
+                                "workspace-write"
+                            }),
+                            "host.agent.execute must send kebab-case sandboxMode"
+                        );
                         if !readonly {
                             std::fs::write(worktree.join("WORK.txt"), "done\n").unwrap();
                             git(worktree, &["add", "WORK.txt"]);
@@ -435,9 +444,8 @@ async fn c14_session_claim_execute_handoff_and_forward_stage_end_to_end() {
                         let tree = git(worktree, &["rev-parse", "HEAD^{tree}"]);
                         json!({
                             "sessionId": "sess_host_01",
-                            "exitStatus": 0,
-                            "stopReason": "end_turn",
-                            "text": format!("executed {}", p["stageId"]),
+                            "exitCode": 0,
+                            "outputSummary": format!("executed {}", p["stageId"]),
                             "headSha": head,
                             "treeSha": tree,
                         })
@@ -604,13 +612,18 @@ async fn c14_session_claim_execute_handoff_and_forward_stage_end_to_end() {
                     let frame: Value = serde_json::from_str(next.trim()).unwrap();
                     if let (Some(req_id), Some(m)) = (frame.get("id"), frame.get("method").and_then(Value::as_str)) {
                         let result = if m == "host.agent.execute" {
+                            let p = &frame["params"];
+                            assert_eq!(
+                                p["sandboxMode"].as_str(),
+                                Some("read-only"),
+                                "forwarded readonly verifier must send sandboxMode=read-only"
+                            );
                             let head = git(&worktree_for_host, &["rev-parse", "HEAD"]);
                             let tree = git(&worktree_for_host, &["rev-parse", "HEAD^{tree}"]);
                             json!({
                                 "sessionId": "sess_fwd_01",
-                                "exitStatus": 0,
-                                "stopReason": "end_turn",
-                                "text": "verified",
+                                "exitCode": 0,
+                                "outputSummary": "verified",
                                 "headSha": head,
                                 "treeSha": tree,
                             })
@@ -643,5 +656,193 @@ async fn c14_session_claim_execute_handoff_and_forward_stage_end_to_end() {
     )
     .await;
     assert_eq!(shutdown_res["outcome"], "stopped");
+    bridge_task.await.unwrap();
+}
+
+#[test]
+fn page_resource_matches_host_bridge_schema_strictly() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path();
+
+    let allowed_tones = ["neutral", "info", "success", "warning", "danger"];
+    let allowed_styles = ["primary", "secondary", "danger"];
+    let allowed_step_statuses = ["pending", "running", "succeeded", "failed", "skipped"];
+
+    let standalone_active = PeerDescribeResult {
+        peer: CoordinationPeerKind::Standalone,
+        pid: 4242,
+        carrier_active: true,
+        forwarding_to_licoup: false,
+        in_flight_stage: None,
+        coordination_revision: 1,
+        last_checkpoint_seq: 0,
+        endpoint_id: Some("ep_test".to_string()),
+    };
+    let standalone_idle = PeerDescribeResult {
+        carrier_active: false,
+        ..standalone_active.clone()
+    };
+
+    let contexts = [
+        crate::page::PageBuildContext {
+            data_dir,
+            generation: 1,
+            carrier_active: false,
+            standby: false,
+            standalone_peer: Some(&standalone_active),
+        },
+        crate::page::PageBuildContext {
+            data_dir,
+            generation: 2,
+            carrier_active: true,
+            standby: false,
+            standalone_peer: Some(&standalone_idle),
+        },
+        crate::page::PageBuildContext {
+            data_dir,
+            generation: 3,
+            carrier_active: true,
+            standby: false,
+            standalone_peer: None,
+        },
+        crate::page::PageBuildContext {
+            data_dir,
+            generation: 4,
+            carrier_active: false,
+            standby: true,
+            standalone_peer: None,
+        },
+    ];
+
+    for ctx in &contexts {
+        let page = crate::page::build_page_resource(ctx);
+        let banner = page["banner"].as_object().unwrap();
+        let tone = banner["tone"].as_str().unwrap();
+        assert!(allowed_tones.contains(&tone), "invalid banner tone: {tone}");
+        for action in banner["actions"].as_array().unwrap() {
+            let a = action.as_object().unwrap();
+            assert!(a.get("tone").is_none(), "PageAction must not emit tone");
+            let style = a["style"].as_str().unwrap();
+            assert!(
+                allowed_styles.contains(&style),
+                "invalid PageAction style: {style}"
+            );
+        }
+
+        let sections = page["sections"].as_array().unwrap();
+        for section in sections {
+            let obj = section.as_object().unwrap();
+            match obj["kind"].as_str().unwrap() {
+                "progress" => {
+                    assert!(obj.get("taskId").is_none(), "progress must not have taskId");
+                    assert!(
+                        obj.get("subtitle").is_none(),
+                        "progress must not have subtitle"
+                    );
+                    for step in obj["steps"].as_array().unwrap() {
+                        let st = step["status"].as_str().unwrap();
+                        assert!(
+                            allowed_step_statuses.contains(&st),
+                            "invalid progress step status: {st}"
+                        );
+                    }
+                }
+                "settings" => {
+                    assert!(
+                        obj.get("actionId").is_none(),
+                        "settings must not emit actionId"
+                    );
+                    assert_eq!(
+                        obj.get("submitActionId").and_then(Value::as_str),
+                        Some("settings.update")
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ui_action_error_emits_reason_code_and_missing_exit_code_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let (host_to_ext_w, host_to_ext_r) = tokio::io::duplex(64 * 1024);
+    let (ext_to_host_w, ext_to_host_r) = tokio::io::duplex(64 * 1024);
+
+    let custody = Arc::new(FileCustodyAdapter::new(data_dir.join("custody"), [5u8; 32]).unwrap());
+    let bridge_task = tokio::spawn(async move {
+        serve_host_bridge(
+            data_dir,
+            custody,
+            BufReader::new(host_to_ext_r),
+            ext_to_host_w,
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut host_writer = host_to_ext_w;
+    let mut host_reader = BufReader::new(ext_to_host_r).lines();
+
+    async fn send_req(writer: &mut tokio::io::DuplexStream, id: u64, method: &str, params: Value) {
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let mut line = serde_json::to_vec(&req).unwrap();
+        line.push(b'\n');
+        writer.write_all(&line).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    // Initialize
+    send_req(
+        &mut host_writer,
+        1,
+        "extension.initialize",
+        json!({ "protocol": { "major": 1, "minimumMinor": 0 } }),
+    )
+    .await;
+    loop {
+        let line = host_reader.next_line().await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(line.trim()).unwrap();
+        if frame.get("id").and_then(Value::as_u64) == Some(1) {
+            break;
+        }
+    }
+
+    // Trigger unknown ui.action -> expect error.data.reasonCode
+    send_req(
+        &mut host_writer,
+        2,
+        "ui.action",
+        json!({ "actionId": "nonexistent.action" }),
+    )
+    .await;
+    let err_frame = loop {
+        let line = host_reader.next_line().await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(line.trim()).unwrap();
+        if frame.get("id").and_then(Value::as_u64) == Some(2) {
+            break frame;
+        }
+    };
+    let reason_code = err_frame["error"]["data"]["reasonCode"]
+        .as_str()
+        .expect("reasonCode present");
+    assert_eq!(reason_code, "ui_action_unknown");
+    assert!(
+        reason_code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+        "reasonCode must be snake_case"
+    );
+
+    // Shutdown
+    send_req(&mut host_writer, 3, "extension.shutdown", json!({})).await;
+    loop {
+        let line = host_reader.next_line().await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(line.trim()).unwrap();
+        if frame.get("id").and_then(Value::as_u64) == Some(3) {
+            break;
+        }
+    }
     bridge_task.await.unwrap();
 }

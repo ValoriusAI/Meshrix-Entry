@@ -73,40 +73,40 @@ pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
 
     let banner = if ctx.standalone_peer.is_some_and(|p| p.carrier_active) {
         json!({
-            "tone": "warn",
+            "tone": "warning",
             "title": "检测到独立版 Meshrix Entry 正在持有云端连接",
             "detail": "点击「平滑接管云端连接」将在当前执行步安全存档后接管 /wake。",
             "actions": [
                 {
                     "id": "handoff.takeover",
                     "label": "平滑接管云端连接",
-                    "tone": "primary"
+                    "style": "primary"
                 }
             ]
         })
     } else if ctx.carrier_active && ctx.standalone_peer.is_some() {
         json!({
-            "tone": "active",
+            "tone": "success",
             "title": "LicoUp 插件当前持有云端 /wake 连接",
             "detail": "所有受管执行阶段均统一由 LicoUp 内核调度，也可随时平滑移交回独立端。",
             "actions": [
                 {
                     "id": "handoff.yield",
                     "label": "移交回独立端",
-                    "tone": "secondary"
+                    "style": "secondary"
                 }
             ]
         })
     } else if ctx.carrier_active {
         json!({
-            "tone": "active",
+            "tone": "success",
             "title": "LicoUp 插件当前持有云端 /wake 连接",
             "detail": "已直连统一执行内核与策略信箱。",
             "actions": [
                 {
                     "id": "handoff.yield",
                     "label": "切换为待命模式",
-                    "tone": "secondary"
+                    "style": "secondary"
                 }
             ]
         })
@@ -119,7 +119,7 @@ pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
                 {
                     "id": "handoff.takeover",
                     "label": "激活云端连接",
-                    "tone": "primary"
+                    "style": "primary"
                 }
             ]
         })
@@ -223,8 +223,8 @@ pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
                             EndpointStageExecutionState::Running => "running",
                             EndpointStageExecutionState::Succeeded => "succeeded",
                             EndpointStageExecutionState::Failed => "failed",
-                            EndpointStageExecutionState::Blocked => "blocked",
-                            EndpointStageExecutionState::Cancelled => "cancelled",
+                            EndpointStageExecutionState::Blocked => "pending",
+                            EndpointStageExecutionState::Cancelled => "skipped",
                         })
                 })
                 .unwrap_or("pending");
@@ -241,11 +241,14 @@ pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
         })
         .collect();
 
+    let progress_title = match active_ledger {
+        Some(l) => format!("受管四阶段流水线 · {}", l.task_id),
+        None => "受管四阶段流水线 · 无活跃任务".to_string(),
+    };
     let progress_section = json!({
         "id": "pipeline-progress",
         "kind": "progress",
-        "title": "受管四阶段流水线",
-        "taskId": active_ledger.map(|l| l.task_id.as_str()).unwrap_or("无活跃任务"),
+        "title": progress_title,
         "steps": stage_steps
     });
 
@@ -253,7 +256,7 @@ pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
         "id": "plugin-settings",
         "kind": "settings",
         "title": "Meshrix Entry 插件协同设置",
-        "actionId": "settings.update",
+        "submitActionId": "settings.update",
         "fields": [
             {
                 "id": "autoTakeoverByLicoup",
