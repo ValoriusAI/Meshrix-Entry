@@ -166,8 +166,99 @@ pub fn coordination_path(data_dir: &Path) -> PathBuf {
     managed_dir(data_dir).join(COORDINATION_FILE_NAME)
 }
 
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
+
+#[cfg(unix)]
+fn short_peers_root_and_dir(data_dir: &Path) -> (PathBuf, PathBuf) {
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let mut hex16 = String::with_capacity(16);
+    for b in &digest[..8] {
+        hex16.push_str(&format!("{b:02x}"));
+    }
+    let root = PathBuf::from(format!("/tmp/me-peers-{}", current_euid()));
+    let dir = root.join(hex16);
+    (root, dir)
+}
+
 pub fn peers_dir(data_dir: &Path) -> PathBuf {
-    managed_dir(data_dir).join(PEERS_DIR_NAME)
+    let direct = managed_dir(data_dir).join(PEERS_DIR_NAME);
+    #[cfg(unix)]
+    {
+        let longest = direct.join(CoordinationPeerKind::LicoupPlugin.socket_file_name());
+        if longest.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+            return short_peers_root_and_dir(data_dir).1;
+        }
+    }
+    direct
+}
+
+#[cfg(unix)]
+fn ensure_short_root(short_root: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(short_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(entry_error(
+                    "private_path_unsafe",
+                    "Short peer socket root is not a regular directory.",
+                ));
+            }
+            if meta.uid() != current_euid() {
+                return Err(entry_error(
+                    "private_path_unsafe",
+                    "Short peer socket root is owned by a different user.",
+                ));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(short_root, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| {
+                        entry_error(
+                            "private_path_unsafe",
+                            "Failed hardening permissions on short peer socket root.",
+                        )
+                        .caused_by(e)
+                    })?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(short_root)
+                .map_err(|err| {
+                    entry_error(
+                        "private_path_unsafe",
+                        "Failed creating short peer socket root.",
+                    )
+                    .caused_by(err)
+                })?;
+        }
+        Err(e) => {
+            return Err(entry_error(
+                "private_path_unsafe",
+                "Failed inspecting short peer socket root.",
+            )
+            .caused_by(e));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_peers_dir(data_dir: &Path) -> Result<PathBuf> {
+    let direct = managed_dir(data_dir).join(PEERS_DIR_NAME);
+    #[cfg(unix)]
+    {
+        let longest = direct.join(CoordinationPeerKind::LicoupPlugin.socket_file_name());
+        if longest.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+            let (short_root, short_dir) = short_peers_root_and_dir(data_dir);
+            ensure_short_root(&short_root)?;
+            ensure_owned_dir(&short_root, &short_dir)?;
+            return Ok(short_dir);
+        }
+    }
+    ensure_owned_dir(data_dir, &direct)?;
+    Ok(direct)
 }
 
 pub fn peer_socket_path(data_dir: &Path, kind: CoordinationPeerKind) -> PathBuf {
@@ -389,8 +480,7 @@ pub async fn start_peer_server(
     handler: Arc<dyn PeerControlHandler>,
 ) -> Result<PeerServerGuard> {
     ensure_managed_root(data_dir)?;
-    let peers = peers_dir(data_dir);
-    ensure_owned_dir(data_dir, &peers)?;
+    let _peers = ensure_peers_dir(data_dir)?;
 
     // Check if an already-alive peer owns this endpoint; clean up stale artifacts.
     if probe_peer(data_dir, kind).await.is_some() {
