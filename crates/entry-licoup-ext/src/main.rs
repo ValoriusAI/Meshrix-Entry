@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use meshrix_entry_core::managed::config::{default_data_dir, select_managed_custody};
+use meshrix_entry_core::bootstrap::Bootstrap;
+use meshrix_entry_core::managed::config::select_managed_custody;
 use tokio::io::BufReader;
 
 #[derive(Parser)]
@@ -23,15 +24,8 @@ use tokio::io::BufReader;
     about = "Meshrix Entry thin-shell LicoUp extension (C14 host-bridge + .licopkg packager)"
 )]
 struct Cli {
-    /// Data directory for managed config, coordination state, and mailbox.
-    #[arg(long, global = true, env = "MESHRIX_ENTRY_DATA_DIR")]
-    data_dir: Option<PathBuf>,
-    /// Custody backend: auto | file (`file` requires --custody-secret).
-    #[arg(long, global = true, env = "MESHRIX_CUSTODY", default_value = "auto")]
-    custody: String,
-    /// 64-hex wrap secret for `file` custody.
-    #[arg(long, global = true, env = "MESHRIX_CUSTODY_SECRET")]
-    custody_secret: Option<String>,
+    #[command(flatten)]
+    bootstrap: Bootstrap,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -112,26 +106,6 @@ pub(crate) fn select_effective_data_dir(base: PathBuf) -> PathBuf {
     base
 }
 
-fn resolve_data_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
-    if let Some(explicit) = cli.data_dir.clone() {
-        return Ok(explicit);
-    }
-    let base = default_data_dir()
-        .context("no per-user data directory could be resolved; pass --data-dir explicitly")?;
-    Ok(select_effective_data_dir(base))
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
-    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -160,20 +134,13 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         None | Some(Command::Serve) => {
-            let data_dir = resolve_data_dir(&cli)?;
-            let wrap_secret = if cli.custody == "file" {
-                let secret = cli
-                    .custody_secret
-                    .as_deref()
-                    .context("--custody-secret is required when --custody=file")?;
-                let bytes = hex_decode(secret).context("custody secret must be 64 hex chars")?;
-                Some(
-                    <[u8; 32]>::try_from(bytes.as_slice())
-                        .map_err(|_| anyhow::anyhow!("custody secret must be 32 bytes"))?,
-                )
+            let base = cli.bootstrap.data_dir()?;
+            let data_dir = if cli.bootstrap.has_explicit_data_dir() {
+                base
             } else {
-                None
+                select_effective_data_dir(base)
             };
+            let wrap_secret = cli.bootstrap.wrap_secret()?;
             let custody = Arc::from(select_managed_custody(&data_dir, wrap_secret)?);
             let stdin = BufReader::new(tokio::io::stdin());
             let stdout = tokio::io::stdout();

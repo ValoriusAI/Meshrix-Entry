@@ -17,7 +17,7 @@ use crate::theme::{
     section_title, segmented_option, status_capsule, toggle_switch, ButtonVariant, CapsuleTone,
     ThemeTokens,
 };
-use crate::worker::WorkerCommand;
+use crate::worker::{NoticeTone, WorkerCommand};
 
 pub fn backend_short_label(backend: SandboxBackend) -> &'static str {
     match backend {
@@ -246,6 +246,22 @@ fn render_section_detail(
     }
 }
 
+fn login_origin_confirmed(bound: &str, input: &str) -> bool {
+    !bound.is_empty() && input.trim() == bound
+}
+
+#[test]
+fn login_rejects_unbound_or_unsaved_addresses() {
+    let origin = "https://self.example.test";
+    assert!(!login_origin_confirmed("", ""));
+    assert!(!login_origin_confirmed("", origin));
+    assert!(!login_origin_confirmed(
+        origin,
+        "https://other.example.test"
+    ));
+    assert!(login_origin_confirmed(origin, origin));
+}
+
 fn render_origin_and_enroll(
     ws: &mut EntryWorkspace,
     t: &ThemeTokens,
@@ -414,6 +430,15 @@ fn render_origin_and_enroll(
                         false,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
+                        let bound = &this.snapshot.config.server_origin;
+                        if !login_origin_confirmed(bound, &this.inputs.origin_url.read(cx).text()) {
+                            this.notice = Some((
+                                NoticeTone::Warn,
+                                "请先绑定服务端地址，并确认输入的地址与已绑定地址一致。".into(),
+                            ));
+                            cx.notify();
+                            return;
+                        }
                         let organization = this.inputs.login_org.read(cx).text().to_string();
                         let capability = this.inputs.login_cap.read(cx).text().to_string();
                         let label = this.inputs.login_label.read(cx).text().to_string();

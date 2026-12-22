@@ -867,7 +867,10 @@ fn select_effective_data_dir_prefers_single_https_profile_over_loopback_root() {
     )
     .unwrap();
 
-    assert_eq!(crate::select_effective_data_dir(base.clone()), cloud_profile);
+    assert_eq!(
+        crate::select_effective_data_dir(base.clone()),
+        cloud_profile
+    );
 
     // Explicit active-profile marker wins even when multiple profiles exist.
     let second_profile = base.join("profiles").join("second.example.test");

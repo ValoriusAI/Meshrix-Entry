@@ -1818,7 +1818,10 @@ pub(crate) mod tests {
                 },
             }],
         );
-        let forbidden_ref = format!("{}fake", crate::managed::config::MANAGED_CREDENTIAL_REF_PREFIX);
+        let forbidden_ref = format!(
+            "{}fake",
+            crate::managed::config::MANAGED_CREDENTIAL_REF_PREFIX
+        );
         secrets.insert(
             forbidden_ref.clone(),
             vec![awp::SecretRecipe::Json {

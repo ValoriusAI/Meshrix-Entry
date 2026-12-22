@@ -3990,6 +3990,7 @@ dependencies = [
  "ahe",
  "async-trait",
  "base64 0.22.1",
+ "clap",
  "directories",
  "flate2",
  "futures-util",
@@ -4022,6 +4023,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "clap",
  "futures-util",
  "gpui-pre",
  "gpui-pre-platform",

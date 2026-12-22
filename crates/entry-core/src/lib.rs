@@ -17,6 +17,7 @@
 
 pub mod agent;
 pub mod b64;
+pub mod bootstrap;
 pub mod custody;
 pub mod envelope;
 pub mod error;

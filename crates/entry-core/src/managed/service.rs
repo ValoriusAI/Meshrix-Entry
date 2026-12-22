@@ -12,8 +12,7 @@ use crate::error::{entry_error, Result};
 
 use super::config::{
     device_credential, ensure_managed_root, load_managed_config, managed_dir,
-    published_capabilities, save_managed_config, set_server_origin, ManagedConfig,
-    DEFAULT_HOSTED_SERVER_ORIGIN,
+    published_capabilities, save_managed_config, ManagedConfig,
 };
 use super::journal::{self, ManagedJournalRecord};
 #[cfg(feature = "local-agent-runtime")]
@@ -174,11 +173,15 @@ impl ManagedService {
             )
         };
         let _owner = self.registration_lock()?;
-        let mut config = self.config()?.unwrap_or_default();
-        if config.server_origin.is_empty() {
-            set_server_origin(&mut config, DEFAULT_HOSTED_SERVER_ORIGIN)?;
-            save_managed_config(&self.data_dir, &config)?;
-        }
+        let config = self
+            .config()?
+            .filter(|config| !config.server_origin.is_empty())
+            .ok_or_else(|| {
+                entry_error(
+                    "managed_not_configured",
+                    "Bind the server address first with `managed init --origin <https://...>`.",
+                )
+            })?;
         if config
             .organization_id
             .as_deref()

@@ -10,9 +10,8 @@
 
 use std::path::PathBuf;
 
-use anyhow::Context;
 use clap::{Parser, Subcommand};
-use meshrix_entry_core::managed::config::default_data_dir;
+use meshrix_entry_core::bootstrap::Bootstrap;
 
 #[derive(Parser)]
 #[command(
@@ -21,16 +20,8 @@ use meshrix_entry_core::managed::config::default_data_dir;
     about = "Meshrix Entry managed-device client — native binary"
 )]
 struct Cli {
-    /// Data directory for managed config + file custody (default: platform
-    /// config dir).
-    #[arg(long, global = true, env = "MESHRIX_ENTRY_DATA_DIR")]
-    data_dir: Option<PathBuf>,
-    /// Custody backend: auto | file (`file` requires --custody-secret).
-    #[arg(long, global = true, env = "MESHRIX_CUSTODY", default_value = "auto")]
-    custody: String,
-    /// 64-hex wrap secret for `file` custody (required when custody=file).
-    #[arg(long, global = true, env = "MESHRIX_CUSTODY_SECRET")]
-    custody_secret: Option<String>,
+    #[command(flatten)]
+    bootstrap: Bootstrap,
 
     #[command(subcommand)]
     command: Command,
@@ -90,7 +81,7 @@ enum ManagedCommand {
         #[arg(long)]
         private_ca_pem_file: Option<PathBuf>,
     },
-    /// Pair this device through the Meshrix account portal using a single-use code.
+    /// Pair this device through the account portal after managed init --origin.
     Login {
         #[arg(long)]
         organization: String,
@@ -101,8 +92,7 @@ enum ManagedCommand {
     },
     /// Recover a confirmed registration using the one-time completion code from the website (stdin).
     Finish,
-    /// Enroll this device with an organization enrollment token. The token
-    /// is read from MESHRIX_MANAGED_ENROLLMENT_TOKEN or stdin — never argv.
+    /// Enroll with a token piped on stdin. Interactive terminals are refused.
     Enroll,
     /// Run the canonical managed device runtime (headless unattended form).
     /// A second concurrent launch refuses to start a competing owner.
@@ -192,24 +182,6 @@ enum MailboxCommand {
     Mcp,
 }
 
-fn data_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
-    cli.data_dir
-        .clone()
-        .or_else(default_data_dir)
-        .context("no per-user data directory could be resolved; pass --data-dir explicitly")
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
-    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -218,10 +190,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
 
+    let data_dir = cli.bootstrap.data_dir()?;
     match &cli.command {
-        Command::Managed { command } => run_managed(&cli, command).await,
-        Command::Mailbox { command } => mailbox_ops::run(&data_dir(&cli)?, command),
-        Command::Coordination { command } => coordination_ops::run(&data_dir(&cli)?, command).await,
+        Command::Managed { command } => {
+            managed_ops::run(&data_dir, cli.bootstrap.wrap_secret()?, command).await
+        }
+        Command::Mailbox { command } => mailbox_ops::run(&data_dir, command),
+        Command::Coordination { command } => coordination_ops::run(&data_dir, command).await,
     }
 }
 
@@ -456,25 +431,28 @@ mod managed_ops {
 
     use super::ManagedCommand;
 
-    /// Enrollment token custody: read from the environment or a non-TTY
-    /// stdin pipe — never argv and never echoed on a terminal.
-    fn enrollment_token() -> anyhow::Result<String> {
-        if let Ok(token) = std::env::var("MESHRIX_MANAGED_ENROLLMENT_TOKEN") {
-            let token = token.trim().to_string();
-            if !token.is_empty() {
-                return Ok(token);
-            }
-        }
-        if std::io::stdin().is_terminal() {
-            bail!("set MESHRIX_MANAGED_ENROLLMENT_TOKEN or pipe the token on stdin");
+    fn enrollment_token(mut input: impl Read, terminal: bool) -> anyhow::Result<String> {
+        if terminal {
+            bail!("pipe the enrollment token on stdin");
         }
         let mut buffer = String::new();
-        std::io::stdin().read_to_string(&mut buffer)?;
+        input.read_to_string(&mut buffer)?;
         let token = buffer.trim().to_string();
         if token.is_empty() {
             bail!("an enrollment token is required");
         }
         Ok(token)
+    }
+
+    #[test]
+    fn enrollment_requires_nonempty_nonterminal_input() {
+        assert!(enrollment_token(&b"fixture"[..], true).is_err());
+        assert!(enrollment_token(&b""[..], false).is_err());
+        assert!(enrollment_token(&b"  \r\n"[..], false).is_err());
+        assert_eq!(
+            enrollment_token(&b"fixture\n"[..], false).unwrap(),
+            "fixture"
+        );
     }
 
     fn transport_for(
@@ -598,9 +576,10 @@ mod managed_ops {
                 let _owner = ManagedService::open(data_dir.to_path_buf()).registration_lock()?;
                 let mut config = load_managed_config(data_dir)?
                     .context("run `managed init --origin <https://...>` first")?;
+                let stdin = std::io::stdin();
+                let token = enrollment_token(stdin.lock(), stdin.is_terminal())?;
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
                 let credential = device_credential(&config, custody.as_ref())?;
-                let token = enrollment_token()?;
                 let transport = transport_for(&config, None)?;
                 let response = transport
                     .enroll(&token, &credential, &published_capabilities(&config))
@@ -806,23 +785,6 @@ mod managed_ops {
             )
         }
     }
-}
-
-async fn run_managed(cli: &Cli, command: &ManagedCommand) -> anyhow::Result<()> {
-    let wrap_secret = if cli.custody == "file" {
-        let secret = cli
-            .custody_secret
-            .as_deref()
-            .context("--custody-secret (or MESHRIX_CUSTODY_SECRET) is required for file custody")?;
-        let bytes = hex_decode(secret).context("custody secret must be 64 hex chars")?;
-        Some(
-            <[u8; 32]>::try_from(bytes.as_slice())
-                .map_err(|_| anyhow::anyhow!("custody secret must be exactly 32 bytes (64 hex)"))?,
-        )
-    } else {
-        None
-    };
-    managed_ops::run(&data_dir(cli)?, wrap_secret, command).await
 }
 
 #[cfg(test)]

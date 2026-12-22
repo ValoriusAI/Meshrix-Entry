@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isMainThread, Worker } from 'node:worker_threads';
 
 const { values } = parseArgs({ options: { 'server-root': { type: 'string' }, 'client-binary': { type: 'string' } } });
 const report = { scope: 'managed-native-functional', checks: [] };
@@ -29,8 +30,8 @@ async function readJson(file) {
   try { return JSON.parse(await fs.readFile(file, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
-function launch(executable, args, options = {}) {
-  const child = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], ...options });
+function launch(executable, args, { input, ...options } = {}) {
+  const child = spawn(executable, args, { stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], ...options });
   let stdout = '', stderr = '';
   child.stdout?.on('data', chunk => { if (stdout.length < 65536) stdout += chunk; });
   child.stderr?.on('data', chunk => { if (stderr.length < 65536) stderr += chunk; });
@@ -38,6 +39,10 @@ function launch(executable, args, options = {}) {
     child.once('error', () => resolve({ code: -1, signal: null }));
     child.once('exit', (code, signal) => resolve({ code, signal }));
   });
+  if (input !== undefined) {
+    child.stdin.on('error', () => child.kill());
+    child.stdin.end(input);
+  }
   return { child, exited, output: () => stdout, diagnosticCode: () => stderr.match(/\b(?:managed|api_key|organization)_[a-z_]+\b/)?.[0] || 'child_failed' };
 }
 async function run(executable, args, options) {
@@ -110,11 +115,10 @@ async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'meshrix-managed-native-'));
   const data = path.join(root, 'server'), native = path.join(root, 'native'), marker = path.join(root, 'effect.txt');
   const restoreKernel = useIsolatedCapabilityKernelForVerifier();
-  const savedEnv = { NODE_ENV:process.env.NODE_ENV, MESHRIX_WORK_QUEUE_STORE:process.env.MESHRIX_WORK_QUEUE_STORE };
-  process.env.NODE_ENV = 'test'; process.env.MESHRIX_WORK_QUEUE_STORE = 'sqlite';
   let keyCustody, server, worker, consumer;
-  const nativeEnv = { ...process.env, MESHRIX_CUSTODY_SECRET:randomBytes(32).toString('hex') };
-  const nativeArgs = ['--data-dir', native, '--custody', 'file', 'managed'];
+  const nativeEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('MESHRIX_')));
+  const keyFile = path.join(root, 'wrap-key');
+  const nativeArgs = ['--data-dir', native, '--custody', 'file', '--custody-secret-file', keyFile, 'managed'];
   let polls = 0;
   async function http(route, auth, body) {
     const method = body === undefined ? 'GET' : 'POST';
@@ -163,6 +167,7 @@ async function main() {
     });
     await stage('native_enrollment', ['console_device_registration'], async () => {
       await fs.mkdir(native,{mode:0o700});
+      await fs.writeFile(keyFile, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
       await run(binary,[...nativeArgs,'init','--origin',server.url,'--allow-loopback-http'],{env:nativeEnv});
       const file = path.join(native,'managed','managed.config.json');
       const config = await readJson(file);
@@ -171,7 +176,7 @@ async function main() {
         workingDir:root,env:{MESHRIX_FIXTURE_MARKER:marker},inputSchema:{type:'object',properties:{message:{type:'string'}},required:['message'],additionalProperties:false},revision:1,enabled:true}];
       config.concurrency=1; config.pollWaitMs=250; config.heartbeatMs=1000; config.uploadRetryMs=100;
       await fs.writeFile(file,JSON.stringify(config),{mode:0o600});
-      await run(binary,[...nativeArgs,'enroll'],{env:{...nativeEnv,MESHRIX_MANAGED_ENROLLMENT_TOKEN:completed.get('console_device_registration').enrollmentToken}});
+      await run(binary,[...nativeArgs,'enroll'],{env:nativeEnv,input:completed.get('console_device_registration').enrollmentToken});
       const enrolled = await readJson(file);
       requireFact(enrolled.endpointId === completed.get('console_device_registration').endpoint.endpointId,'fixture_native_binding_mismatch');
       return enrolled;
@@ -233,11 +238,20 @@ async function main() {
       ()=>fs.rm(root,{recursive:true,force:true})]) {
       try { await close(); } catch(error) { failures.push(codeOf(error)); }
     }
-    restoreKernel(); for(const [key,value] of Object.entries(savedEnv)) {if(value===undefined)delete process.env[key];else process.env[key]=value;}
+    restoreKernel();
     report.checks.push({name:'fixture_cleanup',status:failures.length?'failed':'passed',...(failures.length?{codes:failures}:{})});
   }
 }
-try { await main(); } catch(error) { report.checks.push({name:'fixture_setup',status:'failed',code:codeOf(error)}); }
-report.scopedPassed=report.checks.every(check=>check.status==='passed');
-console.log(JSON.stringify(report,null,2));
-process.exitCode=report.scopedPassed?0:1;
+if (isMainThread) {
+  // Meshrix.js reads queue settings at startup. Keep its fixture environment local to the worker.
+  const fixture = new Worker(new URL(import.meta.url), {
+    argv: process.argv.slice(2),
+    env: { ...process.env, NODE_ENV: 'test', MESHRIX_WORK_QUEUE_STORE: 'sqlite' },
+  });
+  fixture.on('exit', code => { process.exitCode = code; });
+} else {
+  try { await main(); } catch(error) { report.checks.push({name:'fixture_setup',status:'failed',code:codeOf(error)}); }
+  report.scopedPassed=report.checks.every(check=>check.status==='passed');
+  console.log(JSON.stringify(report,null,2));
+  process.exitCode=report.scopedPassed?0:1;
+}

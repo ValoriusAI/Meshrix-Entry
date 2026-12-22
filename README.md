@@ -316,19 +316,20 @@ node --conditions=source tools/verify-managed-integration.mjs \
 The script prints a JSON check list and exits non-zero on failure. All
 processes and temporary roots are removed when it finishes.
 
-## Environment
+## Startup options
 
-| Variable | CLI flag | Meaning |
-|---|---|---|
-| `MESHRIX_ENTRY_DATA_DIR` | `--data-dir` | Managed config + file-custody directory (default: platform config dir) |
-| `VIRTUAL_AGENT_HOME` | — | Local `Virtual-Agent` custody home directory (`registry.json` + `registry.seal.json`) |
-| `MESHRIX_CUSTODY` | `--custody` | `auto` (default) or `file` |
-| `MESHRIX_CUSTODY_SECRET` | `--custody-secret` | 64-hex wrap secret, required for `file` custody |
-| `MESHRIX_MANAGED_ENROLLMENT_TOKEN` | — | Organization enrollment token (env or stdin, never argv) |
+The CLI, desktop app and LicoUp extension use `--data-dir <path>` (default:
+platform config directory) and `--custody auto|file`. The extension still
+selects the active profile when no explicit directory is supplied.
+`auto` selects macOS Keychain or Windows DPAPI. Elsewhere use `--custody file`
+with `--custody-secret-file <path>` pointing to a private file containing the
+same 64-hex wrap key on every launch. Keep it separate from the managed state,
+owner-only on Unix. Pass the path, not a raw key or environment variable.
+`VIRTUAL_AGENT_HOME` selects the separate Virtual-Agent custody home.
 
-Custody: `auto` selects macOS Keychain on macOS, DPAPI on Windows, and
-requires `file` (with a wrap secret) elsewhere. Secrets never leave the
-selected adapter.
+Bind the intended server with `managed init --origin` or the desktop address
+binding button before login. Login does not choose a default server.
+Pipe the enrollment token only to `managed enroll`, not to later `run` commands.
 
 ## CLI
 
@@ -339,7 +340,7 @@ meshrix-entry managed init --origin http://localhost:8080 --allow-loopback-http 
 meshrix-entry managed login --organization <org_id> --capability <operation_id> --label <device_name>
 # Open the displayed account link on another device and confirm the named organization, device and operation.
 # The 8-character code expires after 5 minutes and is consumed atomically on confirmation.
-meshrix-entry managed enroll                                # enroll with MESHRIX_MANAGED_ENROLLMENT_TOKEN
+meshrix-entry managed enroll < /path/to/private-token       # non-terminal stdin only
 meshrix-entry managed run                                   # canonical managed runtime (single owner)
 meshrix-entry managed tasks                                 # durable task journal (JSON)
 meshrix-entry managed output --task-id <id> [--stream stderr] [--offset N]

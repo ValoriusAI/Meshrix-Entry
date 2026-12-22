@@ -52,7 +52,7 @@ url = "2"
 futures-util = "0.3"
 
 # CLI / GPUI desktop shell
-clap = { version = "4", features = ["derive", "cargo", "env"] }
+clap = { version = "4", features = ["derive", "cargo"] }
 gpui = { package = "gpui-pre", version = "=0.3.9" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 unicode-segmentation = "1"

@@ -7259,6 +7259,40 @@ async fn acp_permission_command_defense_auto_denies_without_remote_request() {
 }
 
 #[tokio::test]
+async fn login_cannot_select_or_persist_an_unconfirmed_origin() {
+    for existing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let service = super::service::ManagedService::open(dir.path().to_owned());
+        let mut config = ManagedConfig::default();
+        if existing {
+            service.save_config(&config).unwrap();
+        }
+        let path = super::config::config_path(dir.path());
+        let before = std::fs::read(&path).ok();
+        let custody =
+            super::config::select_managed_custody(dir.path(), Some(rand::random())).unwrap();
+        let error = service
+            .login(
+                custody.as_ref(),
+                "org_test",
+                "notes.check",
+                "Desktop",
+                |_| panic!("login prompt without a binding"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "managed_not_configured");
+        assert_eq!(std::fs::read(&path).ok(), before);
+        super::config::set_server_origin(&mut config, "https://self.example.test").unwrap();
+        service.save_config(&config).unwrap();
+        assert_eq!(
+            service.status().unwrap().server_origin,
+            config.server_origin
+        );
+    }
+}
+
+#[tokio::test]
 async fn both_clients_receive_the_account_page_and_persist_the_same_enrollment() {
     use super::service::ManagedService;
     let endpoint = "ep_01020304-0506-4708-890a-0b0c0d0e0f10";
