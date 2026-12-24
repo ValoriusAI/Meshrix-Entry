@@ -922,6 +922,9 @@ impl PublicationOutcome {
             result["bundleSaved"] = true.into();
         }
         if self.status == "published" {
+            if !self.commit_sha.is_empty() {
+                result["commitSha"] = self.commit_sha.as_str().into();
+            }
             if let Some(number) = self.pr_number {
                 result["prNumber"] = number.into();
             }
