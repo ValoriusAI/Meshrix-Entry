@@ -609,10 +609,88 @@ fn is_optional_runtime_host_env_key(key: &str) -> bool {
     )
 }
 
+fn sanitize_git_identity_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_git_identity_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (local, domain) = trimmed.split_once('@')?;
+    let domain_lower = domain.to_ascii_lowercase();
+    if trimmed.len() > 256
+        || local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain_lower == "localhost"
+        || domain_lower.ends_with(".local")
+        || domain_lower.ends_with(".localdomain")
+        || domain_lower.ends_with(".internal")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn read_host_global_git_config(key: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["config", "--global", "--get", key])
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn host_git_author_identity() -> Option<(String, String)> {
+    static CACHED: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let name =
+                read_host_global_git_config("user.name").and_then(|v| sanitize_git_identity_name(&v))?;
+            let email = read_host_global_git_config("user.email")
+                .and_then(|v| sanitize_git_identity_email(&v))?;
+            Some((name, email))
+        })
+        .clone()
+}
+
 fn scrub_spec_environment(
     spec: &mut a4aa::AgentSpec,
     strip_credentials: bool,
     git_environment_scrub: bool,
+) {
+    let git_identity = if git_environment_scrub {
+        host_git_author_identity()
+    } else {
+        None
+    };
+    scrub_spec_environment_with_git_identity(
+        spec,
+        strip_credentials,
+        git_environment_scrub,
+        git_identity.as_ref(),
+    );
+}
+
+fn scrub_spec_environment_with_git_identity(
+    spec: &mut a4aa::AgentSpec,
+    strip_credentials: bool,
+    git_environment_scrub: bool,
+    git_identity: Option<&(String, String)>,
 ) {
     {
         let set = match &mut spec.command.env {
@@ -682,6 +760,9 @@ fn scrub_spec_environment(
         let set = match &mut spec.command.env {
             a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => set,
         };
+        set.retain(|k, _| {
+            !k.starts_with("GIT_CONFIG_KEY_") && !k.starts_with("GIT_CONFIG_VALUE_")
+        });
         set.insert(
             "GIT_TERMINAL_PROMPT".to_string(),
             a4aa::EnvValue::Literal("0".to_string()),
@@ -698,26 +779,51 @@ fn scrub_spec_environment(
             "GIT_NO_LAZY_FETCH".to_string(),
             a4aa::EnvValue::Literal("1".to_string()),
         );
+        let mut git_configs: Vec<(&str, String)> = vec![
+            ("core.hooksPath", "/dev/null".to_string()),
+            ("core.fsmonitor", "false".to_string()),
+            ("commit.gpgsign", "false".to_string()),
+            ("tag.gpgsign", "false".to_string()),
+        ];
+        if let Some((name, email)) = git_identity {
+            git_configs.push(("user.name", name.clone()));
+            git_configs.push(("user.email", email.clone()));
+            set.insert(
+                "GIT_AUTHOR_NAME".to_string(),
+                a4aa::EnvValue::Literal(name.clone()),
+            );
+            set.insert(
+                "GIT_AUTHOR_EMAIL".to_string(),
+                a4aa::EnvValue::Literal(email.clone()),
+            );
+            set.insert(
+                "GIT_COMMITTER_NAME".to_string(),
+                a4aa::EnvValue::Literal(name.clone()),
+            );
+            set.insert(
+                "GIT_COMMITTER_EMAIL".to_string(),
+                a4aa::EnvValue::Literal(email.clone()),
+            );
+        } else {
+            set.remove("GIT_AUTHOR_NAME");
+            set.remove("GIT_AUTHOR_EMAIL");
+            set.remove("GIT_COMMITTER_NAME");
+            set.remove("GIT_COMMITTER_EMAIL");
+        }
         set.insert(
             "GIT_CONFIG_COUNT".to_string(),
-            a4aa::EnvValue::Literal("2".to_string()),
+            a4aa::EnvValue::Literal(git_configs.len().to_string()),
         );
-        set.insert(
-            "GIT_CONFIG_KEY_0".to_string(),
-            a4aa::EnvValue::Literal("core.hooksPath".to_string()),
-        );
-        set.insert(
-            "GIT_CONFIG_VALUE_0".to_string(),
-            a4aa::EnvValue::Literal("/dev/null".to_string()),
-        );
-        set.insert(
-            "GIT_CONFIG_KEY_1".to_string(),
-            a4aa::EnvValue::Literal("core.fsmonitor".to_string()),
-        );
-        set.insert(
-            "GIT_CONFIG_VALUE_1".to_string(),
-            a4aa::EnvValue::Literal("false".to_string()),
-        );
+        for (idx, (key, val)) in git_configs.into_iter().enumerate() {
+            set.insert(
+                format!("GIT_CONFIG_KEY_{idx}"),
+                a4aa::EnvValue::Literal(key.to_string()),
+            );
+            set.insert(
+                format!("GIT_CONFIG_VALUE_{idx}"),
+                a4aa::EnvValue::Literal(val),
+            );
+        }
     }
 }
 
@@ -1842,5 +1948,86 @@ pub(crate) mod tests {
         );
         assert_eq!(resolver.resolve(&forbidden_ref).await, None);
         assert_eq!(resolver.resolve("MISSING_KEY").await, None);
+    }
+
+    #[test]
+    fn git_environment_scrub_forwards_verified_author_and_rejects_local_host_emails() {
+        assert_eq!(
+            sanitize_git_identity_name("  Alice Example \n"),
+            Some("Alice Example".to_string())
+        );
+        assert_eq!(sanitize_git_identity_name("Alice\x07"), None);
+        assert_eq!(
+            sanitize_git_identity_email("alice@example.org"),
+            Some("alice@example.org".to_string())
+        );
+        assert_eq!(sanitize_git_identity_email("user@macbook.local"), None);
+        assert_eq!(sanitize_git_identity_email("user@localhost"), None);
+        assert_eq!(sanitize_git_identity_email("user@host.internal"), None);
+
+        let base_spec: a4aa::AgentSpec = serde_json::from_value(json!({
+            "id": "devin",
+            "lane": "cli",
+            "command": {
+                "program": "/bin/echo",
+                "args": [],
+                "env": { "sanitized": { "inherit": [], "set": {} } }
+            }
+        }))
+        .unwrap();
+
+        let mut with_id = base_spec.clone();
+        let identity = ("Alice Example".to_string(), "alice@example.org".to_string());
+        scrub_spec_environment_with_git_identity(&mut with_id, true, true, Some(&identity));
+        let a4aa::EnvPolicy::Sanitized { set, .. } = &with_id.command.env else {
+            panic!("expected sanitized env");
+        };
+        assert_eq!(
+            set.get("GIT_CONFIG_COUNT"),
+            Some(&a4aa::EnvValue::Literal("6".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_CONFIG_KEY_2"),
+            Some(&a4aa::EnvValue::Literal("commit.gpgsign".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_CONFIG_VALUE_2"),
+            Some(&a4aa::EnvValue::Literal("false".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_CONFIG_KEY_4"),
+            Some(&a4aa::EnvValue::Literal("user.name".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_CONFIG_VALUE_4"),
+            Some(&a4aa::EnvValue::Literal("Alice Example".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_CONFIG_KEY_5"),
+            Some(&a4aa::EnvValue::Literal("user.email".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_CONFIG_VALUE_5"),
+            Some(&a4aa::EnvValue::Literal("alice@example.org".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_AUTHOR_EMAIL"),
+            Some(&a4aa::EnvValue::Literal("alice@example.org".to_string()))
+        );
+        assert_eq!(
+            set.get("GIT_COMMITTER_EMAIL"),
+            Some(&a4aa::EnvValue::Literal("alice@example.org".to_string()))
+        );
+
+        let mut without_id = base_spec;
+        scrub_spec_environment_with_git_identity(&mut without_id, true, true, None);
+        let a4aa::EnvPolicy::Sanitized { set: set_no_id, .. } = &without_id.command.env else {
+            panic!("expected sanitized env");
+        };
+        assert_eq!(
+            set_no_id.get("GIT_CONFIG_COUNT"),
+            Some(&a4aa::EnvValue::Literal("4".to_string()))
+        );
+        assert!(!set_no_id.contains_key("GIT_AUTHOR_EMAIL"));
     }
 }
