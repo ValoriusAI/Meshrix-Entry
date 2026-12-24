@@ -3759,6 +3759,23 @@ fn write_scratch_commit(work: &std::path::Path, branch: &str, origin: &str) {
     run_git(&["commit", "-qm", "work commit"]);
 }
 
+#[test]
+fn extract_verdict_json_parses_last_valid_fence() {
+    assert!(super::runtime::extract_verdict_json("no fence here").is_none());
+    assert_eq!(
+        super::runtime::extract_verdict_json(
+            "notes mentioning ```meshrix-verdict inline\n```meshrix-verdict\n{\"verdict\":\"fail\",\"evidence\":\"first\"}\n```\nfinal\n```meshrix-verdict\n{\"verdict\":\"pass\",\"evidence\":\"all tests green\"}\n```\n"
+        ),
+        Some(json!({"verdict": "pass", "evidence": "all tests green"}))
+    );
+    assert!(
+        super::runtime::extract_verdict_json(
+            "```meshrix-verdict\n{\"verdict\":\"blocked\",\"evidence\":\"x\"}\n```"
+        )
+        .is_none()
+    );
+}
+
 #[tokio::test]
 async fn managed_verification_and_review_publish_optional_candidate_and_run_read_only() {
     for capability in ["agent.task.verify", "agent.task.review"] {
@@ -3804,7 +3821,7 @@ async fn managed_verification_and_review_publish_optional_candidate_and_run_read
         sign_agent_task(&mut task);
         let executor = ProgressAgent(Box::new(|handlers| {
             let plan = handlers.security.sandbox_plan.unwrap();
-            assert_eq!(plan.mode, crate::sandbox::SandboxMode::ReadOnly);
+            assert_eq!(plan.mode, crate::sandbox::SandboxMode::WorkspaceWrite);
             #[cfg(unix)]
             write_scratch_commit(
                 &plan.scratch_work_dir(),

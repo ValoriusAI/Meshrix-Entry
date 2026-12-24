@@ -2198,11 +2198,7 @@ impl Lane {
                 .map_or(assignment.task_id.as_str(), |s| s.task_id.as_str()),
         );
         let sandbox_plan = SandboxPlan {
-            mode: if evaluator {
-                SandboxMode::ReadOnly
-            } else {
-                cap_policy.sandbox_mode
-            },
+            mode: cap_policy.sandbox_mode,
             data_dir: self.data_dir.clone(),
             spool_dir: agent_spool.clone(),
             writable_root: workspace.clone(),
@@ -2643,12 +2639,22 @@ impl Lane {
         };
         drop(streamed_text);
         let final_session_id = result_session_id.or(observed_session_id);
+        let evaluator_verdict = (evaluator && state == ManagedTaskOutcomeState::Succeeded)
+            .then(|| extract_verdict_json(match &output {
+                AgentOutput::Final(text) | AgentOutput::Partial(text) => text,
+            }))
+            .flatten();
         let stdout = self.spool_agent_stdout(&assignment.task_id, output).await;
         let mut outcome_result = json!({
             "stopReason": stop_reason,
             "outputRef": format!("task.{}", b64u_encode(assignment.task_id.as_bytes())),
             "stdout": stdout,
         });
+        if let Some(verdict) = evaluator_verdict {
+            if let Some(obj) = outcome_result.as_object_mut() {
+                obj.insert("verdict".to_string(), verdict);
+            }
+        }
         if native_resume_failed {
             outcome_result["nativeResumeFailed"] = Value::Bool(true);
         }
@@ -3474,11 +3480,59 @@ impl WorkScratch {
     }
 }
 
+pub(super) fn extract_verdict_json(text: &str) -> Option<Value> {
+    let mut best: Option<Value> = None;
+    let mut rest = text;
+    let opener = "```meshrix-verdict";
+    while let Some(start) = rest.find(opener) {
+        let after_opener = &rest[start + opener.len()..];
+        let Some(after_line) = after_opener
+            .strip_prefix("\r\n")
+            .or_else(|| after_opener.strip_prefix('\n'))
+        else {
+            rest = after_opener;
+            continue;
+        };
+        let Some(end) = after_line.find("```") else {
+            break;
+        };
+        let body = after_line[..end].trim();
+        if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(body) {
+            let verdict_ok = map
+                .get("verdict")
+                .and_then(Value::as_str)
+                .is_some_and(|v| matches!(v.trim(), "pass" | "fail"));
+            let evidence_ok = map
+                .get("evidence")
+                .and_then(Value::as_str)
+                .is_some_and(|e| !e.trim().is_empty());
+            if verdict_ok && evidence_ok {
+                let verdict_str = map["verdict"].as_str().unwrap().trim().to_string();
+                let evidence_str = map["evidence"].as_str().unwrap().trim().to_string();
+                let mut normalized = serde_json::Map::new();
+                normalized.insert("verdict".to_string(), Value::String(verdict_str));
+                normalized.insert("evidence".to_string(), Value::String(evidence_str));
+                if let Some(findings) = map.remove("findings") {
+                    if findings.is_array() {
+                        normalized.insert("findings".to_string(), findings);
+                    }
+                }
+                best = Some(Value::Object(normalized));
+            }
+        }
+        rest = &after_line[end + 3..];
+    }
+    best
+}
+
 fn git_task_prompt(target: &Value, task: &str, evaluator: bool) -> String {
     let instructions = if evaluator {
-        "Read-only evaluation. Inspect the exact commitSha in the signed candidate using only permitted read-only access. \
-         Verify the actual commit identity; a branch tip, pull request or evidenceSummary alone is not proof. \
-         Do not edit, check out, commit, push or publish. Report a blocker if you cannot inspect that commit."
+        "Independent evaluation. You may clone or check out the exact signed commitSha into ./repo under this task's scratch \
+         directory using only permitted sandbox access to run the repository's verification tests. Verify the actual commit identity; \
+         a branch tip, pull request or evidenceSummary alone is not proof. Never push, open a PR, publish, access host checkouts \
+         outside this scratch directory, or use host credentials. Report a blocker if you cannot inspect or test that commit. \
+         End your response with a fenced ```meshrix-verdict JSON block: \
+         {\"verdict\":\"pass\"|\"fail\",\"evidence\":\"concrete summary & failing locations\"}."
     } else {
         "Work only in ./repo under this sandbox's current scratch directory. If absent, clone the signed Git resource there \
          using only permitted sandbox access, with the exact url as origin and no redirects, credential helpers or submodules. Use the specified branch from origin if present; \
