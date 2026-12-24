@@ -4782,6 +4782,7 @@ mod recovery_tests {
             branch: "feature/work".into(),
             default_branch: Some("main".into()),
             base_sha: Some("b".repeat(40)),
+            tree_sha: None,
             dirty: false,
         };
         let (cancel, _) = tokio::sync::watch::channel(false);

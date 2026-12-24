@@ -50,6 +50,7 @@ pub struct ScratchRepoState {
     pub branch: String,
     pub default_branch: Option<String>,
     pub base_sha: Option<String>,
+    pub tree_sha: Option<String>,
     pub dirty: bool,
 }
 
@@ -61,6 +62,8 @@ pub struct PublicationOutcome {
     pub base_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sha: Option<String>,
     pub commit_sha: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_sha: Option<String>,
@@ -278,6 +281,8 @@ pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
     }
     let commit_sha = git_trim(&repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
         .filter(|sha| valid_commit_id(sha))?;
+    let tree_sha = git_trim(&repo_dir, &["rev-parse", "--verify", "HEAD^{tree}"])
+        .filter(|sha| valid_commit_id(sha));
     let branch = git_trim(&repo_dir, &["symbolic-ref", "--quiet", "HEAD"])
         .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_owned))
         .unwrap_or_default();
@@ -300,6 +305,7 @@ pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
         branch,
         default_branch,
         base_sha,
+        tree_sha,
         dirty,
     })
 }
@@ -334,6 +340,7 @@ pub(super) fn failed(
         status: "failed".to_owned(),
         base_branch: repo.default_branch.clone(),
         base_sha: repo.base_sha.clone(),
+        tree_sha: repo.tree_sha.clone(),
         commit_sha: repo.commit_sha.clone(),
         published_sha: None,
         branch: repo.branch.clone(),
@@ -349,6 +356,7 @@ fn skipped(repo: &ScratchRepoState, detail: impl Into<String>) -> PublicationOut
         status: "skipped".to_owned(),
         base_branch: repo.default_branch.clone(),
         base_sha: repo.base_sha.clone(),
+        tree_sha: repo.tree_sha.clone(),
         commit_sha: repo.commit_sha.clone(),
         published_sha: None,
         branch: repo.branch.clone(),
@@ -425,6 +433,8 @@ async fn load_publication_credential(reference: String) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 struct PublisherReply {
     status: String,
+    base_sha: Option<String>,
+    tree_sha: Option<String>,
     commit_sha: Option<String>,
     #[serde(default, deserialize_with = "explicit_published_sha")]
     published_sha: Option<String>,
@@ -479,6 +489,14 @@ fn decode_reply(
         .as_deref()
         .is_some_and(|sha| !non_zero_commit(sha))
         || reply
+            .base_sha
+            .as_deref()
+            .is_some_and(|sha| !non_zero_commit(sha))
+        || reply
+            .tree_sha
+            .as_deref()
+            .is_some_and(|sha| !non_zero_commit(sha))
+        || reply
             .published_sha
             .as_deref()
             .is_some_and(|sha| !non_zero_commit(sha))
@@ -508,7 +526,8 @@ fn decode_reply(
             PublicationOutcome {
                 status: reply.status,
                 base_branch: repo.default_branch.clone(),
-                base_sha: repo.base_sha.clone(),
+                base_sha: reply.base_sha.or_else(|| repo.base_sha.clone()),
+                tree_sha: reply.tree_sha.or_else(|| repo.tree_sha.clone()),
                 commit_sha: reply
                     .commit_sha
                     .unwrap_or_else(|| repo.commit_sha.clone()),
@@ -1571,6 +1590,7 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
             branch: "feature/partial".into(),
             default_branch: Some("main".into()),
             base_sha: Some("b".repeat(40)),
+            tree_sha: None,
             dirty: false,
         };
         let sha = &repo.commit_sha;
@@ -1938,6 +1958,52 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
         assert_eq!(
             git_trim(&restored_repo, &["rev-parse", "HEAD"]).as_deref(),
             Some(state.commit_sha.as_str())
+        );
+    }
+
+    #[test]
+    fn decode_reply_propagates_real_base_and_tree_sha() {
+        let base_sha = "1".repeat(40);
+        let commit_sha = "2".repeat(40);
+        let tree_sha = "3".repeat(40);
+        let repo = ScratchRepoState {
+            repo_dir: PathBuf::new(),
+            commit_sha: commit_sha.clone(),
+            branch: "cand/task_1".into(),
+            default_branch: Some("main".into()),
+            base_sha: Some(base_sha.clone()),
+            tree_sha: Some("4".repeat(40)),
+            dirty: false,
+        };
+        let reply = serde_json::json!({
+            "status": "published",
+            "commitSha": commit_sha,
+            "baseSha": base_sha,
+            "treeSha": tree_sha,
+        });
+        let outcome = decode_reply(&repo, true, &serde_json::to_vec(&reply).unwrap(), None, None);
+        assert_eq!(outcome.status, "published");
+        assert_eq!(outcome.commit_sha, commit_sha);
+        assert_eq!(outcome.base_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(outcome.tree_sha.as_deref(), Some(tree_sha.as_str()));
+
+        // Old publisher without treeSha/baseSha falls back to local scratch repo metadata.
+        let legacy = serde_json::json!({"status": "published", "commitSha": commit_sha});
+        let outcome_legacy =
+            decode_reply(&repo, true, &serde_json::to_vec(&legacy).unwrap(), None, None);
+        assert_eq!(outcome_legacy.base_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(outcome_legacy.tree_sha.as_deref(), Some("4".repeat(40).as_str()));
+
+        // Invalid treeSha / baseSha are rejected.
+        let bad = serde_json::json!({
+            "status": "published",
+            "commitSha": commit_sha,
+            "treeSha": "0".repeat(40),
+        });
+        let outcome_bad = decode_reply(&repo, true, &serde_json::to_vec(&bad).unwrap(), None, None);
+        assert_eq!(
+            outcome_bad.error_code.as_deref(),
+            Some("publication_invalid_result")
         );
     }
 }
