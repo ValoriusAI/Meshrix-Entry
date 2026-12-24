@@ -471,13 +471,17 @@ fn decode_reply(
             .flatten()
             .any(|secret| !secret.is_empty() && value.contains(secret))
     };
+    let non_zero_commit = |sha: &str| {
+        valid_commit_id(sha) && sha.bytes().any(|b| b != b'0') && !contains_credential(sha)
+    };
     if reply
         .commit_sha
         .as_deref()
-        .is_some_and(|sha| !sha.eq_ignore_ascii_case(&repo.commit_sha))
-        || reply.published_sha.as_deref().is_some_and(|sha| {
-            !valid_commit_id(sha) || sha != repo.commit_sha || contains_credential(sha)
-        })
+        .is_some_and(|sha| !non_zero_commit(sha))
+        || reply
+            .published_sha
+            .as_deref()
+            .is_some_and(|sha| !non_zero_commit(sha))
     {
         return invalid();
     }
@@ -485,6 +489,7 @@ fn decode_reply(
     match reply.status.as_str() {
         "published" if success => {
             if reply.error_code.is_some()
+                || reply.published_sha.is_some()
                 || reply.pr_number == Some(0)
                 || reply.pr_url.as_deref().is_some_and(|value| {
                     contains_credential(value)
@@ -504,7 +509,9 @@ fn decode_reply(
                 status: reply.status,
                 base_branch: repo.default_branch.clone(),
                 base_sha: repo.base_sha.clone(),
-                commit_sha: repo.commit_sha.clone(),
+                commit_sha: reply
+                    .commit_sha
+                    .unwrap_or_else(|| repo.commit_sha.clone()),
                 published_sha: None,
                 branch: repo.branch.clone(),
                 pr_number: reply.pr_number,
@@ -1632,6 +1639,12 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
         let success = decode(json!({"status":"published", "commitSha":sha}));
         assert_eq!(success.status, "published");
         assert!(success.published_sha.is_none());
+
+        let upstream_signed = "c".repeat(40);
+        let resigned = decode(json!({"status":"published", "commitSha":upstream_signed}));
+        assert_eq!(resigned.status, "published");
+        assert_eq!(resigned.commit_sha, upstream_signed);
+        assert!(resigned.published_sha.is_none());
     }
 
     #[test]
