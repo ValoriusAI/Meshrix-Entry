@@ -11164,7 +11164,7 @@ async fn managed_drain_restart_once_finishes_in_flight_claims_zero_new_and_exits
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            let run_handle = tokio::task::spawn_local(async move { rt.run().await });
+            let run_handle = tokio::task::spawn_local(async move { rt.run_with_outcome().await });
             // Wait until task1 is actively running in-flight.
             tokio::time::timeout(Duration::from_secs(5), started_rx)
                 .await
@@ -11196,13 +11196,17 @@ async fn managed_drain_restart_once_finishes_in_flight_claims_zero_new_and_exits
             );
 
             // Allow task1 to finish; runtime should upload outcome, clear drain.json,
-            // and exit Ok(()) cleanly on its own without stop.store(true).
+            // and return RestartRequested cleanly on its own without stop.store(true).
             release.notify_one();
-            tokio::time::timeout(Duration::from_secs(5), run_handle)
+            let outcome = tokio::time::timeout(Duration::from_secs(5), run_handle)
                 .await
                 .expect("runtime exited cleanly after drain")
                 .unwrap()
                 .unwrap();
+            assert_eq!(
+                outcome,
+                super::runtime::ManagedRunOutcome::RestartRequested
+            );
         })
         .await;
 
@@ -11269,7 +11273,7 @@ async fn managed_drain_pause_and_cancel_resumes_claiming_without_restart() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            let run_handle = tokio::task::spawn_local(async move { rt.run().await });
+            let run_handle = tokio::task::spawn_local(async move { rt.run_with_outcome().await });
             // While Pause drain is active, runtime stays alive and claims 0 tasks.
             tokio::time::sleep(Duration::from_millis(250)).await;
             assert!(!run_handle.is_finished(), "pause mode must stay alive");
@@ -11288,11 +11292,12 @@ async fn managed_drain_pause_and_cancel_resumes_claiming_without_restart() {
             assert_eq!(server.hits("/api/endpoints/worker/complete").len(), 1);
             stop.store(true, Ordering::SeqCst);
             control.reload_config();
-            tokio::time::timeout(Duration::from_secs(5), run_handle)
+            let outcome = tokio::time::timeout(Duration::from_secs(5), run_handle)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
+            assert_eq!(outcome, super::runtime::ManagedRunOutcome::Stopped);
         })
         .await;
 }

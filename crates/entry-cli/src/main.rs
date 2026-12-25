@@ -448,9 +448,40 @@ mod managed_ops {
         DrainMode,
     };
     use meshrix_entry_core::managed::journal;
-    use meshrix_entry_core::managed::runtime::{published_capabilities, ManagedRuntime};
+    use meshrix_entry_core::managed::runtime::{
+        published_capabilities, ManagedRunOutcome, ManagedRuntime,
+    };
     use meshrix_entry_core::managed::service::ManagedService;
     use meshrix_entry_core::managed::transport::ManagedTransport;
+
+    /// Resolve the on-disk executable path from startup `argv[0]` (absolute
+    /// path, relative path against startup `CWD`, or `$PATH` lookup) without
+    /// consulting `/proc/self/exe`, which can point to a deleted inode after an
+    /// in-place binary upgrade.
+    #[cfg(unix)]
+    pub(super) fn resolve_reexec_executable(
+        argv0: Option<&std::ffi::OsStr>,
+        cwd: Option<&Path>,
+        path_env: Option<&std::ffi::OsStr>,
+    ) -> Option<PathBuf> {
+        let raw = argv0.filter(|s| !s.is_empty())?;
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            return Some(path);
+        }
+        if raw.to_string_lossy().contains(std::path::MAIN_SEPARATOR) {
+            return cwd.map(|dir| dir.join(&path));
+        }
+        if let Some(paths) = path_env {
+            for dir in std::env::split_paths(paths) {
+                let candidate = dir.join(&path);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
 
     fn resolve_drain_data_dir(default_data_dir: &Path, config_arg: Option<&Path>) -> PathBuf {
         let Some(path) = config_arg else {
@@ -737,6 +768,20 @@ mod managed_ops {
                 Ok(())
             }
             ManagedCommand::Run => {
+                #[cfg(unix)]
+                let (reexec_executable, reexec_args) = {
+                    let mut args_os = std::env::args_os();
+                    let argv0 = args_os.next();
+                    let rest: Vec<std::ffi::OsString> = args_os.collect();
+                    let cwd = std::env::current_dir().ok();
+                    let path_env = std::env::var_os("PATH");
+                    let resolved = resolve_reexec_executable(
+                        argv0.as_deref(),
+                        cwd.as_deref(),
+                        path_env.as_deref(),
+                    );
+                    (resolved, rest)
+                };
                 let config = load_managed_config(data_dir)?
                     .context("run `managed init --origin <https://...>` first")?;
                 if !config.configured() {
@@ -808,22 +853,45 @@ mod managed_ops {
                     stop: stop_for_peer,
                     drained_rx: handoff_done_rx,
                 });
-                let _peer_guard = meshrix_entry_core::managed::coordination::start_peer_server(
+                let peer_guard = meshrix_entry_core::managed::coordination::start_peer_server(
                     data_dir,
                     meshrix_entry_core::managed::coordination::CoordinationPeerKind::Standalone,
                     peer_handler,
                 )
                 .await
                 .ok();
-                tokio::spawn(async move {
+                let ctrl_c_task = tokio::spawn(async move {
                     let _ = tokio::signal::ctrl_c().await;
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 });
-                let result = runtime.run().await;
+                let result = runtime.run_with_outcome().await;
                 let _ = handoff_done_tx.send(true);
+                ctrl_c_task.abort();
                 #[cfg(unix)]
                 reload.abort();
-                result?;
+                drop(peer_guard);
+                drop(runtime);
+                let outcome = result?;
+                if outcome == ManagedRunOutcome::RestartRequested {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        let exec_path = reexec_executable.context(
+                            "managed drain restart requested, but could not resolve on-disk executable path from argv[0]",
+                        )?;
+                        eprintln!(
+                            "meshrix-entry: graceful drain complete; re-executing {} in place",
+                            exec_path.display()
+                        );
+                        let err = std::process::Command::new(&exec_path)
+                            .args(&reexec_args)
+                            .exec();
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "failed to re-execute {} after graceful drain",
+                            exec_path.display()
+                        )));
+                    }
+                }
                 Ok(())
             }
         }
@@ -1109,6 +1177,57 @@ mod managed_cli_tests {
         assert_eq!(coord.revision, 1);
         assert!(coord.auto_takeover_by_licoup);
         assert!(coord.auto_forward_to_licoup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reexec_executable_resolves_from_argv0_cwd_and_path() {
+        use std::ffi::OsStr;
+        use std::path::{Path, PathBuf};
+
+        // Absolute argv[0] is returned verbatim as the on-disk path.
+        assert_eq!(
+            super::managed_ops::resolve_reexec_executable(
+                Some(OsStr::new("/opt/meshrix/bin/meshrix-entry")),
+                Some(Path::new("/tmp")),
+                None,
+            ),
+            Some(PathBuf::from("/opt/meshrix/bin/meshrix-entry"))
+        );
+
+        // Relative argv[0] with path separator resolves against startup CWD.
+        assert_eq!(
+            super::managed_ops::resolve_reexec_executable(
+                Some(OsStr::new("./target/release/meshrix-entry")),
+                Some(Path::new("/workspace/Meshrix-Client")),
+                None,
+            ),
+            Some(PathBuf::from(
+                "/workspace/Meshrix-Client/./target/release/meshrix-entry"
+            ))
+        );
+
+        // Bare argv[0] resolves through PATH without consulting /proc/self/exe.
+        let dir =
+            std::env::temp_dir().join(format!("meshrix-cli-reexec-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_bin = dir.join("meshrix-entry-fixture");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        let path_env = std::env::join_paths([&dir]).unwrap();
+        assert_eq!(
+            super::managed_ops::resolve_reexec_executable(
+                Some(OsStr::new("meshrix-entry-fixture")),
+                Some(Path::new("/tmp")),
+                Some(path_env.as_os_str()),
+            ),
+            Some(fake_bin)
+        );
+        assert_eq!(
+            super::managed_ops::resolve_reexec_executable(Some(OsStr::new("")), None, None),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

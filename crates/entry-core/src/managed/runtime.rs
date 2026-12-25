@@ -3852,6 +3852,17 @@ pub fn read_task_output(
     })
 }
 
+/// Terminal reason returned by [`ManagedRuntime::run_with_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedRunOutcome {
+    /// Normal shutdown (stop signal, cancellation, revocation, or peer handoff).
+    Stopped,
+    /// Graceful drain completed in `DrainMode::RestartOnce`; the caller should
+    /// drop [`ManagedRuntime`] (releasing its runtime lock) and re-exec the
+    /// on-disk binary in place.
+    RestartRequested,
+}
+
 pub struct ManagedRuntime {
     data_dir: PathBuf,
     config: LiveConfig,
@@ -4029,6 +4040,13 @@ impl ManagedRuntime {
     /// Continuous poll/control lane. `LocalSet` keeps Agent executors
     /// single-threaded; per-assignment lanes never block polling.
     pub async fn run(&self) -> Result<()> {
+        self.run_with_outcome().await.map(|_| ())
+    }
+
+    /// Like [`Self::run`], returning whether the runtime stopped normally or
+    /// finished a `DrainMode::RestartOnce` drain and requests an in-place
+    /// re-exec of the on-disk binary.
+    pub async fn run_with_outcome(&self) -> Result<ManagedRunOutcome> {
         let local = tokio::task::LocalSet::new();
         local.run_until(self.run_inner()).await
     }
@@ -4211,7 +4229,7 @@ impl ManagedRuntime {
         });
     }
 
-    async fn run_inner(&self) -> Result<()> {
+    async fn run_inner(&self) -> Result<ManagedRunOutcome> {
         let mut lane = self.lane(Rc::new(capability_targets(&self.config.current())?));
         let mut stamp = None;
         let revoked = Rc::new(Cell::new(false));
@@ -4221,7 +4239,7 @@ impl ManagedRuntime {
             let capabilities = published_capabilities(&lane.config);
             let workspaces = published_workspaces(&lane.config);
             if self.stop.load(Ordering::SeqCst) {
-                return Ok(());
+                return Ok(ManagedRunOutcome::Stopped);
             }
             match self
                 .transport
@@ -4330,6 +4348,7 @@ impl ManagedRuntime {
         let mut wake_supported = true;
         let mut wake_confirmed = false;
         let mut last_poll_fingerprint = None;
+        let mut run_outcome = ManagedRunOutcome::Stopped;
         let settled = Rc::new(tokio::sync::Notify::new());
         let mut wake = None;
         'poll: loop {
@@ -4454,8 +4473,9 @@ impl ManagedRuntime {
                                 );
                             }
                             tracing::info!(
-                                "managed graceful drain complete (restart_once); exiting cleanly for respawn"
+                                "managed graceful drain complete (restart_once); requesting in-place re-exec"
                             );
+                            run_outcome = ManagedRunOutcome::RestartRequested;
                             break;
                         }
                         // Pause mode: remain parked at 0 in-flight without
@@ -4954,7 +4974,7 @@ impl ManagedRuntime {
         // pending — recovered on the next run, never discarded.
         uploader_task.abort();
         let _ = uploader_task.await;
-        Ok(())
+        Ok(run_outcome)
     }
 
     /// Independent settlement lane for a cancel control on a non-live
