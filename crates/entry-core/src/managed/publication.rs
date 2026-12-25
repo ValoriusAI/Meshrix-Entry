@@ -1028,6 +1028,228 @@ pub fn harvest_dirty_scratch_repo(
     (!refreshed.dirty).then_some(refreshed)
 }
 
+fn is_candidate_realign_branch(branch: &str) -> bool {
+    (branch.starts_with("cand/plan_") || branch.starts_with("cand/task_"))
+        && valid_git_branch_name(branch)
+        && !is_protected_branch(branch)
+}
+
+fn origin_matches_header(repo_dir: &Path, header: &DispatchRepoHeader) -> bool {
+    let expected = Some(header.repo_url.as_str());
+    git_trim(repo_dir, &["remote", "get-url", "--all", "origin"]).as_deref() == expected
+        && git_trim(repo_dir, &["remote", "get-url", "--push", "--all", "origin"]).as_deref()
+            == expected
+}
+
+/// Auto-realign a disposable scratch repository onto the expected managed
+/// candidate branch (`cand/plan_*` or `cand/task_*`) when an Agent switched
+/// local branches (e.g. `main` or `fix/...`) or detached `HEAD` while coding:
+///
+/// - Case (a): `target_base` is an ancestor of `HEAD` → re-point
+///   `<target_branch>` to `HEAD` (`git checkout -q -B <target_branch>`),
+///   preserving uncommitted edits if any.
+/// - Case (b): `HEAD` diverged from `target_base` (e.g. Agent branched from
+///   `main` while `cand/plan_*` already carried prior plan commits) and tree is
+///   clean → detach and run a non-interactive
+///   `git rebase --onto <target_base> <merge_base> HEAD`, then point
+///   `<target_branch>` to the rebased `HEAD`. On any conflict, runs
+///   `git rebase --abort` and restores the original `HEAD` untouched so
+///   `publication_target_mismatch` reports accurately.
+pub fn realign_scratch_branch(
+    work_dir: &Path,
+    header: &DispatchRepoHeader,
+) -> Option<ScratchRepoState> {
+    let state = inspect_scratch_repo(work_dir)?;
+    let target_branch = &header.plan_branch;
+    if !is_candidate_realign_branch(target_branch) || state.branch == *target_branch {
+        return Some(state);
+    }
+
+    let repo_dir = &state.repo_dir;
+    if !standalone_scratch_repo(repo_dir) || !origin_matches_header(repo_dir, header) {
+        return Some(state);
+    }
+
+    let target_base = if let Some(base) = header.base_commit.as_deref() {
+        if !valid_commit_id(base)
+            || git_trim(repo_dir, &["cat-file", "-t", base]).as_deref() != Some("commit")
+        {
+            return Some(state);
+        }
+        base.to_owned()
+    } else if let Some(remote_tip) = git_trim(
+        repo_dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/origin/{target_branch}^{{commit}}"),
+        ],
+    )
+    .filter(|sha| valid_commit_id(sha))
+    {
+        remote_tip
+    } else if let Some(base) = state.base_sha.as_deref() {
+        base.to_owned()
+    } else if let Some(def) = state.default_branch.as_deref() {
+        git_trim(
+            repo_dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/origin/{def}^{{commit}}"),
+            ],
+        )
+        .filter(|sha| valid_commit_id(sha))?
+    } else {
+        return Some(state);
+    };
+
+    // Case (a): target_base is an ancestor of HEAD (and either HEAD advanced or
+    // the tree has dirty edits ready to harvest onto target_branch).
+    let base_is_ancestor = git_trim(
+        repo_dir,
+        &["merge-base", "--is-ancestor", &target_base, "HEAD"],
+    )
+    .is_some();
+    if base_is_ancestor {
+        if state.commit_sha == target_base && !state.dirty {
+            return Some(state);
+        }
+        let ok = local_git()
+            .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["checkout", "-q", "-B", target_branch])
+            .status()
+            .ok()?
+            .success();
+        if !ok {
+            return Some(state);
+        }
+        return inspect_scratch_repo(work_dir);
+    }
+
+    // Case (b): HEAD diverged from target_base (e.g. Agent checked out `main`
+    // while `cand/plan_*` already had prior plan commits). Only rebase a clean
+    // working tree with real new commits above `merge_base`.
+    if state.dirty {
+        return Some(state);
+    }
+    let merge_base = git_trim(repo_dir, &["merge-base", &target_base, "HEAD"])
+        .filter(|sha| valid_commit_id(sha))?;
+    if merge_base == state.commit_sha {
+        // Agent is strictly behind target_base with zero new commits.
+        return Some(state);
+    }
+
+    let orig_branch = state.branch.clone();
+    let orig_head = state.commit_sha.clone();
+
+    let restore_original = |repo_dir: &Path| {
+        if !orig_branch.is_empty() {
+            let _ = local_git()
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["checkout", "-q", &orig_branch])
+                .status();
+        } else {
+            let _ = local_git()
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["checkout", "-q", "--detach", &orig_head])
+                .status();
+        }
+    };
+
+    // Detach before rebasing so we never rewrite local `main` or other refs.
+    if !local_git()
+        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["checkout", "-q", "--detach", &orig_head])
+        .status()
+        .ok()?
+        .success()
+    {
+        return Some(state);
+    }
+
+    let (committer_name, committer_email) = harvest_author_identity();
+    let rebase_ok = local_git()
+        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_COMMITTER_NAME", &committer_name)
+        .env("GIT_COMMITTER_EMAIL", &committer_email)
+        .arg("-C")
+        .arg(repo_dir)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "rerere.enabled=false",
+            "rebase",
+            "-q",
+            "--onto",
+            &target_base,
+            &merge_base,
+            "HEAD",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .is_some_and(|s| s.success());
+
+    if !rebase_ok {
+        let _ = local_git()
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["rebase", "--abort"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        restore_original(repo_dir);
+        return inspect_scratch_repo(work_dir);
+    }
+
+    let rebased_head = match git_trim(repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .filter(|sha| valid_commit_id(sha))
+    {
+        Some(sha)
+            if sha != target_base
+                && git_trim(
+                    repo_dir,
+                    &["merge-base", "--is-ancestor", &target_base, &sha],
+                )
+                .is_some() =>
+        {
+            sha
+        }
+        _ => {
+            restore_original(repo_dir);
+            return inspect_scratch_repo(work_dir);
+        }
+    };
+
+    if !local_git()
+        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["checkout", "-q", "-B", target_branch, &rebased_head])
+        .status()
+        .ok()?
+        .success()
+    {
+        restore_original(repo_dir);
+        return inspect_scratch_repo(work_dir);
+    }
+
+    inspect_scratch_repo(work_dir)
+}
+
 pub(super) fn matches_resource(repo: &ScratchRepoState, header: &DispatchRepoHeader) -> bool {
     let origin = Some(header.repo_url.as_str());
     repo.branch == header.plan_branch
@@ -3651,6 +3873,120 @@ exec sleep 60
                 let alive = unsafe { libc::kill(pid, 0) } == 0;
                 assert!(!alive, "wedged publisher grandchild pid {pid} leaked alive");
             }
+        }
+    }
+
+    #[test]
+    fn realign_scratch_branch_repoints_ancestor_branch_and_detached_head() {
+        let mut input = json!({"workContext": work_context()});
+        input["workContext"]["resource"]["branch"] = json!("cand/plan_realign_a");
+        let (tmp, repo) = make_scratch_repo("main", false);
+        let base_sha = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
+        input["workContext"]["resource"]["baseCommit"] = json!(base_sha);
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+        run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+
+        // Case (a1): Agent stayed on `main` and committed new work above `base_sha`.
+        fs::write(repo.join("feature.rs"), "pub fn f() {}\n").unwrap();
+        run_git(&repo, &["add", "feature.rs"]);
+        run_git(&repo, &["commit", "-qm", "feat: committed on main"]);
+        let work_sha = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let realigned = realign_scratch_branch(tmp.path(), &header).unwrap();
+        assert_eq!(realigned.branch, "cand/plan_realign_a");
+        assert_eq!(realigned.commit_sha, work_sha);
+        assert!(matches_resource(&realigned, &header));
+
+        // Case (a2): Agent detached HEAD and committed another change.
+        run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+        fs::write(repo.join("detached.rs"), "pub fn d() {}\n").unwrap();
+        run_git(&repo, &["add", "detached.rs"]);
+        run_git(&repo, &["commit", "-qm", "feat: detached commit"]);
+        let detached_sha = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let realigned2 = realign_scratch_branch(tmp.path(), &header).unwrap();
+        assert_eq!(realigned2.branch, "cand/plan_realign_a");
+        assert_eq!(realigned2.commit_sha, detached_sha);
+        assert!(matches_resource(&realigned2, &header));
+    }
+
+    #[test]
+    fn realign_scratch_branch_rebases_cleanly_onto_prior_plan_commits_and_aborts_on_conflict() {
+        // 1. Clean rebase onto prior plan commits on `cand/plan_realign_b`.
+        {
+            let mut input = json!({"workContext": work_context()});
+            input["workContext"]["resource"]["branch"] = json!("cand/plan_realign_b");
+            let (tmp, repo) = make_scratch_repo("main", false);
+            let main_base = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+            // Prior plan milestone commit on `cand/plan_realign_b` (touches `m1.rs`).
+            run_git(&repo, &["checkout", "-qb", "cand/plan_realign_b"]);
+            fs::write(repo.join("m1.rs"), "pub fn m1() {}\n").unwrap();
+            run_git(&repo, &["add", "m1.rs"]);
+            run_git(&repo, &["commit", "-qm", "feat: m1"]);
+            let plan_base = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
+            run_git(
+                &repo,
+                &["update-ref", "refs/remotes/origin/cand/plan_realign_b", &plan_base],
+            );
+
+            input["workContext"]["resource"]["baseCommit"] = json!(plan_base);
+            let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+            run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+
+            // Agent mistakenly checked out `main` and committed non-conflicting `m2.rs`.
+            run_git(&repo, &["checkout", "-q", "main"]);
+            assert_eq!(git_trim(&repo, &["rev-parse", "HEAD"]).unwrap(), main_base);
+            fs::write(repo.join("m2.rs"), "pub fn m2() {}\n").unwrap();
+            run_git(&repo, &["add", "m2.rs"]);
+            run_git(&repo, &["commit", "-qm", "feat: m2 on main"]);
+
+            let rebased = realign_scratch_branch(tmp.path(), &header).unwrap();
+            assert_eq!(rebased.branch, "cand/plan_realign_b");
+            assert!(!rebased.dirty);
+            assert!(matches_resource(&rebased, &header));
+            assert!(repo.join("m1.rs").is_file());
+            assert!(repo.join("m2.rs").is_file());
+            assert_eq!(
+                git_trim(&repo, &["rev-parse", "HEAD~1"]).as_deref(),
+                Some(plan_base.as_str())
+            );
+        }
+
+        // 2. Conflicting rebase aborts cleanly and preserves original HEAD so
+        //    `matches_resource` reports `publication_target_mismatch`.
+        {
+            let mut input = json!({"workContext": work_context()});
+            input["workContext"]["resource"]["branch"] = json!("cand/plan_conflict");
+            let (tmp, repo) = make_scratch_repo("main", false);
+
+            // Prior plan commit edits README.md.
+            run_git(&repo, &["checkout", "-qb", "cand/plan_conflict"]);
+            fs::write(repo.join("README.md"), "plan version\n").unwrap();
+            run_git(&repo, &["commit", "-qam", "plan edit"]);
+            let plan_base = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
+            run_git(
+                &repo,
+                &["update-ref", "refs/remotes/origin/cand/plan_conflict", &plan_base],
+            );
+
+            input["workContext"]["resource"]["baseCommit"] = json!(plan_base);
+            let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+            run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+
+            // Agent edits the exact same line on `main` -> guaranteed conflict.
+            run_git(&repo, &["checkout", "-q", "main"]);
+            fs::write(repo.join("README.md"), "conflicting main edit\n").unwrap();
+            run_git(&repo, &["commit", "-qam", "conflicting edit"]);
+            let main_commit = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+            let after = realign_scratch_branch(tmp.path(), &header).unwrap();
+            assert_eq!(after.branch, "main");
+            assert_eq!(after.commit_sha, main_commit);
+            assert!(!after.dirty);
+            assert!(!repo.join(".git/rebase-merge").exists());
+            assert!(!repo.join(".git/rebase-apply").exists());
+            assert!(!matches_resource(&after, &header));
         }
     }
 }

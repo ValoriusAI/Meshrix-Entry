@@ -2770,34 +2770,68 @@ impl Lane {
                 .blocking(move || Ok(super::publication::inspect_scratch_repo(&inspect_dir)))
                 .await
             {
-                if pub_eligible && stop_reason == "end_turn" && !local_cancel && repo_state.dirty {
-                    let harvest_dir = work_dir.clone();
-                    let harvest_hdr = dispatch_header.cloned();
-                    if let Ok(Some(harvested)) = self
-                        .blocking(move || {
-                            Ok(super::publication::harvest_dirty_scratch_repo(
-                                &harvest_dir,
-                                harvest_hdr.as_ref(),
-                            ))
-                        })
-                        .await
-                    {
-                        repo_state = harvested;
+                if pub_eligible && stop_reason == "end_turn" && !local_cancel {
+                    if let Some(realign_hdr) = dispatch_header.cloned() {
+                        let realign_dir = work_dir.clone();
+                        if let Ok(Some(realigned)) = self
+                            .blocking(move || {
+                                Ok(super::publication::realign_scratch_branch(
+                                    &realign_dir,
+                                    &realign_hdr,
+                                ))
+                            })
+                            .await
+                        {
+                            repo_state = realigned;
+                        }
                     }
-                }
-                if pub_eligible && stop_reason == "end_turn" && !local_cancel && !repo_state.dirty {
-                    let sanitize_dir = work_dir.clone();
-                    let sanitize_hdr = dispatch_header.cloned();
-                    if let Ok(Some(sanitized)) = self
-                        .blocking(move || {
-                            Ok(super::publication::sanitize_unpushed_commits(
-                                &sanitize_dir,
-                                sanitize_hdr.as_ref(),
-                            ))
-                        })
-                        .await
-                    {
-                        repo_state = sanitized;
+                    if repo_state.dirty {
+                        let harvest_dir = work_dir.clone();
+                        let harvest_hdr = dispatch_header.cloned();
+                        if let Ok(Some(harvested)) = self
+                            .blocking(move || {
+                                Ok(super::publication::harvest_dirty_scratch_repo(
+                                    &harvest_dir,
+                                    harvest_hdr.as_ref(),
+                                ))
+                            })
+                            .await
+                        {
+                            repo_state = harvested;
+                        }
+                    }
+                    if !repo_state.dirty {
+                        if let Some(realign_hdr) = dispatch_header.cloned() {
+                            if repo_state.branch != realign_hdr.plan_branch {
+                                let realign_dir = work_dir.clone();
+                                if let Ok(Some(realigned)) = self
+                                    .blocking(move || {
+                                        Ok(super::publication::realign_scratch_branch(
+                                            &realign_dir,
+                                            &realign_hdr,
+                                        ))
+                                    })
+                                    .await
+                                {
+                                    repo_state = realigned;
+                                }
+                            }
+                        }
+                    }
+                    if !repo_state.dirty {
+                        let sanitize_dir = work_dir.clone();
+                        let sanitize_hdr = dispatch_header.cloned();
+                        if let Ok(Some(sanitized)) = self
+                            .blocking(move || {
+                                Ok(super::publication::sanitize_unpushed_commits(
+                                    &sanitize_dir,
+                                    sanitize_hdr.as_ref(),
+                                ))
+                            })
+                            .await
+                        {
+                            repo_state = sanitized;
+                        }
                     }
                 }
                 if let Some(obj) = outcome_result.as_object_mut() {
