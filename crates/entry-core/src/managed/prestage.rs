@@ -45,6 +45,10 @@ pub struct BuildCacheSlotLease {
     slot_index: usize,
     slot_dir: PathBuf,
     cargo_target_dir: PathBuf,
+    cargo_home_dir: PathBuf,
+    npm_cache_dir: PathBuf,
+    go_cache_dir: PathBuf,
+    go_mod_cache_dir: PathBuf,
 }
 
 impl BuildCacheSlotLease {
@@ -58,6 +62,22 @@ impl BuildCacheSlotLease {
 
     pub fn cargo_target_dir(&self) -> &Path {
         &self.cargo_target_dir
+    }
+
+    pub fn cargo_home_dir(&self) -> &Path {
+        &self.cargo_home_dir
+    }
+
+    pub fn npm_cache_dir(&self) -> &Path {
+        &self.npm_cache_dir
+    }
+
+    pub fn go_cache_dir(&self) -> &Path {
+        &self.go_cache_dir
+    }
+
+    pub fn go_mod_cache_dir(&self) -> &Path {
+        &self.go_mod_cache_dir
     }
 }
 
@@ -83,13 +103,29 @@ pub fn acquire_build_cache_slot(
         if let Some(lock) = KernelFileLock::try_acquire(&slots_root, &lock_name)? {
             let slot_dir = slots_root.join(format!("slot-{idx}"));
             let cargo_target_dir = slot_dir.join("cargo-target");
-            crate::private_fs::ensure_owned_dir(data_dir, &slot_dir)?;
-            crate::private_fs::ensure_owned_dir(data_dir, &cargo_target_dir)?;
+            let cargo_home_dir = slot_dir.join("cargo-home");
+            let npm_cache_dir = slot_dir.join("npm-cache");
+            let go_cache_dir = slot_dir.join("go-build");
+            let go_mod_cache_dir = slot_dir.join("go-mod");
+            for dir in [
+                &slot_dir,
+                &cargo_target_dir,
+                &cargo_home_dir,
+                &npm_cache_dir,
+                &go_cache_dir,
+                &go_mod_cache_dir,
+            ] {
+                crate::private_fs::ensure_owned_dir(data_dir, dir)?;
+            }
             return Ok(Some(BuildCacheSlotLease {
                 _lock: lock,
                 slot_index: idx,
                 slot_dir,
                 cargo_target_dir,
+                cargo_home_dir,
+                npm_cache_dir,
+                go_cache_dir,
+                go_mod_cache_dir,
             }));
         }
     }

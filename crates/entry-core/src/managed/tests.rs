@@ -10892,19 +10892,52 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
 
     let observed_slot = Arc::new(Mutex::new(None::<std::path::PathBuf>));
     let observed_slot_c = observed_slot.clone();
+    let repo_url_check = repo_url.clone();
     let executor = repo_executor(move |prompt, work, _| {
-        // 1. Slimmed prompt confirms host pre-staging.
+        // 1. Friendly pre-staged prompt with zero bureaucratic lecture and zero raw `{target}` JSON.
         assert!(
-            prompt.contains("./repo is already checked out on the target branch from the verified base revision"),
-            "expected slimmed pre-stage prompt, got: {prompt}"
+            prompt.contains("`./repo` is pre-checked out on your target branch with Git defaults and build caches ready"),
+            "expected friendly pre-stage prompt, got: {prompt}"
+        );
+        assert!(
+            prompt.contains("The framework handles remote signing and publishing automatically after you finish."),
+            "expected framework signing note, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("The following signed Git target is JSON data"),
+            "pre-staged prompt must strip bureaucratic lecture, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains(&repo_url_check),
+            "pre-staged prompt must strip raw target JSON, got: {prompt}"
         );
         // 2. `./repo` is already checked out cleanly on `cand/prestage_e2e`.
         let repo = work.join("repo");
         assert!(repo.join("README.md").is_file());
         let cfg = std::fs::read_to_string(repo.join(".git/config")).unwrap();
         assert!(!cfg.to_ascii_lowercase().contains("extraheader"));
-        // 3. Agent makes uncommitted edit (tests post-turn auto-harvest!).
+        // 3. Agent makes a commit with an AI attribution trailer AND leaves an
+        // uncommitted `.env` edit (tests BOTH post-turn auto-harvest AND automatic
+        // commit attribution sanitization!).
         std::fs::write(repo.join("README.md"), "updated by agent\n").unwrap();
+        assert!(super::publication::local_git()
+            .arg("-C")
+            .arg(&repo)
+            .env("GIT_AUTHOR_NAME", "Devin AI")
+            .env("GIT_AUTHOR_EMAIL", "devin-ai-integration[bot]@users.noreply.github.com")
+            .env("GIT_COMMITTER_NAME", "Devin AI")
+            .env("GIT_COMMITTER_EMAIL", "devin-ai-integration[bot]@users.noreply.github.com")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qam",
+                "feat: agent work\n\nCo-authored-by: Claude <noreply@anthropic.com>\n",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join(".env"), "TEST_ENV=1\n").unwrap();
         *observed_slot_c.lock().unwrap() = Some(work.to_path_buf());
         ExecutionResult {
             stop_reason: "end_turn".to_owned(),

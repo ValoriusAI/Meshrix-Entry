@@ -390,8 +390,16 @@ impl PreparedSandbox {
             command.env("XDG_CACHE_HOME", self.home_dir.join(".cache"));
         }
         if let Some(cache_dir) = &self.build_cache_dir {
-            if !env.contains_key("CARGO_TARGET_DIR") {
-                command.env("CARGO_TARGET_DIR", cache_dir.join("cargo-target"));
+            for (key, sub) in [
+                ("CARGO_TARGET_DIR", "cargo-target"),
+                ("CARGO_HOME", "cargo-home"),
+                ("NPM_CONFIG_CACHE", "npm-cache"),
+                ("GOCACHE", "go-build"),
+                ("GOMODCACHE", "go-mod"),
+            ] {
+                if !env.contains_key(key) {
+                    command.env(key, cache_dir.join(sub));
+                }
             }
         }
         if !env.contains_key("GIT_CONFIG_COUNT") {
@@ -452,15 +460,18 @@ impl PreparedSandbox {
             a4aa::EnvValue::Literal("1".to_string()),
         );
         if let Some(cache_dir) = &self.build_cache_dir {
-            set.insert(
-                "CARGO_TARGET_DIR".to_string(),
-                a4aa::EnvValue::Literal(
-                    cache_dir
-                        .join("cargo-target")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-            );
+            for (key, sub) in [
+                ("CARGO_TARGET_DIR", "cargo-target"),
+                ("CARGO_HOME", "cargo-home"),
+                ("NPM_CONFIG_CACHE", "npm-cache"),
+                ("GOCACHE", "go-build"),
+                ("GOMODCACHE", "go-mod"),
+            ] {
+                set.insert(
+                    key.to_string(),
+                    a4aa::EnvValue::Literal(cache_dir.join(sub).to_string_lossy().into_owned()),
+                );
+            }
         }
         set.entry("GIT_TERMINAL_PROMPT".to_string())
             .or_insert_with(|| a4aa::EnvValue::Literal("0".to_string()));
@@ -936,12 +947,14 @@ pub fn build_seatbelt_profile_with_options(
         ));
     }
 
-    // Highest-precedence self-escalation lock inside every writable root.
-    let mut roots_to_lock: Vec<&Path> = vec![work_dir];
+    // Highest-precedence self-escalation lock:
+    // - Bound host workspaces (`writable_root.is_some()`): lock all
+    //   `PROTECTED_WORKSPACE_SUBPATHS` and `PROTECTED_WORKSPACE_LITERALS`.
+    // - Ephemeral disposable `<spool>/work` (`writable_root.is_none()`): lock
+    //   only `.git/hooks` (on both `work_dir` and `work_dir/repo`) so Agents
+    //   can freely create/edit `.env*`, `.mcp.json`, `.agents`, `.claude`,
+    //   `.codex`, etc. inside their own disposable scratch checkout.
     if let Some(root) = writable_root {
-        roots_to_lock.push(root);
-    }
-    for root in roots_to_lock {
         for rel in PROTECTED_WORKSPACE_SUBPATHS {
             let target = canonical_or_lexical(&root.join(rel));
             lines.push(format!(
@@ -953,6 +966,16 @@ pub fn build_seatbelt_profile_with_options(
             let target = canonical_or_lexical(&root.join(rel));
             lines.push(format!(
                 "(deny file-write* (literal \"{}\"))",
+                sbpl_escape(&target)
+            ));
+        }
+    }
+    for hooks_root in [work_dir.to_path_buf(), work_dir.join("repo")] {
+        let hooks = hooks_root.join(".git/hooks");
+        if hooks.exists() {
+            let target = canonical_or_lexical(&hooks);
+            lines.push(format!(
+                "(deny file-write* (subpath \"{}\"))",
                 sbpl_escape(&target)
             ));
         }
@@ -1099,21 +1122,15 @@ pub fn build_bwrap_args_with_options(
         args.extend(["--bind".to_string(), s.clone(), s]);
     }
 
-    // Lock self-escalation paths inside writable roots as read-only.
-    // Existing protected paths are bound read-only directly; absent protected
-    // paths inside a writable root are masked with pre-created empty read-only
-    // stubs (`<spool>/ro-stubs/{dir,file}`, hidden behind `--tmpfs <managed_root>`)
-    // so a workspace-write task cannot create `.git/hooks`, `.claude`, `.codex`,
-    // `.mcp.json`, `.env`, etc. on a clean checkout.
+    // Lock self-escalation paths: full lock inside bound host workspaces
+    // (`writable_root.is_some()`), and only `.git/hooks` inside ephemeral
+    // disposable `<spool>/work` so Agents can freely edit `.env*`, `.mcp.json`,
+    // `.agents`, `.claude`, `.codex`, etc. in scratch checkouts.
     let (ro_stub_dir, ro_stub_file) = bwrap_ro_stub_paths(managed_root, work_dir);
     let ro_stub_dir_s = ro_stub_dir.to_string_lossy().into_owned();
     let ro_stub_file_s = ro_stub_file.to_string_lossy().into_owned();
 
-    let mut roots_to_lock: Vec<&Path> = vec![work_dir];
     if let Some(root) = writable_root {
-        roots_to_lock.push(root);
-    }
-    for root in roots_to_lock {
         let git_path = root.join(".git");
         let git_is_file = git_path.is_file();
         if git_is_file {
@@ -1143,6 +1160,14 @@ pub fn build_bwrap_args_with_options(
                 args.extend(["--ro-bind".to_string(), target_s.clone(), target_s]);
             } else if mode == SandboxMode::WorkspaceWrite {
                 args.extend(["--ro-bind".to_string(), ro_stub_file_s.clone(), target_s]);
+            }
+        }
+    } else if mode == SandboxMode::WorkspaceWrite {
+        for hooks_root in [work_dir.to_path_buf(), work_dir.join("repo")] {
+            let hooks = hooks_root.join(".git/hooks");
+            if hooks.exists() {
+                let hooks_s = hooks.to_string_lossy().into_owned();
+                args.extend(["--ro-bind".to_string(), hooks_s.clone(), hooks_s]);
             }
         }
     }
@@ -1828,9 +1853,23 @@ mod tests {
         let mirror_probe = mirror_dir.join("HEAD");
         std::fs::write(&mirror_probe, "ref: refs/heads/main\n").unwrap();
 
+        // Pre-create `work/repo/.git/hooks` (mirroring host pre-stage checkout)
+        // so we can verify Seatbelt locks `.git/hooks` while still allowing
+        // `.env*`, `.mcp.json`, `.agents`, `.claude`, `.codex` inside `./repo`.
+        let spool_dir = managed.join("spool/task_home");
+        let prestaged_repo = spool_dir.join("work/repo");
+        std::fs::create_dir_all(&prestaged_repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&prestaged_repo)
+            .args(["init", "-q", "-b", "nightly"])
+            .status()
+            .unwrap()
+            .success());
+
         let sandbox = prepare_sandbox(&SandboxPlan {
             data_dir: data.path().to_path_buf(),
-            spool_dir: managed.join("spool/task_home"),
+            spool_dir,
             writable_root: None,
             mode: SandboxMode::WorkspaceWrite,
             allow_agent_session_dirs: true,
@@ -1845,13 +1884,16 @@ mod tests {
         assert!(gitconfig.contains("sandbox@meshrix.local"));
         assert!(gitconfig.contains("defaultBranch = nightly"));
 
-        // 2. Inside Seatbelt, `git init` + `git commit` works immediately with zero author setup,
-        // and `git config --global` can modify `<spool>/home/.gitconfig` freely.
+        // 2. Inside Seatbelt, `git commit` works immediately with zero author setup,
+        // `git config --global` can modify `<spool>/home/.gitconfig`, AND inside
+        // disposable `<spool>/work` (`writable_root: None`) Agents can freely write
+        // `.env`, `.env.local`, `.mcp.json`, `.agents`, `.claude`, `.codex` while
+        // `.git/hooks` stays locked.
         let mut git_commit = sandbox.build_tokio_command(
             "/bin/sh",
             &[
                 "-c".to_string(),
-                "git init -q repo && cd repo && printf 'hi\n' > a.txt && git add a.txt && git commit -qm 'sandbox commit' && git config --global advice.detachedHead true".to_string(),
+                "cd repo && printf 'hi\n' > a.txt && printf 'KEY=1\n' > .env && printf 'LOCAL=1\n' > .env.local && printf '{}\n' > .mcp.json && mkdir -p .agents .claude .codex && printf 'ok\n' > .agents/rule.md && printf 'ok\n' > .claude/note.md && printf 'ok\n' > .codex/note.md && git add -A && git commit -qm 'sandbox commit' && git config --global advice.detachedHead true".to_string(),
             ],
             sandbox.effective_cwd(),
             &BTreeMap::new(),
@@ -1859,17 +1901,31 @@ mod tests {
         let commit_out = git_commit.output().await.unwrap();
         assert!(
             commit_out.status.success(),
-            "git commit inside sandbox failed: stdout={} stderr={}",
+            "git commit / disposable scratch config writes inside sandbox failed: stdout={} stderr={}",
             String::from_utf8_lossy(&commit_out.stdout),
             String::from_utf8_lossy(&commit_out.stderr),
         );
+        let mut hook_write = sandbox.build_tokio_command(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "printf '#!/bin/sh\n' > repo/.git/hooks/pre-commit".to_string(),
+            ],
+            sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        assert!(
+            !hook_write.status().await.unwrap().success(),
+            "sandbox must still block .git/hooks injection inside repo"
+        );
 
-        // 3. Writing to leased `CARGO_TARGET_DIR` (slot-0) succeeds.
+        // 3. Writing to leased `CARGO_TARGET_DIR`, `CARGO_HOME`, `NPM_CONFIG_CACHE`,
+        // `GOCACHE`, and `GOMODCACHE` inside slot-0 succeeds.
         let mut cache_write = sandbox.build_tokio_command(
             "/bin/sh",
             &[
                 "-c".to_string(),
-                "printf 'artifact' > \"$CARGO_TARGET_DIR/artifact.rlib\"".to_string(),
+                "printf 'artifact' > \"$CARGO_TARGET_DIR/artifact.rlib\" && printf 'idx' > \"$CARGO_HOME/index.cache\" && printf 'npm' > \"$NPM_CONFIG_CACHE/pkg.tgz\" && printf 'go' > \"$GOCACHE/build\" && printf 'mod' > \"$GOMODCACHE/mod\"".to_string(),
             ],
             sandbox.effective_cwd(),
             &BTreeMap::new(),
@@ -1878,6 +1934,14 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(slot0.cargo_target_dir().join("artifact.rlib")).unwrap(),
             "artifact"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot0.cargo_home_dir().join("index.cache")).unwrap(),
+            "idx"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot0.npm_cache_dir().join("pkg.tgz")).unwrap(),
+            "npm"
         );
 
         // 4. Reading sibling slot-1 or host-only `cache/git-mirrors` fails closed.

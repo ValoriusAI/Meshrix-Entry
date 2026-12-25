@@ -434,7 +434,7 @@ fn validate_v2_dispatch_payload_claims(
         .unwrap_or(0);
     if now_ms > parsed.expires_at {
         return Err(entry_error(
-            "managed_signature_invalid",
+            "managed_signature_expired",
             "Signed v2 dispatch has expired (expiresAt).",
         ));
     }
@@ -661,7 +661,7 @@ fn validate_legacy_payload_claims(
     if let Some(expires_at) = obj.get("expiresAtMs").and_then(Value::as_u64) {
         if now_ms > expires_at {
             return Err(entry_error(
-                "managed_signature_invalid",
+                "managed_signature_expired",
                 "Task signature has expired (expiresAtMs).",
             ));
         }
@@ -1227,5 +1227,105 @@ mod tests {
                 .code,
             "managed_signature_required"
         );
+    }
+
+    #[test]
+    fn expired_cryptographically_valid_signatures_emit_managed_signature_expired() {
+        let signer = generate_mldsa87_keypair();
+        let trusted = TrustedSigningKey {
+            key_id: "k_exp_1".to_string(),
+            alg: SIGNATURE_ALG_ML_DSA_87.to_string(),
+            public_key: signer.public_key_b64(),
+            label: None,
+        };
+        let security = ManagedSecuritySettings {
+            require_signature: true,
+            trusted_keys: vec![trusted],
+            ..Default::default()
+        };
+
+        // 1. Legacy ML-DSA-87 payload with expiresAtMs in the past.
+        let mut legacy_task = sample_assignment("custom.cmd");
+        let legacy_payload = json!({
+            "taskId": legacy_task.task_id,
+            "organizationId": legacy_task.organization_id,
+            "endpointId": legacy_task.endpoint_id,
+            "capabilityId": legacy_task.capability_id,
+            "capabilityRevision": legacy_task.capability_revision,
+            "workspaceId": legacy_task.workspace_id,
+            "input": legacy_task.input,
+            "expiresAtMs": 1_000_000u64,
+        });
+        let legacy_sig = b64_std_encode(&signer.sign(&canonical_json_bytes(&legacy_payload)));
+        legacy_task.signature = Some(ManagedSignature {
+            algorithm: SIGNATURE_ALG_ML_DSA_87.to_string(),
+            key_id: "k_exp_1".to_string(),
+            payload: legacy_payload,
+            signature: legacy_sig,
+        });
+        let err = verify_assignment_signature(
+            &legacy_task,
+            &PolicyCacheState::Missing,
+            &security,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "managed_signature_expired");
+
+        // Tampered expired signature must still return managed_signature_invalid.
+        let mut tampered_legacy = legacy_task.clone();
+        tampered_legacy.signature.as_mut().unwrap().signature =
+            b64_std_encode(&vec![0x42u8; ML_DSA_87_SIGNATURE_BYTES]);
+        let tampered_err = verify_assignment_signature(
+            &tampered_legacy,
+            &PolicyCacheState::Missing,
+            &security,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(tampered_err.code, "managed_signature_invalid");
+
+        // 2. Signed v2 dispatch envelope with expiresAt in the past.
+        let mut v2_task = sample_assignment("agent.task.dispatch");
+        v2_task.input = json!({"prompt": "run check"});
+        let v2_payload = json!({
+            "v": 2,
+            "cryptoSuite": crate::envelope::PQ_CRYPTO_SUITE_MLDSA87_V1,
+            "dispatchId": "disp_exp_0001",
+            "taskId": v2_task.task_id,
+            "pipelineId": "pipe_exp_0001",
+            "policyId": "pol_exp_0001",
+            "policyDigest": format!("sha256:{}", "a".repeat(64)),
+            "organizationId": v2_task.organization_id,
+            "endpointId": v2_task.endpoint_id,
+            "capabilityId": v2_task.capability_id,
+            "issuedAt": 1_000_000i64,
+            "expiresAt": 1_000_500i64,
+        });
+        let canonical = canonical_json_bytes(&v2_payload);
+        let mut domain_input = Vec::with_capacity(
+            super::super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.len() + canonical.len(),
+        );
+        domain_input
+            .extend_from_slice(super::super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.as_bytes());
+        domain_input.extend_from_slice(&canonical);
+        let raw_sig = signer.sign(&domain_input);
+        v2_task.signature = Some(ManagedSignature {
+            algorithm: SIGNATURE_ALG_ML_DSA_87.to_string(),
+            key_id: "k_exp_1".to_string(),
+            payload: v2_payload,
+            signature: b64_std_encode(&raw_sig),
+        });
+        let v2_err = verify_assignment_signature(
+            &v2_task,
+            &PolicyCacheState::Missing,
+            &security,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(v2_err.code, "managed_signature_expired");
     }
 }
