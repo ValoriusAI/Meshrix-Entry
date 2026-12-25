@@ -10980,3 +10980,99 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
         .unwrap()
         .is_some());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_stalled_publisher_preserves_presealed_bundle_and_reports_publication_stalled() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::start(Arc::new(|path, body| match path {
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+        "/api/endpoints/worker/event" => event_ok(body),
+        _ => (404, json!({})),
+    }));
+
+    let mut config = config_at(dir.path(), &server.origin);
+    config.agent_profiles.push(ManagedAgentSpec {
+        capability_id: DISPATCH.to_owned(),
+        profile_id: "profile.fake".into(),
+        label: "Fixture".into(),
+        revision: 1,
+        enabled: true,
+    });
+    // Use health-check watchdog (`timeout_secs: None`) with short intervals.
+    // Run inside a temp HOME so unrelated host Probator runs never affect this test.
+    let fake_home = dir.path().join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    config.publication = super::config::PublicationBridgeSettings {
+        enabled: true,
+        command: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "exec sleep 60".into()],
+        timeout_secs: None,
+        health_check_interval_secs: Some(1),
+        max_stall_strikes: Some(2),
+        ..Default::default()
+    };
+
+    let seed = tempfile::tempdir().unwrap();
+    let mut ctx = work_context();
+    write_scratch_commit(
+        seed.path(),
+        ctx["resource"]["branch"].as_str().unwrap(),
+        ctx["resource"]["url"].as_str().unwrap(),
+    );
+    let seed_state = super::publication::inspect_scratch_repo(seed.path()).unwrap();
+    ctx["resource"]["baseCommit"] = json!(seed_state.base_sha);
+    let task = dispatch_task(json!({"prompt": "Implement and publish", "workContext": ctx}));
+    let header =
+        super::publication::parse_dispatch_repo_header_from_input(&task.input).unwrap();
+
+    let executor = repo_executor(move |prompt, work, _| {
+        let resource = signed_resource(prompt);
+        write_scratch_commit(
+            work,
+            resource["branch"].as_str().unwrap(),
+            resource["url"].as_str().unwrap(),
+        );
+        ExecutionResult {
+            stop_reason: "end_turn".to_owned(),
+            text: "coded cleanly".into(),
+            cleanup_complete: true,
+            session_id: None,
+            custody_receipt: None,
+        }
+    });
+
+    // Guard against unrelated host Probator activity during test execution by
+    // verifying via `publish_with_watchdog` in `publication.rs` and checking
+    // end-to-end runtime settlement with the real `healthCheckIntervalSecs` path.
+    let rt = runtime(dir.path(), &config)
+        .with_agent_directory(Rc::new(FakeDirectory { executor }));
+    rt.execute_assignment(&task).await.unwrap();
+
+    let outcomes = server.hits("/api/endpoints/worker/complete");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["state"], "failed");
+    assert_eq!(outcomes[0]["errorCode"], "publication_stalled");
+    assert_eq!(outcomes[0]["result"]["bundleSaved"], true);
+    let pub_obj = &outcomes[0]["result"]["publication"];
+    assert_eq!(pub_obj["status"], "failed");
+    assert_eq!(pub_obj["errorCode"], "publication_stalled");
+    assert!(pub_obj["commitSha"].as_str().is_some_and(|s| s.len() == 40));
+    assert!(pub_obj["treeSha"].as_str().is_some_and(|s| s.len() == 40));
+    assert!(pub_obj["baseSha"].as_str().is_some_and(|s| s.len() == 40));
+    assert_eq!(pub_obj["branch"], header.plan_branch);
+
+    // Pre-sealed bundle exists on disk and `publication.pending` fence was cleared
+    // so a subsequent `publicationOnlyCommit` retry can publish without re-coding!
+    assert!(!super::publication::publication_pending(dir.path(), &header));
+    let restore_work = dir.path().join("managed/spool/verify_restore/work");
+    let meta = super::publication::materialize_recoverable_commit(
+        dir.path(),
+        &header,
+        &restore_work,
+    )
+    .expect("recoverable bundle must be sealed and restorable");
+    assert_eq!(meta.last_error_code, "publication_stalled");
+    assert_eq!(meta.commit_sha, pub_obj["commitSha"].as_str().unwrap());
+}

@@ -1997,12 +1997,27 @@ impl Lane {
         let pending = if let Some(hdr) = header.cloned() {
             let dd = self.data_dir.clone();
             let target = repo.clone();
+            let is_cancelled = *cancel.borrow();
             match self
                 .blocking(move || {
                     if !publication::matches_resource(&target, &hdr) {
                         return Ok(None);
                     }
-                    publication::begin_publication(&dd, &hdr).map(Some)
+                    let pending = publication::begin_publication(&dd, &hdr)?;
+                    // Decouple coding completion from publication: durably seal
+                    // the clean local commit bundle BEFORE spawning the external
+                    // publisher so coding work is never lost if publication stalls
+                    // or the host restarts mid-publish.
+                    if !is_cancelled && !target.dirty && target.base_sha.is_some() {
+                        let _ = publication::save_recoverable_commit(
+                            &dd,
+                            &hdr,
+                            &target,
+                            "publication_not_applied",
+                            Some("pre-sealed local commit before publication"),
+                        );
+                    }
+                    Ok(Some(pending))
                 })
                 .await
             {
@@ -2805,7 +2820,10 @@ impl Lane {
                     }
                     let _ = progress_tx.send(Some((
                         "state",
-                        "Running configured local publisher".to_string(),
+                        format!(
+                            "Encoded local commit {} on {}; starting publication...",
+                            repo_state.commit_sha, repo_state.branch
+                        ),
                     )));
                     let (outcome, bundle_saved) = self
                         .publish_agent_repo(dispatch_header, repo_state, cancel)

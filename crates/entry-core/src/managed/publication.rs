@@ -1129,6 +1129,12 @@ pub(super) fn validate_settings(settings: &PublicationBridgeSettings) -> Result<
     if settings.timeout_secs == Some(0) {
         return Err("publication timeoutSecs must be positive when specified");
     }
+    if settings.health_check_interval_secs == Some(0) {
+        return Err("publication healthCheckIntervalSecs must be positive when specified");
+    }
+    if settings.max_stall_strikes == Some(0) {
+        return Err("publication maxStallStrikes must be positive when specified");
+    }
     Ok(())
 }
 
@@ -1298,6 +1304,447 @@ fn decode_reply(
     }
 }
 
+/// Configuration for the health-checked publisher liveness watchdog.
+#[derive(Debug, Clone)]
+pub(crate) struct WatchdogConfig {
+    pub probe_interval: Duration,
+    pub max_stall_strikes: u32,
+    pub watch_host_dirs: bool,
+    pub extra_watch_dirs: Vec<PathBuf>,
+}
+
+impl WatchdogConfig {
+    pub(crate) fn from_settings(settings: &PublicationBridgeSettings) -> Self {
+        Self {
+            probe_interval: Duration::from_secs(settings.health_check_interval_secs()),
+            max_stall_strikes: settings.max_stall_strikes(),
+            watch_host_dirs: true,
+            extra_watch_dirs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LivenessSnapshot {
+    io_bytes: u64,
+    descendant_pids: Vec<u32>,
+    cumulative_cpu_centisecs: u64,
+    activity_digest: u64,
+}
+
+impl LivenessSnapshot {
+    fn advanced_from(&self, prev: &Self) -> bool {
+        self.io_bytes > prev.io_bytes
+            || self.cumulative_cpu_centisecs > prev.cumulative_cpu_centisecs
+            || self.descendant_pids != prev.descendant_pids
+            || self.activity_digest != prev.activity_digest
+    }
+}
+
+fn parse_ps_cputime_centisecs(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let (days, rest) = match trimmed.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().unwrap_or(0), r),
+        None => (0, trimmed),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (hours, mins, secs_raw) = match parts.as_slice() {
+        [m, s] => (0u64, m.parse::<u64>().unwrap_or(0), *s),
+        [h, m, s] => (
+            h.parse::<u64>().unwrap_or(0),
+            m.parse::<u64>().unwrap_or(0),
+            *s,
+        ),
+        _ => return 0,
+    };
+    let (secs, centis) = match secs_raw.split_once('.') {
+        Some((s, frac)) => {
+            let sec_val = s.parse::<u64>().unwrap_or(0);
+            let frac_digits: String = frac.chars().take(2).collect();
+            let frac_val = match frac_digits.len() {
+                0 => 0,
+                1 => frac_digits.parse::<u64>().unwrap_or(0) * 10,
+                _ => frac_digits.parse::<u64>().unwrap_or(0),
+            };
+            (sec_val, frac_val)
+        }
+        None => (secs_raw.parse::<u64>().unwrap_or(0), 0),
+    };
+    let total_secs = days
+        .saturating_mul(86_400)
+        .saturating_add(hours.saturating_mul(3_600))
+        .saturating_add(mins.saturating_mul(60))
+        .saturating_add(secs);
+    total_secs.saturating_mul(100).saturating_add(centis)
+}
+
+#[cfg(unix)]
+fn sample_process_tree(root_pid: u32) -> (Vec<u32>, u64) {
+    let Ok(out) = Command::new("ps")
+        .args(["-Ao", "pid=,ppid=,pgid=,cputime="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return (Vec::new(), 0);
+    };
+    if !out.status.success() {
+        return (Vec::new(), 0);
+    }
+    let mut rows: Vec<(u32, u32, u32, u64)> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut iter = line.split_whitespace();
+        let (Some(p), Some(pp), Some(pg), Some(cpu)) =
+            (iter.next(), iter.next(), iter.next(), iter.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(pgid)) =
+            (p.parse::<u32>(), pp.parse::<u32>(), pg.parse::<u32>())
+        {
+            rows.push((pid, ppid, pgid, parse_ps_cputime_centisecs(cpu)));
+        }
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    // Include any process sharing the publisher's process group.
+    for &(pid, _, pgid, _) in &rows {
+        if pgid == root_pid && visited.insert(pid) {
+            queue.push_back(pid);
+        }
+    }
+    while let Some(parent) = queue.pop_front() {
+        for &(pid, ppid, _, _) in &rows {
+            if ppid == parent && visited.insert(pid) {
+                queue.push_back(pid);
+            }
+        }
+    }
+    let mut pids = Vec::with_capacity(visited.len());
+    let mut total_cpu = 0u64;
+    for &(pid, _, _, cpu) in &rows {
+        if visited.contains(&pid) {
+            pids.push(pid);
+            total_cpu = total_cpu.saturating_add(cpu);
+        }
+    }
+    pids.sort_unstable();
+    (pids, total_cpu)
+}
+
+#[cfg(not(unix))]
+fn sample_process_tree(_root_pid: u32) -> (Vec<u32>, u64) {
+    (Vec::new(), 0)
+}
+
+#[cfg(unix)]
+fn collect_descendant_pids_and_pgids(root_pid: u32) -> Vec<(u32, u32)> {
+    let Ok(out) = Command::new("ps")
+        .args(["-Ao", "pid=,ppid=,pgid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut rows: Vec<(u32, u32, u32)> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut iter = line.split_whitespace();
+        let (Some(p), Some(pp), Some(pg)) = (iter.next(), iter.next(), iter.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(pgid)) =
+            (p.parse::<u32>(), pp.parse::<u32>(), pg.parse::<u32>())
+        {
+            rows.push((pid, ppid, pgid));
+        }
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    for &(pid, _, pgid) in &rows {
+        if pgid == root_pid && visited.insert(pid) {
+            queue.push_back(pid);
+        }
+    }
+    while let Some(parent) = queue.pop_front() {
+        for &(pid, ppid, _) in &rows {
+            if ppid == parent && visited.insert(pid) {
+                queue.push_back(pid);
+            }
+        }
+    }
+    rows.into_iter()
+        .filter(|(pid, _, _)| visited.contains(pid))
+        .map(|(pid, _, pgid)| (pid, pgid))
+        .collect()
+}
+
+#[cfg(unix)]
+fn send_signal_to_tree(root_pid: u32, members: &[(u32, u32)], sig: libc::c_int) {
+    let self_pgid = unsafe { libc::getpgrp() };
+    let mut pgids = std::collections::BTreeSet::new();
+    if root_pid > 1 {
+        pgids.insert(root_pid as libc::pid_t);
+    }
+    for &(_, pgid) in members {
+        let pg = pgid as libc::pid_t;
+        if pg > 1 && pg != self_pgid {
+            pgids.insert(pg);
+        }
+    }
+    for pg in pgids {
+        unsafe {
+            let _ = libc::kill(-pg, sig);
+        }
+    }
+    for &(pid, _) in members {
+        let p = pid as libc::pid_t;
+        if p > 1 && p != unsafe { libc::getpid() } {
+            unsafe {
+                let _ = libc::kill(p, sig);
+            }
+        }
+    }
+}
+
+async fn terminate_publisher_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(root_pid) = child.id() {
+        let initial = tokio::task::spawn_blocking(move || collect_descendant_pids_and_pgids(root_pid))
+            .await
+            .unwrap_or_default();
+        send_signal_to_tree(root_pid, &initial, libc::SIGTERM);
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_ok()
+        {
+            let leftover =
+                tokio::task::spawn_blocking(move || collect_descendant_pids_and_pgids(root_pid))
+                    .await
+                    .unwrap_or_default();
+            if !leftover.is_empty() {
+                send_signal_to_tree(root_pid, &leftover, libc::SIGKILL);
+            }
+            return;
+        }
+        let leftover =
+            tokio::task::spawn_blocking(move || collect_descendant_pids_and_pgids(root_pid))
+                .await
+                .unwrap_or_default();
+        send_signal_to_tree(root_pid, &leftover, libc::SIGKILL);
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+}
+
+fn hash_file_metadata(hash: &mut u64, path: &Path, meta: &std::fs::Metadata) {
+    fnv1a_mix(hash, path.to_string_lossy().as_bytes());
+    fnv1a_mix(hash, &meta.len().to_le_bytes());
+    if let Ok(modified) = meta.modified() {
+        if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+            fnv1a_mix(hash, &dur.as_nanos().to_le_bytes());
+        }
+    }
+}
+
+fn scan_activity_dir_bounded(hash: &mut u64, dir: &Path, depth: usize, recent_window: Duration) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let now = std::time::SystemTime::now();
+    for path in paths.into_iter().take(128) {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_recent = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_none_or(|age| age <= recent_window);
+        if !is_recent {
+            continue;
+        }
+        hash_file_metadata(hash, &path, &meta);
+        if meta.is_dir() {
+            scan_activity_dir_bounded(hash, &path, depth - 1, recent_window);
+        }
+    }
+}
+
+fn review_dir_pid(dir_name: &str) -> Option<u32> {
+    let rest = dir_name.strip_prefix("review-")?;
+    let pid_str = rest.split('-').next()?;
+    pid_str.parse::<u32>().ok()
+}
+
+fn sample_activity_digest(
+    watch_host_dirs: bool,
+    descendant_pids: &[u32],
+    extra_watch_dirs: &[PathBuf],
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let recent_window = Duration::from_secs(3600);
+
+    for extra in extra_watch_dirs {
+        scan_activity_dir_bounded(&mut hash, extra, 3, recent_window);
+    }
+
+    if watch_host_dirs && !descendant_pids.is_empty() {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            // Active Probator run directories (`~/.probator/profiles/*/*-runs/review-<pid>-*`)
+            // strictly scoped to PIDs belonging to THIS publisher's descendant tree
+            // so concurrent tasks never mask each other's stalls.
+            let profiles = home.join(".probator/profiles");
+            if let Ok(profile_entries) = std::fs::read_dir(&profiles) {
+                let mut profile_dirs: Vec<PathBuf> =
+                    profile_entries.flatten().map(|e| e.path()).collect();
+                profile_dirs.sort();
+                for profile_dir in profile_dirs {
+                    let Ok(run_roots) = std::fs::read_dir(&profile_dir) else {
+                        continue;
+                    };
+                    let mut run_root_paths: Vec<PathBuf> = run_roots
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.ends_with("-runs"))
+                        })
+                        .collect();
+                    run_root_paths.sort();
+                    for run_root in run_root_paths {
+                        let Ok(reviews) = std::fs::read_dir(&run_root) else {
+                            continue;
+                        };
+                        let mut review_paths: Vec<PathBuf> = reviews
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .and_then(review_dir_pid)
+                                    .is_some_and(|pid| descendant_pids.binary_search(&pid).is_ok())
+                            })
+                            .collect();
+                        review_paths.sort();
+                        for review_dir in review_paths {
+                            let Ok(meta) = std::fs::symlink_metadata(&review_dir) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                continue;
+                            }
+                            for rel in ["progress.jsonl", "report.json"] {
+                                let p = review_dir.join(rel);
+                                if let Ok(fmeta) = std::fs::symlink_metadata(&p) {
+                                    hash_file_metadata(&mut hash, &p, &fmeta);
+                                }
+                            }
+                            if let Ok(children) = std::fs::read_dir(&review_dir) {
+                                let mut va_paths: Vec<PathBuf> = children
+                                    .flatten()
+                                    .map(|e| e.path())
+                                    .filter(|p| {
+                                        p.file_name()
+                                            .and_then(|n| n.to_str())
+                                            .is_some_and(|n| n.starts_with("va-data"))
+                                    })
+                                    .collect();
+                                va_paths.sort();
+                                for vp in va_paths {
+                                    scan_activity_dir_bounded(&mut hash, &vp, 2, recent_window);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Active `release-engine` handoff temp directories (`~/.config/release-engine/tmp*`),
+            // scanned only when the publisher has active child processes.
+            if descendant_pids.len() > 1 {
+                let re_dir = home.join(".config/release-engine");
+                if let Ok(entries) = std::fs::read_dir(&re_dir) {
+                    let mut tmp_paths: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("tmp"))
+                        })
+                        .collect();
+                    tmp_paths.sort();
+                    for tmp in tmp_paths {
+                        if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
+                            hash_file_metadata(&mut hash, &tmp, &meta);
+                            if meta.is_dir() {
+                                scan_activity_dir_bounded(&mut hash, &tmp, 2, recent_window);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hash
+}
+
+async fn sample_liveness(
+    root_pid: Option<u32>,
+    stdout_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stderr_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    watchdog: &WatchdogConfig,
+) -> LivenessSnapshot {
+    use std::sync::atomic::Ordering;
+    let io_bytes = stdout_bytes
+        .load(Ordering::Relaxed)
+        .saturating_add(stderr_bytes.load(Ordering::Relaxed));
+    let watch_host_dirs = watchdog.watch_host_dirs;
+    let extra = watchdog.extra_watch_dirs.clone();
+    let (descendant_pids, cumulative_cpu_centisecs, activity_digest) =
+        tokio::task::spawn_blocking(move || {
+            let (pids, cpu) = root_pid.map(sample_process_tree).unwrap_or_default();
+            let digest = sample_activity_digest(watch_host_dirs, &pids, &extra);
+            (pids, cpu, digest)
+        })
+        .await
+        .unwrap_or_default();
+    LivenessSnapshot {
+        io_bytes,
+        descendant_pids,
+        cumulative_cpu_centisecs,
+        activity_digest,
+    }
+}
+
 /// Run the operator's publisher once, only for eligible local commits.
 pub async fn publish_scratch_repo(
     settings: &PublicationBridgeSettings,
@@ -1319,6 +1766,25 @@ pub(super) async fn publish_with_deadline(
     repo: &ScratchRepoState,
     device_credential: Option<&str>,
     timeout_secs: impl FnOnce() -> Option<u64>,
+    cancelled: impl Fn() -> bool,
+) -> PublicationOutcome {
+    publish_with_watchdog(
+        settings,
+        repo,
+        device_credential,
+        timeout_secs,
+        WatchdogConfig::from_settings(settings),
+        cancelled,
+    )
+    .await
+}
+
+pub(crate) async fn publish_with_watchdog(
+    settings: &PublicationBridgeSettings,
+    repo: &ScratchRepoState,
+    device_credential: Option<&str>,
+    timeout_secs: impl FnOnce() -> Option<u64>,
+    watchdog: WatchdogConfig,
     cancelled: impl Fn() -> bool,
 ) -> PublicationOutcome {
     let cancelled_before_launch = || PublicationOutcome {
@@ -1390,8 +1856,10 @@ pub(super) async fn publish_with_deadline(
         .env_remove(settings.credential_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     if let Some(credential) = credential {
         command.env(settings.credential_env(), credential);
     }
@@ -1408,26 +1876,80 @@ pub(super) async fn publish_with_deadline(
             "could not start publisher",
         );
     };
-    let run = async {
-        let mut stdout = Vec::new();
-        child
-            .stdout
-            .take()
-            .expect("publisher stdout was piped")
-            .take(MAX_REPLY_BYTES + 1)
-            .read_to_end(&mut stdout)
-            .await?;
-        if stdout.len() as u64 > MAX_REPLY_BYTES {
-            return Ok(None); // Stop the child instead of buffering unbounded output.
+
+    let stdout_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stderr_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut stdout_pipe = child.stdout.take().expect("publisher stdout was piped");
+    let mut stderr_pipe = child.stderr.take().expect("publisher stderr was piped");
+
+    let stdout_counter = stdout_bytes.clone();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout_pipe.read(&mut chunk).await {
+                Ok(0) => return Ok::<Option<Vec<u8>>, std::io::Error>(Some(buf)),
+                Ok(n) => {
+                    stdout_counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    if (buf.len() + n) as u64 > MAX_REPLY_BYTES {
+                        return Ok(None);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let status = child.wait().await?;
-        Ok::<_, std::io::Error>(Some((status.success(), stdout)))
-    };
-    let output = if let Some(seconds) = timeout_secs {
-        match tokio::time::timeout(Duration::from_secs(seconds), run).await {
-            Ok(output) => output,
+    });
+
+    // Drain stderr continuously so the child never blocks on a full pipe and
+    // any stderr progress counts toward liveness without retaining stderr data.
+    let stderr_counter = stderr_bytes.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stderr_pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            stderr_counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+
+    if let Some(seconds) = timeout_secs {
+        // Explicit hard deadline configured by operator/test.
+        let wait_result = tokio::time::timeout(Duration::from_secs(seconds), child.wait()).await;
+        match wait_result {
+            Ok(Ok(status)) => {
+                stderr_task.abort();
+                match stdout_task.await {
+                    Ok(Ok(Some(stdout))) => {
+                        decode_reply(repo, status.success(), &stdout, credential, device_credential)
+                    }
+                    Ok(Ok(None)) => failed(
+                        repo,
+                        "publication_invalid_result",
+                        "publisher result exceeded the size limit",
+                    ),
+                    _ => failed(
+                        repo,
+                        "publication_command_failed",
+                        "could not read publisher result",
+                    ),
+                }
+            }
+            Ok(Err(_)) => {
+                stderr_task.abort();
+                stdout_task.abort();
+                failed(
+                    repo,
+                    "publication_command_failed",
+                    "could not wait for publisher process",
+                )
+            }
             Err(_) => {
-                return failed(
+                terminate_publisher_tree(&mut child).await;
+                stderr_task.abort();
+                stdout_task.abort();
+                failed(
                     repo,
                     "publication_timed_out",
                     "publisher exceeded its configured deadline",
@@ -1435,22 +1957,93 @@ pub(super) async fn publish_with_deadline(
             }
         }
     } else {
-        run.await
-    };
-    match output {
-        Ok(Some((success, stdout))) => {
-            decode_reply(repo, success, &stdout, credential, device_credential)
+        // Health-checked liveness watchdog: zero blind wall-clock timeout!
+        let root_pid = child.id();
+        let mut previous = sample_liveness(root_pid, &stdout_bytes, &stderr_bytes, &watchdog).await;
+        let mut stall_strikes: u32 = 0;
+        let probe_interval = watchdog.probe_interval.max(Duration::from_millis(10));
+        let max_strikes = watchdog.max_stall_strikes.max(1);
+
+        loop {
+            tokio::select! {
+                status = child.wait() => {
+                    stderr_task.abort();
+                    return match status {
+                        Ok(exit) => match stdout_task.await {
+                            Ok(Ok(Some(stdout))) => decode_reply(
+                                repo,
+                                exit.success(),
+                                &stdout,
+                                credential,
+                                device_credential,
+                            ),
+                            Ok(Ok(None)) => failed(
+                                repo,
+                                "publication_invalid_result",
+                                "publisher result exceeded the size limit",
+                            ),
+                            _ => failed(
+                                repo,
+                                "publication_command_failed",
+                                "could not read publisher result",
+                            ),
+                        },
+                        Err(_) => {
+                            stdout_task.abort();
+                            failed(
+                                repo,
+                                "publication_command_failed",
+                                "could not wait for publisher process",
+                            )
+                        }
+                    };
+                }
+                _ = tokio::time::sleep(probe_interval) => {
+                    let current =
+                        sample_liveness(root_pid, &stdout_bytes, &stderr_bytes, &watchdog).await;
+                    if current.advanced_from(&previous) {
+                        stall_strikes = 0;
+                        previous = current;
+                        continue;
+                    }
+                    stall_strikes += 1;
+                    if stall_strikes >= max_strikes {
+                        terminate_publisher_tree(&mut child).await;
+                        stderr_task.abort();
+                        // Check if any authoritative receipt (published / publishedSha) was
+                        // already emitted to stdout before the publisher wedged.
+                        if let Ok(Ok(Ok(Some(partial_stdout)))) =
+                            tokio::time::timeout(Duration::from_millis(250), stdout_task).await
+                        {
+                            if !partial_stdout.is_empty() {
+                                if let Ok(reply) = serde_json::from_slice::<PublisherReply>(&partial_stdout) {
+                                    if reply.published_sha.is_some() || reply.status == "published" {
+                                        return decode_reply(
+                                            repo,
+                                            reply.status == "published",
+                                            &partial_stdout,
+                                            credential,
+                                            device_credential,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return failed(
+                            repo,
+                            "publication_stalled",
+                            format!(
+                                "publisher made no observable progress across {stall_strikes} consecutive health checks (interval_ms={}, io_bytes={}, descendants={}, cpu_cs={})",
+                                probe_interval.as_millis(),
+                                current.io_bytes,
+                                current.descendant_pids.len(),
+                                current.cumulative_cpu_centisecs
+                            ),
+                        );
+                    }
+                }
+            }
         }
-        Ok(None) => failed(
-            repo,
-            "publication_invalid_result",
-            "publisher result exceeded the size limit",
-        ),
-        Err(_) => failed(
-            repo,
-            "publication_command_failed",
-            "could not read publisher result",
-        ),
     }
 }
 
@@ -1621,7 +2214,8 @@ fn recovery_action(code: &str) -> RecoveryAction {
         "publication_not_applied"
         | "publication_spawn_failed"
         | "publication_auth_required"
-        | "publication_config_invalid" => RecoveryAction::Republish,
+        | "publication_config_invalid"
+        | "publication_stalled" => RecoveryAction::Republish,
         "publication_audit_refused"
         | "publication_target_mismatch"
         | "publication_dirty_tree"
@@ -2927,6 +3521,137 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
         )
         .unwrap();
         assert_eq!(idempotent.commit_sha, after.commit_sha);
+    }
+
+    #[test]
+    fn parse_ps_cputime_centisecs_handles_macos_and_linux_formats() {
+        assert_eq!(parse_ps_cputime_centisecs("0:00.05"), 5);
+        assert_eq!(parse_ps_cputime_centisecs("1:02.50"), 6_250);
+        assert_eq!(parse_ps_cputime_centisecs("00:00:03"), 300);
+        assert_eq!(parse_ps_cputime_centisecs("1:02:03"), 372_300);
+        assert_eq!(parse_ps_cputime_centisecs("1-00:00:01"), 8_640_100);
+        assert_eq!(parse_ps_cputime_centisecs(""), 0);
+    }
+
+    #[tokio::test]
+    async fn watchdog_allows_slow_publisher_advancing_io_or_activity_files() {
+        // 1. Slow publisher advancing stderr bytes across >2x stall window succeeds.
+        let (tmp, _) = make_scratch_repo("feature/slow-active", true);
+        let state = inspect_scratch_repo(tmp.path()).unwrap();
+        let settings = PublicationBridgeSettings {
+            enabled: true,
+            command: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                r#"
+i=0
+while [ "$i" -lt 10 ]; do
+  printf 'tick %s\n' "$i" >&2
+  sleep 0.08
+  i=$((i + 1))
+done
+printf '{"status":"published","commitSha":"%s"}\n' "$MESHRIX_PUBLICATION_COMMIT_SHA"
+"#
+                .into(),
+            ],
+            ..Default::default()
+        };
+        let watchdog = WatchdogConfig {
+            probe_interval: Duration::from_millis(180),
+            max_stall_strikes: 2,
+            watch_host_dirs: false,
+            extra_watch_dirs: Vec::new(),
+        };
+        let outcome =
+            publish_with_watchdog(&settings, &state, None, || None, watchdog, || false).await;
+        assert_eq!(outcome.status, "published", "{outcome:?}");
+
+        // 2. Slow silent publisher (zero stdout/stderr until end) that appends to an
+        // external activity directory (simulating Probator progress.jsonl) also succeeds.
+        let (tmp2, _) = make_scratch_repo("feature/slow-probator", true);
+        let state2 = inspect_scratch_repo(tmp2.path()).unwrap();
+        let activity_dir = tmp2.path().join("activity");
+        fs::create_dir_all(&activity_dir).unwrap();
+        let progress_file = activity_dir.join("progress.jsonl");
+        let settings2 = PublicationBridgeSettings {
+            enabled: true,
+            command: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                format!(
+                    r#"
+i=0
+while [ "$i" -lt 10 ]; do
+  printf '{{"tick":%s}}\n' "$i" >> "{}"
+  sleep 0.08
+  i=$((i + 1))
+done
+printf '{{"status":"published","commitSha":"%s"}}\n' "$MESHRIX_PUBLICATION_COMMIT_SHA"
+"#,
+                    progress_file.display()
+                ),
+            ],
+            ..Default::default()
+        };
+        let watchdog2 = WatchdogConfig {
+            probe_interval: Duration::from_millis(180),
+            max_stall_strikes: 2,
+            watch_host_dirs: false,
+            extra_watch_dirs: vec![activity_dir],
+        };
+        let outcome2 =
+            publish_with_watchdog(&settings2, &state2, None, || None, watchdog2, || false).await;
+        assert_eq!(outcome2.status, "published", "{outcome2:?}");
+    }
+
+    #[tokio::test]
+    async fn watchdog_reaps_wedged_publisher_tree_and_returns_retryable_publication_stalled() {
+        let (tmp, _) = make_scratch_repo("feature/wedged", true);
+        let state = inspect_scratch_repo(tmp.path()).unwrap();
+        let child_pid_file = tmp.path().join("grandchild.pid");
+        let settings = PublicationBridgeSettings {
+            enabled: true,
+            command: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                format!(
+                    r#"
+sleep 60 &
+echo $! > "{}"
+exec sleep 60
+"#,
+                    child_pid_file.display()
+                ),
+            ],
+            ..Default::default()
+        };
+        let watchdog = WatchdogConfig {
+            probe_interval: Duration::from_millis(150),
+            max_stall_strikes: 2,
+            watch_host_dirs: false,
+            extra_watch_dirs: Vec::new(),
+        };
+        let outcome =
+            publish_with_watchdog(&settings, &state, None, || None, watchdog, || false).await;
+        assert_eq!(outcome.status, "failed", "{outcome:?}");
+        assert_eq!(outcome.error_code.as_deref(), Some("publication_stalled"));
+        assert!(
+            !outcome.uncertain(),
+            "pre-push publication_stalled must be retryable Republish, not Unknown/Reconcile"
+        );
+        assert_eq!(
+            recovery_action("publication_stalled"),
+            RecoveryAction::Republish
+        );
+
+        // Verify the forked grandchild `sleep 60` was reaped too (zero orphans).
+        if let Ok(raw_pid) = fs::read_to_string(&child_pid_file) {
+            if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(!alive, "wedged publisher grandchild pid {pid} leaked alive");
+            }
+        }
     }
 }
 

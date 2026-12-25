@@ -266,10 +266,22 @@ pub struct PublicationBridgeSettings {
     /// Optional OS custody reference; otherwise use the enrolled device credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_custody_ref: Option<String>,
-    /// Optional operator-configured deadline; absent means no deadline.
+    /// Optional operator-configured hard deadline; absent uses the liveness
+    /// health-check watchdog instead of a blind wall-clock timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Optional interval in seconds between publisher liveness health checks
+    /// (defaults to 60s when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check_interval_secs: Option<u64>,
+    /// Optional consecutive zero-progress health checks before terminating a
+    /// wedged publisher process group (defaults to 3 when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stall_strikes: Option<u32>,
 }
+
+pub const DEFAULT_PUBLICATION_HEALTH_CHECK_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_PUBLICATION_MAX_STALL_STRIKES: u32 = 3;
 
 impl PublicationBridgeSettings {
     pub fn is_default(&self) -> bool {
@@ -280,6 +292,16 @@ impl PublicationBridgeSettings {
         self.credential_env
             .as_deref()
             .unwrap_or(DEFAULT_PUBLICATION_CREDENTIAL_ENV)
+    }
+
+    pub fn health_check_interval_secs(&self) -> u64 {
+        self.health_check_interval_secs
+            .unwrap_or(DEFAULT_PUBLICATION_HEALTH_CHECK_INTERVAL_SECS)
+    }
+
+    pub fn max_stall_strikes(&self) -> u32 {
+        self.max_stall_strikes
+            .unwrap_or(DEFAULT_PUBLICATION_MAX_STALL_STRIKES)
     }
 }
 
@@ -897,6 +919,16 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
     if config.publication.timeout_secs == Some(0) {
         return Err(invalid(
             "publication timeoutSecs must be positive when specified",
+        ));
+    }
+    if config.publication.health_check_interval_secs == Some(0) {
+        return Err(invalid(
+            "publication healthCheckIntervalSecs must be positive when specified",
+        ));
+    }
+    if config.publication.max_stall_strikes == Some(0) {
+        return Err(invalid(
+            "publication maxStallStrikes must be positive when specified",
         ));
     }
     if config.publication.enabled {
