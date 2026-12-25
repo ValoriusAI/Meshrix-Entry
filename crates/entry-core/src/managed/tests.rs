@@ -11076,3 +11076,223 @@ async fn managed_stalled_publisher_preserves_presealed_bundle_and_reports_public
     assert_eq!(meta.last_error_code, "publication_stalled");
     assert_eq!(meta.commit_sha, pub_obj["commitSha"].as_str().unwrap());
 }
+
+#[tokio::test]
+async fn managed_drain_restart_once_finishes_in_flight_claims_zero_new_and_exits_cleanly() {
+    use super::drain::{read_drain_state, write_drain_state, DrainMode};
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut task1 = dispatch_task(json!({"prompt": "first in-flight task"}));
+    task1.task_id = "task_drain_000000000001".to_string();
+    sign_agent_task(&mut task1);
+
+    let mut task2 = dispatch_task(json!({"prompt": "queued task that must not be claimed"}));
+    task2.task_id = "task_drain_000000000002".to_string();
+    sign_agent_task(&mut task2);
+
+    let task1_val = serde_json::to_value(&task1).unwrap();
+    let task2_val = serde_json::to_value(&task2).unwrap();
+    let served_first = Arc::new(AtomicBool::new(false));
+    let served_first_h = served_first.clone();
+    let offer_second = Arc::new(AtomicBool::new(false));
+    let offer_second_h = offer_second.clone();
+    let served_second = Arc::new(AtomicBool::new(false));
+    let served_second_h = served_second.clone();
+    let saw_zero_batch = Arc::new(AtomicBool::new(false));
+    let saw_zero_batch_h = saw_zero_batch.clone();
+
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let bs = body["batchSize"].as_u64().unwrap_or(0);
+            if bs == 0 {
+                saw_zero_batch_h.store(true, Ordering::SeqCst);
+                (200, poll_body(json!([]), json!([]), json!([])))
+            } else if !served_first_h.swap(true, Ordering::SeqCst) {
+                (200, poll_body(json!([task1_val]), json!([]), json!([])))
+            } else if offer_second_h.load(Ordering::SeqCst) {
+                served_second_h.store(true, Ordering::SeqCst);
+                (200, poll_body(json!([task2_val]), json!([]), json!([])))
+            } else {
+                (200, poll_body(json!([]), json!([]), json!([])))
+            }
+        }
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/event" => event_ok(body),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+        _ => (404, json!({})),
+    }));
+
+    let mut config = config_at(dir.path(), &server.origin);
+    config.concurrency = Some(2);
+    config.agent_profiles.push(ManagedAgentSpec {
+        capability_id: DISPATCH.to_owned(),
+        profile_id: "profile.fake".into(),
+        label: "Fixture".into(),
+        revision: 1,
+        enabled: true,
+    });
+
+    let started_tx = Rc::new(RefCell::new(None::<oneshot::Sender<()>>));
+    let (tx, started_rx) = oneshot::channel::<()>();
+    *started_tx.borrow_mut() = Some(tx);
+    let release = Rc::new(tokio::sync::Notify::new());
+    let release_exec = release.clone();
+    let started_exec = started_tx.clone();
+    let executor = ProgressAgent(Box::new(move |handlers| {
+        let started_exec = started_exec.clone();
+        let release_exec = release_exec.clone();
+        Box::pin(async move {
+            (handlers.before_prompt)().await?;
+            if let Some(tx) = started_exec.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            release_exec.notified().await;
+            Ok(())
+        })
+    }));
+
+    let rt = runtime(dir.path(), &config).with_agent_directory(Rc::new(FakeDirectory {
+        executor: Rc::new(executor),
+    }));
+    let control = rt.control_handle();
+    let dir_path = dir.path().to_path_buf();
+
+    let served_second_check = served_second.clone();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let run_handle = tokio::task::spawn_local(async move { rt.run().await });
+            // Wait until task1 is actively running in-flight.
+            tokio::time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .expect("task1 started")
+                .unwrap();
+
+            // Activate graceful restart_once drain while task1 is mid-flight.
+            write_drain_state(&dir_path, DrainMode::RestartOnce, Some("wave4-upgrade".into()))
+                .unwrap();
+            control.reload_config();
+
+            // Wait until the poll loop observes drain and sends batchSize == 0,
+            // then make task2 available on the server and verify 0 new claims happen.
+            for _ in 0..100 {
+                if saw_zero_batch.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                saw_zero_batch.load(Ordering::SeqCst),
+                "poll loop must drop batchSize to 0 when draining"
+            );
+            offer_second.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                !served_second_check.load(Ordering::SeqCst),
+                "drain must not claim task2 even though 1 concurrency slot is free"
+            );
+
+            // Allow task1 to finish; runtime should upload outcome, clear drain.json,
+            // and exit Ok(()) cleanly on its own without stop.store(true).
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), run_handle)
+                .await
+                .expect("runtime exited cleanly after drain")
+                .unwrap()
+                .unwrap();
+        })
+        .await;
+
+    assert!(!served_second.load(Ordering::SeqCst));
+    assert_eq!(read_drain_state(dir.path()).unwrap(), None);
+    let completed = server.hits("/api/endpoints/worker/complete");
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["taskId"], task1.task_id);
+    assert_eq!(completed[0]["state"], "succeeded");
+    let rec = super::journal::load_record(dir.path(), &task1.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, "uploaded");
+}
+
+#[tokio::test]
+async fn managed_drain_pause_and_cancel_resumes_claiming_without_restart() {
+    use super::drain::{clear_drain_state, write_drain_state, DrainMode};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_drain_state(dir.path(), DrainMode::Pause, Some("maintenance".into())).unwrap();
+
+    let mut task = dispatch_task(json!({"prompt": "task after drain cancel"}));
+    task.task_id = "task_after_cancel_0001".to_string();
+    sign_agent_task(&mut task);
+    let task_val = serde_json::to_value(&task).unwrap();
+    let served = Arc::new(AtomicBool::new(false));
+    let served_h = served.clone();
+
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let bs = body["batchSize"].as_u64().unwrap_or(0);
+            if bs > 0 && !served_h.swap(true, Ordering::SeqCst) {
+                (200, poll_body(json!([task_val]), json!([]), json!([])))
+            } else {
+                (200, poll_body(json!([]), json!([]), json!([])))
+            }
+        }
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/event" => event_ok(body),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+        _ => (404, json!({})),
+    }));
+
+    let mut config = config_at(dir.path(), &server.origin);
+    config.agent_profiles.push(ManagedAgentSpec {
+        capability_id: DISPATCH.to_owned(),
+        profile_id: "profile.fake".into(),
+        label: "Fixture".into(),
+        revision: 1,
+        enabled: true,
+    });
+
+    let executor = ProgressAgent(Box::new(|handlers| (handlers.before_prompt)()));
+    let rt = runtime(dir.path(), &config).with_agent_directory(Rc::new(FakeDirectory {
+        executor: Rc::new(executor),
+    }));
+    let control = rt.control_handle();
+    let stop = rt.stop_handle();
+    let dir_path = dir.path().to_path_buf();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let run_handle = tokio::task::spawn_local(async move { rt.run().await });
+            // While Pause drain is active, runtime stays alive and claims 0 tasks.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(!run_handle.is_finished(), "pause mode must stay alive");
+            assert!(!served.load(Ordering::SeqCst), "pause mode must claim 0 tasks");
+
+            // Cancel drain -> runtime resumes claiming immediately without restart.
+            assert!(clear_drain_state(&dir_path).unwrap());
+            control.reload_config();
+
+            for _ in 0..100 {
+                if !server.hits("/api/endpoints/worker/complete").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(server.hits("/api/endpoints/worker/complete").len(), 1);
+            stop.store(true, Ordering::SeqCst);
+            control.reload_config();
+            tokio::time::timeout(Duration::from_secs(5), run_handle)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        })
+        .await;
+}

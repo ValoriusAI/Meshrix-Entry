@@ -898,6 +898,7 @@ struct Uploader {
     in_flight: RefCell<bool>,
     last_cache_gc: Cell<Option<Instant>>,
     wake: tokio::sync::Notify,
+    drained: tokio::sync::Notify,
 }
 
 impl Uploader {
@@ -911,6 +912,7 @@ impl Uploader {
             in_flight: RefCell::new(false),
             last_cache_gc: Cell::new(None),
             wake: tokio::sync::Notify::new(),
+            drained: tokio::sync::Notify::new(),
         }
     }
 
@@ -974,6 +976,9 @@ impl Uploader {
             }
             self.pending.borrow_mut().remove(id);
             self.acked.borrow_mut().remove(id);
+            if self.pending.borrow().is_empty() {
+                self.drained.notify_waiters();
+            }
             true
         } else {
             false
@@ -4386,10 +4391,89 @@ impl ManagedRuntime {
                 }
             }
 
-            let admission_open = !self.stop.load(Ordering::SeqCst);
-            if !admission_open && live.borrow().is_empty() && settling.is_empty() {
+            let drain_state = {
+                let dd = self.data_dir.clone();
+                match lane.blocking(move || super::drain::read_drain_state(&dd)).await {
+                    Ok(state) => state,
+                    Err(err) => {
+                        // Fail closed on a corrupt/unsafe drain file: pause
+                        // new task admission without killing live work.
+                        tracing::warn!(
+                            code = %err.code,
+                            "managed drain control file unreadable; pausing new task admission"
+                        );
+                        Some(super::drain::DrainState {
+                            mode: super::drain::DrainMode::Pause,
+                            requested_at: String::new(),
+                            reason: Some("unreadable_drain_file".to_string()),
+                        })
+                    }
+                }
+            };
+            let draining = drain_state.is_some();
+
+            let stop_requested = self.stop.load(Ordering::SeqCst);
+            if stop_requested && live.borrow().is_empty() && settling.is_empty() {
                 break;
             }
+            // Graceful drain completion: once zero tasks are live/settling and
+            // all terminal outcomes have been durably uploaded & acknowledged,
+            // `RestartOnce` atomically clears `drain.json` and exits 0 cleanly
+            // so launchd/systemd respawns the updated binary immediately;
+            // `Pause` stays parked without claiming new tasks until cancelled.
+            if let Some(ref drain) = drain_state {
+                if live.borrow().is_empty() && settling.is_empty() {
+                    if !self.uploader.pending.borrow().is_empty() {
+                        self.uploader.wake.notify_one();
+                        tokio::select! {
+                            _ = self.uploader.drained.notified() => {},
+                            _ = sleep_until_stop(Some(&self.stop), Duration::from_millis(200)) => {},
+                            _ = self.control.reload.notified() => {
+                                lane.refresh_config(&mut stamp, true).await;
+                            }
+                        }
+                        continue;
+                    }
+                    let pending_acks_empty = {
+                        let dd = self.data_dir.clone();
+                        lane.blocking(move || journal::pending_ack_batch(&dd))
+                            .await
+                            .map(|acks| acks.is_empty())
+                            .unwrap_or(true)
+                    };
+                    if pending_acks_empty {
+                        if drain.mode == super::drain::DrainMode::RestartOnce {
+                            let dd = self.data_dir.clone();
+                            if let Err(err) = lane
+                                .blocking(move || super::drain::clear_drain_state(&dd))
+                                .await
+                            {
+                                tracing::warn!(
+                                    code = %err.code,
+                                    "failed to clear drain.json before restart exit"
+                                );
+                            }
+                            tracing::info!(
+                                "managed graceful drain complete (restart_once); exiting cleanly for respawn"
+                            );
+                            break;
+                        }
+                        // Pause mode: remain parked at 0 in-flight without
+                        // claiming tasks until `--cancel` clears drain.json.
+                        let pause_poll =
+                            Duration::from_millis(lane.config.mailbox.poll_interval_ms().min(500));
+                        tokio::select! {
+                            _ = sleep_until_stop(Some(&self.stop), pause_poll) => {},
+                            _ = self.control.reload.notified() => {
+                                lane.refresh_config(&mut stamp, true).await;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let admission_open = !stop_requested && !draining;
             // Graceful stop still needs control polls. Revoked credentials
             // cannot serve them; drain cancelled work without another request.
             if revoked.get() {
@@ -4764,7 +4848,16 @@ impl ManagedRuntime {
                     tokio::select! {
                         result = &mut *waiter => break result,
                         _ = self.control.reload.notified() => {
-                            if self.stop.load(Ordering::SeqCst) || lane.refresh_for_poll(&mut stamp, true).await {
+                            let dd = self.data_dir.clone();
+                            let drain_present = lane
+                                .blocking(move || super::drain::read_drain_state(&dd))
+                                .await
+                                .map(|s| s.is_some())
+                                .unwrap_or(true);
+                            if self.stop.load(Ordering::SeqCst)
+                                || drain_present
+                                || lane.refresh_for_poll(&mut stamp, true).await
+                            {
                                 consecutive_idle_polls = 0;
                                 consecutive_spin_polls = 0;
                                 continue 'poll;
@@ -4835,7 +4928,15 @@ impl ManagedRuntime {
                     _ = sleep_until_stop(stop, remaining) => break,
                     _ = settled.notified(), if wait_for_slot => break,
                     _ = self.control.reload.notified() => {
-                        if lane.refresh_for_poll(&mut stamp, true).await {
+                        let dd = self.data_dir.clone();
+                        let current_drain = lane
+                            .blocking(move || super::drain::read_drain_state(&dd))
+                            .await
+                            .ok()
+                            .flatten();
+                        if current_drain != drain_state
+                            || lane.refresh_for_poll(&mut stamp, true).await
+                        {
                             consecutive_idle_polls = 0;
                             consecutive_spin_polls = 0;
                             break;

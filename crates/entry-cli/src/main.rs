@@ -109,6 +109,24 @@ enum ManagedCommand {
         #[arg(long, default_value_t = 0)]
         offset: u64,
     },
+    /// Gracefully drain in-flight tasks without accepting new work.
+    Drain {
+        /// Optional path to `managed.config.json`, its `managed/` directory, or profile data dir.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Exit 0 cleanly once in-flight tasks and uploads settle so launchd/systemd respawns the updated binary.
+        #[arg(long, conflicts_with_all = ["cancel", "status"])]
+        restart: bool,
+        /// Cancel an active drain and resume claiming new tasks without restarting.
+        #[arg(long, conflicts_with_all = ["restart", "status"])]
+        cancel: bool,
+        /// Inspect current drain state, in-flight tasks, and pending uploads.
+        #[arg(long, conflicts_with_all = ["restart", "cancel"])]
+        status: bool,
+        /// Optional operator reason recorded in `drain.json`.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -425,9 +443,36 @@ mod managed_ops {
         device_credential, load_managed_config, save_managed_config, select_managed_custody,
         set_server_origin, ManagedConfig,
     };
+    use meshrix_entry_core::managed::drain::{
+        clear_drain_state, drain_path, read_drain_state, signal_running_daemon, write_drain_state,
+        DrainMode,
+    };
+    use meshrix_entry_core::managed::journal;
     use meshrix_entry_core::managed::runtime::{published_capabilities, ManagedRuntime};
     use meshrix_entry_core::managed::service::ManagedService;
     use meshrix_entry_core::managed::transport::ManagedTransport;
+
+    fn resolve_drain_data_dir(default_data_dir: &Path, config_arg: Option<&Path>) -> PathBuf {
+        let Some(path) = config_arg else {
+            return default_data_dir.to_path_buf();
+        };
+        if path.file_name().and_then(|n| n.to_str()) == Some("managed.config.json") {
+            if let Some(managed_parent) = path.parent() {
+                if managed_parent.file_name().and_then(|n| n.to_str()) == Some("managed") {
+                    if let Some(root) = managed_parent.parent() {
+                        return root.to_path_buf();
+                    }
+                }
+                return managed_parent.to_path_buf();
+            }
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("managed") {
+            if let Some(root) = path.parent() {
+                return root.to_path_buf();
+            }
+        }
+        path.to_path_buf()
+    }
 
     use super::ManagedCommand;
 
@@ -640,6 +685,57 @@ mod managed_ops {
                 );
                 Ok(())
             }
+            ManagedCommand::Drain {
+                config,
+                restart,
+                cancel,
+                status,
+                reason,
+            } => {
+                let effective_dir = resolve_drain_data_dir(data_dir, config.as_deref());
+                let mut signalled_pid: Option<u32> = None;
+                let state = if *status {
+                    read_drain_state(&effective_dir)?
+                } else if *cancel {
+                    let _ = clear_drain_state(&effective_dir)?;
+                    signalled_pid = signal_running_daemon(&effective_dir).await;
+                    None
+                } else {
+                    let mode = if *restart {
+                        DrainMode::RestartOnce
+                    } else {
+                        DrainMode::Pause
+                    };
+                    let written = write_drain_state(&effective_dir, mode, reason.clone())?;
+                    signalled_pid = signal_running_daemon(&effective_dir).await;
+                    Some(written)
+                };
+                let records = journal::list_records(&effective_dir).unwrap_or_default();
+                let in_flight = records
+                    .iter()
+                    .filter(|r| matches!(r.state.as_str(), "accepted" | "launched"))
+                    .count();
+                let pending_uploads = records
+                    .iter()
+                    .filter(|r| {
+                        r.state == "resolved" || (r.state == "quarantined" && !r.upload_complete)
+                    })
+                    .count();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "draining": state.is_some(),
+                        "mode": state.as_ref().map(|s| s.mode),
+                        "requestedAt": state.as_ref().map(|s| s.requested_at.as_str()),
+                        "reason": state.as_ref().and_then(|s| s.reason.as_deref()),
+                        "drainFile": drain_path(&effective_dir),
+                        "inFlightTasks": in_flight,
+                        "pendingUploads": pending_uploads,
+                        "signalledDaemonPid": signalled_pid,
+                    }))?
+                );
+                Ok(())
+            }
             ManagedCommand::Run => {
                 let config = load_managed_config(data_dir)?
                     .context("run `managed init --origin <https://...>` first")?;
@@ -672,10 +768,25 @@ mod managed_ops {
                 let reload = {
                     use tokio::signal::unix::{signal, SignalKind};
                     let mut hangup = signal(SignalKind::hangup())?;
+                    let mut usr1 = signal(SignalKind::user_defined1())?;
                     let control = runtime.control_handle();
+                    let dd_usr1 = data_dir.to_path_buf();
                     tokio::spawn(async move {
-                        while hangup.recv().await.is_some() {
-                            control.reload_config();
+                        loop {
+                            tokio::select! {
+                                Some(_) = hangup.recv() => {
+                                    control.reload_config();
+                                }
+                                Some(_) = usr1.recv() => {
+                                    let _ = write_drain_state(
+                                        &dd_usr1,
+                                        DrainMode::RestartOnce,
+                                        Some("SIGUSR1".to_string()),
+                                    );
+                                    control.reload_config();
+                                }
+                                else => break,
+                            }
                         }
                     })
                 };

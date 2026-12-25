@@ -8,6 +8,7 @@
 pub mod config;
 pub mod coordination;
 pub mod defense;
+pub mod drain;
 pub mod gc;
 pub mod journal;
 pub mod mailbox;
