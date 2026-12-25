@@ -8,11 +8,13 @@
 pub mod config;
 pub mod coordination;
 pub mod defense;
+pub mod gc;
 pub mod journal;
 pub mod mailbox;
 pub mod mailbox_rpc;
 pub mod pipeline;
 pub mod policy_v2;
+pub mod prestage;
 pub mod publication;
 #[cfg(feature = "local-agent-runtime")]
 pub mod runtime;

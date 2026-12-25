@@ -1023,6 +1023,7 @@ async fn run_agent_stage(
         mode: sandbox_mode,
         allow_agent_session_dirs: true,
         shielded_read_paths: shielded,
+        build_cache_dir: None,
     };
 
     let handlers = ExecutionHandlers {

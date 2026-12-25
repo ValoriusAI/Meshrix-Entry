@@ -316,3 +316,36 @@ pub struct ManagedErrorBody {
     #[serde(default)]
     pub code: Option<String>,
 }
+
+/// Short-lived read-only Git fetch header leased by the control plane for
+/// host-side pre-stage mirror fetches. Never serialized or written to disk;
+/// `extra_header` is redacted in `Debug` output and zeroized on drop.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedGitLeaseResponse {
+    #[serde(default)]
+    pub ok: Option<bool>,
+    pub repo_slug: String,
+    pub clone_url: String,
+    pub extra_header: String,
+    pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for ManagedGitLeaseResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedGitLeaseResponse")
+            .field("ok", &self.ok)
+            .field("repo_slug", &self.repo_slug)
+            .field("clone_url", &self.clone_url)
+            .field("extra_header", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+impl Drop for ManagedGitLeaseResponse {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.extra_header.zeroize();
+    }
+}

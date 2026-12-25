@@ -256,6 +256,10 @@ pub struct SandboxPlan {
     pub allow_agent_session_dirs: bool,
     /// Absolute local paths whose contents are hidden from sandboxed reads.
     pub shielded_read_paths: Vec<PathBuf>,
+    /// Optional leased build-cache slot directory under
+    /// `<managed_dir>/cache/build-slots/slot-<N>` granted read-write access
+    /// and exported via `CARGO_TARGET_DIR=<slot>/cargo-target`.
+    pub build_cache_dir: Option<PathBuf>,
 }
 
 impl SandboxPlan {
@@ -263,6 +267,20 @@ impl SandboxPlan {
         self.spool_dir.join("work")
     }
 }
+
+/// Default ergonomic `.gitconfig` pre-populated inside `<spool>/home/.gitconfig`
+/// so sandboxed Agents can run `git commit` immediately without
+/// `Author identity unknown` while still able to modify global git settings
+/// inside their isolated spool home.
+pub const DEFAULT_SANDBOX_GITCONFIG: &str = "\
+[user]
+\tname = Meshrix Sandbox
+\temail = sandbox@meshrix.local
+[init]
+\tdefaultBranch = nightly
+[advice]
+\tdetachedHead = false
+";
 
 /// Materialized per-task sandbox ready to wrap a command or A4AA `AgentSpec`.
 #[derive(Debug, Clone)]
@@ -273,6 +291,8 @@ pub struct PreparedSandbox {
     managed_root: PathBuf,
     work_dir: PathBuf,
     tmp_dir: PathBuf,
+    home_dir: PathBuf,
+    build_cache_dir: Option<PathBuf>,
     writable_root: Option<PathBuf>,
     allow_agent_session_dirs: bool,
     shielded_read_paths: Vec<PathBuf>,
@@ -288,6 +308,14 @@ impl PreparedSandbox {
         &self.tmp_dir
     }
 
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    pub fn build_cache_dir(&self) -> Option<&Path> {
+        self.build_cache_dir.as_deref()
+    }
+
     pub fn effective_cwd(&self) -> &Path {
         self.writable_root.as_deref().unwrap_or(&self.work_dir)
     }
@@ -298,6 +326,14 @@ impl PreparedSandbox {
 
     pub fn backend(&self) -> SandboxBackend {
         self.backend
+    }
+
+    fn extra_rw_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.home_dir.clone()];
+        if let Some(cache_dir) = &self.build_cache_dir {
+            dirs.push(cache_dir.clone());
+        }
+        dirs
     }
 
     /// Build a sandboxed `tokio::process::Command` for a configured command
@@ -347,6 +383,17 @@ impl PreparedSandbox {
         if !env.contains_key("GIT_TERMINAL_PROMPT") {
             command.env("GIT_TERMINAL_PROMPT", "0");
         }
+        if !env.contains_key("GIT_CONFIG_GLOBAL") {
+            command.env("GIT_CONFIG_GLOBAL", self.home_dir.join(".gitconfig"));
+        }
+        if !env.contains_key("XDG_CACHE_HOME") {
+            command.env("XDG_CACHE_HOME", self.home_dir.join(".cache"));
+        }
+        if let Some(cache_dir) = &self.build_cache_dir {
+            if !env.contains_key("CARGO_TARGET_DIR") {
+                command.env("CARGO_TARGET_DIR", cache_dir.join("cargo-target"));
+            }
+        }
         if !env.contains_key("GIT_CONFIG_COUNT") {
             command
                 .env("GIT_CONFIG_COUNT", "1")
@@ -389,6 +436,32 @@ impl PreparedSandbox {
         set.insert("TMPDIR".to_string(), a4aa::EnvValue::Literal(tmp.clone()));
         set.insert("TMP".to_string(), a4aa::EnvValue::Literal(tmp.clone()));
         set.insert("TEMP".to_string(), a4aa::EnvValue::Literal(tmp));
+        // Keep `$HOME` intact so CLI runtimes (`devin acp`, `codex`, `claude`,
+        // `rustup`, `cargo` registry) retain their read-only auth/toolchains,
+        // while routing Git global config and XDG cache into writable `<spool>/home`.
+        set.insert(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            a4aa::EnvValue::Literal(self.home_dir.join(".gitconfig").to_string_lossy().into_owned()),
+        );
+        set.insert(
+            "XDG_CACHE_HOME".to_string(),
+            a4aa::EnvValue::Literal(self.home_dir.join(".cache").to_string_lossy().into_owned()),
+        );
+        set.insert(
+            "MESHRIX_MANAGED_TASK".to_string(),
+            a4aa::EnvValue::Literal("1".to_string()),
+        );
+        if let Some(cache_dir) = &self.build_cache_dir {
+            set.insert(
+                "CARGO_TARGET_DIR".to_string(),
+                a4aa::EnvValue::Literal(
+                    cache_dir
+                        .join("cargo-target")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+        }
         set.entry("GIT_TERMINAL_PROMPT".to_string())
             .or_insert_with(|| a4aa::EnvValue::Literal("0".to_string()));
         if !set.contains_key("GIT_CONFIG_COUNT") {
@@ -440,7 +513,8 @@ impl PreparedSandbox {
                     .expect("bwrap tool path verified")
                     .to_string_lossy()
                     .into_owned();
-                let mut out = build_bwrap_args_with_shielded(
+                let extra_rw = self.extra_rw_dirs();
+                let mut out = build_bwrap_args_with_options(
                     self.mode,
                     &self.managed_root,
                     &self.work_dir,
@@ -448,6 +522,7 @@ impl PreparedSandbox {
                     self.writable_root.as_deref(),
                     self.allow_agent_session_dirs,
                     &self.shielded_read_paths,
+                    &extra_rw,
                 );
                 out.push("--".to_string());
                 out.push(executable.to_string());
@@ -478,8 +553,36 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &plan.spool_dir)?;
     let work_dir = plan.scratch_work_dir();
     let tmp_dir = plan.spool_dir.join("tmp");
+    let home_dir = plan.spool_dir.join("home");
+    let home_cache_dir = home_dir.join(".cache");
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &work_dir)?;
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &tmp_dir)?;
+    crate::private_fs::ensure_owned_dir(&plan.data_dir, &home_dir)?;
+    crate::private_fs::ensure_owned_dir(&plan.data_dir, &home_cache_dir)?;
+
+    let gitconfig_path = home_dir.join(".gitconfig");
+    match std::fs::symlink_metadata(&gitconfig_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(entry_error(
+                "private_path_unsafe",
+                "The sandbox .gitconfig path is an unsafe symlink.",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::private_fs::private_write_atomic(
+                &gitconfig_path,
+                DEFAULT_SANDBOX_GITCONFIG.as_bytes(),
+            )?;
+        }
+        Err(e) => {
+            return Err(entry_error(
+                "managed_sandbox_unavailable",
+                "Could not inspect sandbox .gitconfig.",
+            )
+            .caused_by(e));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     if backend == SandboxBackend::LinuxBubblewrap {
@@ -489,6 +592,34 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
     let managed_root = canonical_or_lexical(&crate::managed::config::managed_dir(&plan.data_dir));
     let work_dir = canonical_or_lexical(&work_dir);
     let tmp_dir = canonical_or_lexical(&tmp_dir);
+    let home_dir = canonical_or_lexical(&home_dir);
+
+    let build_cache_dir = match &plan.build_cache_dir {
+        Some(slot) => {
+            if !slot.is_absolute() || !slot.is_dir() {
+                return Err(entry_error(
+                    "managed_workspace_unavailable",
+                    "The sandbox build cache slot directory does not exist or is not absolute.",
+                ));
+            }
+            let canonical = std::fs::canonicalize(slot).map_err(|e| {
+                entry_error(
+                    "managed_workspace_unavailable",
+                    "The sandbox build cache slot directory could not be canonicalized.",
+                )
+                .caused_by(e)
+            })?;
+            let allowed_parent = canonical_or_lexical(&managed_root.join("cache/build-slots"));
+            if !canonical.starts_with(&allowed_parent) {
+                return Err(entry_error(
+                    "managed_workspace_unsafe",
+                    "The sandbox build cache directory must reside inside cache/build-slots.",
+                ));
+            }
+            Some(canonical)
+        }
+        None => None,
+    };
 
     let writable_root = match &plan.writable_root {
         Some(root) => {
@@ -529,8 +660,13 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
         shielded_read_paths.push(canonical_or_lexical(raw));
     }
 
+    let mut extra_rw_dirs = vec![home_dir.clone()];
+    if let Some(cache_dir) = &build_cache_dir {
+        extra_rw_dirs.push(cache_dir.clone());
+    }
+
     let seatbelt_profile = (backend == SandboxBackend::MacosSeatbelt).then(|| {
-        build_seatbelt_profile_with_shielded(
+        build_seatbelt_profile_with_options(
             plan.mode,
             &managed_root,
             &work_dir,
@@ -538,6 +674,7 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
             writable_root.as_deref(),
             plan.allow_agent_session_dirs,
             &shielded_read_paths,
+            &extra_rw_dirs,
         )
     });
 
@@ -548,6 +685,8 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
         managed_root,
         work_dir,
         tmp_dir,
+        home_dir,
+        build_cache_dir,
         writable_root,
         allow_agent_session_dirs: plan.allow_agent_session_dirs,
         shielded_read_paths: shielded_read_paths.clone(),
@@ -646,6 +785,29 @@ pub fn build_seatbelt_profile_with_shielded(
     allow_agent_session_dirs: bool,
     shielded_read_paths: &[PathBuf],
 ) -> String {
+    build_seatbelt_profile_with_options(
+        mode,
+        managed_root,
+        work_dir,
+        tmp_dir,
+        writable_root,
+        allow_agent_session_dirs,
+        shielded_read_paths,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_seatbelt_profile_with_options(
+    mode: SandboxMode,
+    managed_root: &Path,
+    work_dir: &Path,
+    tmp_dir: &Path,
+    writable_root: Option<&Path>,
+    allow_agent_session_dirs: bool,
+    shielded_read_paths: &[PathBuf],
+    extra_rw_dirs: &[PathBuf],
+) -> String {
     let mut lines = Vec::with_capacity(48);
     lines.push("(version 1)".to_string());
     lines.push("(allow default)".to_string());
@@ -723,7 +885,10 @@ pub fn build_seatbelt_profile_with_shielded(
     // can resolve `cwd` inside `<spool>/work` while `managed/` remains
     // completely unreadable and unlistable.
     let mut traversal_ancestors: Vec<PathBuf> = Vec::new();
-    for leaf in [work_dir, tmp_dir] {
+    for leaf in [work_dir, tmp_dir]
+        .into_iter()
+        .chain(extra_rw_dirs.iter().map(PathBuf::as_path))
+    {
         let mut cur = leaf.parent();
         while let Some(dir) = cur {
             if dir.starts_with(managed_root) {
@@ -746,7 +911,8 @@ pub fn build_seatbelt_profile_with_shielded(
         ));
     }
 
-    // Re-open only this task's private scratch and temp directories.
+    // Re-open only this task's private scratch, temp, isolated home, and
+    // leased build-cache slot directories.
     if mode == SandboxMode::WorkspaceWrite {
         lines.push(format!(
             "(allow file-read* file-write* (subpath \"{}\") (subpath \"{}\"))",
@@ -761,6 +927,12 @@ pub fn build_seatbelt_profile_with_shielded(
         lines.push(format!(
             "(allow file-read* file-write* (subpath \"{}\"))",
             sbpl_escape(tmp_dir)
+        ));
+    }
+    for rw_dir in extra_rw_dirs {
+        lines.push(format!(
+            "(allow file-read* file-write* (subpath \"{}\"))",
+            sbpl_escape(rw_dir)
         ));
     }
 
@@ -825,6 +997,29 @@ pub fn build_bwrap_args_with_shielded(
     writable_root: Option<&Path>,
     allow_agent_session_dirs: bool,
     shielded_read_paths: &[PathBuf],
+) -> Vec<String> {
+    build_bwrap_args_with_options(
+        mode,
+        managed_root,
+        work_dir,
+        tmp_dir,
+        writable_root,
+        allow_agent_session_dirs,
+        shielded_read_paths,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_bwrap_args_with_options(
+    mode: SandboxMode,
+    managed_root: &Path,
+    work_dir: &Path,
+    tmp_dir: &Path,
+    writable_root: Option<&Path>,
+    allow_agent_session_dirs: bool,
+    shielded_read_paths: &[PathBuf],
+    extra_rw_dirs: &[PathBuf],
 ) -> Vec<String> {
     let mut args = vec![
         "--ro-bind".to_string(),
@@ -899,6 +1094,10 @@ pub fn build_bwrap_args_with_shielded(
         args.extend(["--ro-bind".to_string(), work_s.clone(), work_s]);
     }
     args.extend(["--bind".to_string(), tmp_s.clone(), tmp_s]);
+    for rw_dir in extra_rw_dirs {
+        let s = rw_dir.to_string_lossy().into_owned();
+        args.extend(["--bind".to_string(), s.clone(), s]);
+    }
 
     // Lock self-escalation paths inside writable roots as read-only.
     // Existing protected paths are bound read-only directly; absent protected
@@ -1270,6 +1469,7 @@ mod tests {
             mode: SandboxMode::WorkspaceWrite,
             allow_agent_session_dirs: false,
             shielded_read_paths: Vec::new(),
+            build_cache_dir: None,
         })
         .unwrap_err();
         assert_eq!(err.code, "managed_sandbox_unavailable");
@@ -1286,6 +1486,7 @@ mod tests {
             mode: SandboxMode::WorkspaceWrite,
             allow_agent_session_dirs: true,
             shielded_read_paths: Vec::new(),
+            build_cache_dir: None,
         };
         let Ok(prepared) = prepare_sandbox(&plan) else {
             return;
@@ -1410,6 +1611,7 @@ mod tests {
             mode: SandboxMode::WorkspaceWrite,
             allow_agent_session_dirs: false,
             shielded_read_paths: Vec::new(),
+            build_cache_dir: None,
         })
         .unwrap();
 
@@ -1500,6 +1702,7 @@ mod tests {
             mode: SandboxMode::WorkspaceWrite,
             allow_agent_session_dirs: false,
             shielded_read_paths: Vec::new(),
+            build_cache_dir: None,
         })
         .unwrap();
         let mut git_init = scratch_sandbox.build_tokio_command(
@@ -1535,6 +1738,7 @@ mod tests {
             mode: SandboxMode::ReadOnly,
             allow_agent_session_dirs: false,
             shielded_read_paths: Vec::new(),
+            build_cache_dir: None,
         })
         .unwrap();
         let mut ro_cmd = ro_sandbox.build_tokio_command(
@@ -1599,6 +1803,148 @@ mod tests {
                     sbpl_escape(&expected)
                 )),
                 "Seatbelt profile must deny reads and writes under ~/.ssh"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_virtual_home_gitconfig_and_leased_build_slot_isolation() {
+        let data = tempfile::tempdir().unwrap();
+        crate::managed::config::ensure_managed_root(data.path()).unwrap();
+        let managed = crate::managed::config::managed_dir(data.path());
+
+        let slot0 =
+            crate::managed::prestage::acquire_build_cache_slot(data.path(), 2)
+                .unwrap()
+                .unwrap();
+        let slot1_dir = managed.join("cache/build-slots/slot-1/cargo-target");
+        std::fs::create_dir_all(&slot1_dir).unwrap();
+        let sibling_probe = slot1_dir.join("sibling.bin");
+        std::fs::write(&sibling_probe, "slot1-secret").unwrap();
+
+        let mirror_dir = managed.join("cache/git-mirrors/deadbeef.git");
+        std::fs::create_dir_all(&mirror_dir).unwrap();
+        let mirror_probe = mirror_dir.join("HEAD");
+        std::fs::write(&mirror_probe, "ref: refs/heads/main\n").unwrap();
+
+        let sandbox = prepare_sandbox(&SandboxPlan {
+            data_dir: data.path().to_path_buf(),
+            spool_dir: managed.join("spool/task_home"),
+            writable_root: None,
+            mode: SandboxMode::WorkspaceWrite,
+            allow_agent_session_dirs: true,
+            shielded_read_paths: Vec::new(),
+            build_cache_dir: Some(slot0.slot_dir().to_path_buf()),
+        })
+        .unwrap();
+
+        // 1. `<spool>/home/.gitconfig` is pre-populated with ergonomic defaults.
+        let gitconfig = std::fs::read_to_string(sandbox.home_dir().join(".gitconfig")).unwrap();
+        assert!(gitconfig.contains("Meshrix Sandbox"));
+        assert!(gitconfig.contains("sandbox@meshrix.local"));
+        assert!(gitconfig.contains("defaultBranch = nightly"));
+
+        // 2. Inside Seatbelt, `git init` + `git commit` works immediately with zero author setup,
+        // and `git config --global` can modify `<spool>/home/.gitconfig` freely.
+        let mut git_commit = sandbox.build_tokio_command(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "git init -q repo && cd repo && printf 'hi\n' > a.txt && git add a.txt && git commit -qm 'sandbox commit' && git config --global advice.detachedHead true".to_string(),
+            ],
+            sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        let commit_out = git_commit.output().await.unwrap();
+        assert!(
+            commit_out.status.success(),
+            "git commit inside sandbox failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&commit_out.stdout),
+            String::from_utf8_lossy(&commit_out.stderr),
+        );
+
+        // 3. Writing to leased `CARGO_TARGET_DIR` (slot-0) succeeds.
+        let mut cache_write = sandbox.build_tokio_command(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "printf 'artifact' > \"$CARGO_TARGET_DIR/artifact.rlib\"".to_string(),
+            ],
+            sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        assert!(cache_write.status().await.unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(slot0.cargo_target_dir().join("artifact.rlib")).unwrap(),
+            "artifact"
+        );
+
+        // 4. Reading sibling slot-1 or host-only `cache/git-mirrors` fails closed.
+        for forbidden in [&sibling_probe, &mirror_probe] {
+            let mut probe = sandbox.build_tokio_command(
+                "/bin/cat",
+                &[forbidden.display().to_string()],
+                sandbox.effective_cwd(),
+                &BTreeMap::new(),
+            );
+            assert!(
+                !probe.status().await.unwrap().success(),
+                "sandbox must deny access to {}",
+                forbidden.display()
+            );
+        }
+
+        // 5. `wrap_a4aa_spec` routes GIT_CONFIG_GLOBAL / XDG_CACHE_HOME /
+        // CARGO_TARGET_DIR / MESHRIX_MANAGED_TASK without clobbering `$HOME`
+        // (preserving CLI auth discovery for `devin acp`, `codex`, `claude`).
+        #[cfg(feature = "local-agent-runtime")]
+        {
+            let mut spec = a4aa::AgentSpec {
+                id: "devin".to_string(),
+                client_name: None,
+                lane: a4aa::LaneSpec::Cli(Box::new(a4aa::CliLaneSpec::default())),
+                command: a4aa::CommandSpec {
+                    program: "/usr/bin/env".to_string(),
+                    args: vec![],
+                    cwd: None,
+                    env: a4aa::EnvPolicy::Sanitized {
+                        inherit: vec!["HOME".to_string(), "PATH".to_string()],
+                        set: BTreeMap::new(),
+                    },
+                },
+                max_output_bytes: None,
+                seatbelted_permission: None,
+            };
+            sandbox.wrap_a4aa_spec(&mut spec);
+            let a4aa::EnvPolicy::Sanitized { inherit, set } = &spec.command.env else {
+                panic!("expected Sanitized env");
+            };
+            assert!(inherit.iter().any(|k| k == "HOME"));
+            assert!(!set.contains_key("HOME"));
+            assert_eq!(
+                set.get("GIT_CONFIG_GLOBAL"),
+                Some(&a4aa::EnvValue::Literal(
+                    sandbox.home_dir().join(".gitconfig").display().to_string()
+                ))
+            );
+            assert_eq!(
+                set.get("XDG_CACHE_HOME"),
+                Some(&a4aa::EnvValue::Literal(
+                    sandbox.home_dir().join(".cache").display().to_string()
+                ))
+            );
+            assert_eq!(
+                set.get("CARGO_TARGET_DIR"),
+                Some(&a4aa::EnvValue::Literal(
+                    canonical_or_lexical(slot0.cargo_target_dir())
+                        .display()
+                        .to_string()
+                ))
+            );
+            assert_eq!(
+                set.get("MESHRIX_MANAGED_TASK"),
+                Some(&a4aa::EnvValue::Literal("1".to_string()))
             );
         }
     }

@@ -13,9 +13,9 @@ use crate::error::{entry_error, Result};
 
 use super::config::{validate_origin, WakeSettings};
 use super::wire::{
-    ManagedEnrollResponse, ManagedErrorBody, ManagedPermissionCreated, ManagedPollRequest,
-    ManagedPollResponse, ManagedSignaturePolicyResponse, ManagedStartResponse, ManagedTaskOutcome,
-    DEVICE_CREDENTIAL_HEADER,
+    ManagedEnrollResponse, ManagedErrorBody, ManagedGitLeaseResponse, ManagedPermissionCreated,
+    ManagedPollRequest, ManagedPollResponse, ManagedSignaturePolicyResponse, ManagedStartResponse,
+    ManagedTaskOutcome, DEVICE_CREDENTIAL_HEADER,
 };
 
 #[derive(serde::Deserialize)]
@@ -121,6 +121,11 @@ impl ManagedTransport {
     #[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
     pub(super) fn device_credential(&self) -> Option<&str> {
         self.device_credential.as_deref()
+    }
+
+    #[cfg_attr(not(feature = "local-agent-runtime"), allow(dead_code))]
+    pub(super) fn allows_loopback_http(&self) -> bool {
+        self.wake_config.allow_loopback_http
     }
 
     async fn send<T: Serialize + Send + 'static, R: DeserializeOwned + Send + 'static>(
@@ -357,6 +362,25 @@ impl ManagedTransport {
                 "leaseSeq": assignment.lease_seq,
                 "permissionId": permission_id,
                 "prompt": prompt,
+            }),
+        )
+        .await
+    }
+
+    /// Request a short-lived, task-bound read-only Git fetch header for
+    /// host-side pre-stage checkout of a private repository.
+    pub async fn git_lease(
+        &self,
+        assignment: &super::wire::ManagedTaskAssignment,
+        repo_url: &str,
+    ) -> Result<ManagedGitLeaseResponse> {
+        self.send(
+            "/api/endpoints/worker/git-lease",
+            json!({
+                "taskId": assignment.task_id,
+                "leaseId": assignment.lease_id,
+                "leaseSeq": assignment.lease_seq,
+                "repoUrl": repo_url,
             }),
         )
         .await

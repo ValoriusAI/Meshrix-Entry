@@ -586,7 +586,9 @@ fn runtime(dir: &std::path::Path, config: &ManagedConfig) -> ManagedRuntime {
     if !config.agent_profiles.is_empty() {
         config.security.trusted_keys.push(agent_signer_key());
     }
-    ManagedRuntime::new_development(dir, config, "mdc_0123456789abcdef0123456789abcdef").unwrap()
+    ManagedRuntime::new_development(dir, config, "mdc_0123456789abcdef0123456789abcdef")
+        .unwrap()
+        .with_prestage_enabled(false)
 }
 
 /* --------------------------------- tests -------------------------------- */
@@ -3821,7 +3823,7 @@ async fn managed_verification_and_review_publish_optional_candidate_and_run_read
         sign_agent_task(&mut task);
         let executor = ProgressAgent(Box::new(|handlers| {
             let plan = handlers.security.sandbox_plan.unwrap();
-            assert_eq!(plan.mode, crate::sandbox::SandboxMode::WorkspaceWrite);
+            assert_eq!(plan.mode, crate::sandbox::SandboxMode::ReadOnly);
             #[cfg(unix)]
             write_scratch_commit(
                 &plan.scratch_work_dir(),
@@ -7982,6 +7984,7 @@ async fn managed_git_publishes_only_matching_completed_turns() {
         "cancel_after_turn",
         "missing",
         "dirty",
+        "dirty_escape",
         "refusal",
         "max_tokens",
         "max_turn_requests",
@@ -8072,6 +8075,9 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
             if scenario == "dirty" {
                 std::fs::write(work.join("repo/unfinished"), "in progress").unwrap();
             }
+            if scenario == "dirty_escape" {
+                std::os::unix::fs::symlink("/etc/hosts", work.join("repo/escape")).unwrap();
+            }
             let reason = match scenario {
                 "refusal" | "max_tokens" | "max_turn_requests" | "unknown" => scenario,
                 _ => "end_turn",
@@ -8108,7 +8114,7 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
         ) {
             assert_eq!(result["stdout"]["preview"], "");
         }
-        if scenario == "end_turn" {
+        if matches!(scenario, "end_turn" | "dirty") {
             assert_eq!(outcomes[0]["state"], "succeeded");
             assert_eq!(result["publication"]["status"], "published");
             assert_eq!(result["prNumber"], 42);
@@ -8124,7 +8130,7 @@ printf '{"status":"published","commitSha":"%s","prNumber":42}' "$MESHRIX_PUBLICA
                 match scenario {
                     "origin" | "branch" | "base" | "recovered_base" | "missing" =>
                         "publication_target_mismatch",
-                    "dirty" => "publication_dirty_tree",
+                    "dirty_escape" => "publication_dirty_tree",
                     _ => "agent_turn_incomplete",
                 }
             );
@@ -10728,4 +10734,216 @@ diff --git a/feature.txt b/feature.txt
             })
             .await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src_repo");
+    let bare = dir.path().join("remote.git");
+    std::fs::create_dir_all(&src).unwrap();
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = super::publication::local_git()
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&src, &["init", "-q", "-b", "nightly"]);
+    run_git(&src, &["config", "user.name", "Test"]);
+    run_git(&src, &["config", "user.email", "test@example.org"]);
+    run_git(&src, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(src.join("README.md"), "base\n").unwrap();
+    run_git(&src, &["add", "README.md"]);
+    run_git(&src, &["commit", "-qm", "base"]);
+    let base_sha = run_git(&src, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(&bare).unwrap();
+    run_git(&bare, &["init", "--bare", "-q"]);
+    super::publication::local_git()
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .arg("-C")
+        .arg(&src)
+        .args(["push", "-q", "--all"])
+        .arg(&bare)
+        .status()
+        .unwrap();
+    run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/nightly"]);
+    run_git(&bare, &["update-server-info"]);
+
+    let secret_header = "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0".to_owned();
+    let secret_header_http = secret_header.clone();
+    let bare_root = bare.clone();
+    let git_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    git_listener.set_nonblocking(true).unwrap();
+    let git_addr = git_listener.local_addr().unwrap();
+    let git_stop = Arc::new(AtomicBool::new(false));
+    let git_stop_c = git_stop.clone();
+    let git_thread = std::thread::spawn(move || {
+        while !git_stop_c.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = git_listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 8192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let mut lines = req.lines();
+            let first = lines.next().unwrap_or_default();
+            let path = first
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .split('?')
+                .next()
+                .unwrap_or("/");
+            let authed = lines
+                .clone()
+                .any(|l| l.trim().eq_ignore_ascii_case(&secret_header_http));
+            if !authed {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let rel = path.strip_prefix("/org/private-repo.git/").unwrap_or("");
+            match std::fs::read(bare_root.join(rel)) {
+                Ok(body) => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+                Err(_) => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
+
+    let repo_url = format!("http://127.0.0.1:{}/org/private-repo.git", git_addr.port());
+    let repo_url_s = repo_url.clone();
+    let secret_header_s = secret_header.clone();
+    let lease_calls = Arc::new(AtomicUsize::new(0));
+    let lease_calls_s = lease_calls.clone();
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+        "/api/endpoints/worker/event" => event_ok(body),
+        "/api/endpoints/worker/git-lease" => {
+            lease_calls_s.fetch_add(1, Ordering::Relaxed);
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "repoSlug": "org/private-repo",
+                    "cloneUrl": repo_url_s,
+                    "extraHeader": secret_header_s,
+                    "expiresAtMs": 4_102_444_800_000u64,
+                }),
+            )
+        }
+        _ => (404, json!({})),
+    }));
+
+    let mut config = config_at(dir.path(), &server.origin);
+    config.security.trusted_keys.push(agent_signer_key());
+    config.agent_profiles.push(ManagedAgentSpec {
+        capability_id: DISPATCH.to_owned(),
+        profile_id: "profile.fake".into(),
+        label: "Fixture".into(),
+        revision: 1,
+        enabled: true,
+    });
+    config.publication = super::config::PublicationBridgeSettings {
+        enabled: true,
+        command: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            r#"printf '{"status":"published","commitSha":"%s","prNumber":99}' "$MESHRIX_PUBLICATION_COMMIT_SHA""#.into(),
+        ],
+        ..Default::default()
+    };
+
+    let mut ctx = work_context();
+    ctx["resource"]["url"] = json!(repo_url);
+    ctx["resource"]["branch"] = json!("cand/prestage_e2e");
+    ctx["resource"]["baseCommit"] = json!(base_sha);
+    let task = dispatch_task(json!({"prompt": "Implement feature", "workContext": ctx}));
+    let task_id = task.task_id.clone();
+
+    let observed_slot = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+    let observed_slot_c = observed_slot.clone();
+    let executor = repo_executor(move |prompt, work, _| {
+        // 1. Slimmed prompt confirms host pre-staging.
+        assert!(
+            prompt.contains("./repo is already checked out on the target branch from the verified base revision"),
+            "expected slimmed pre-stage prompt, got: {prompt}"
+        );
+        // 2. `./repo` is already checked out cleanly on `cand/prestage_e2e`.
+        let repo = work.join("repo");
+        assert!(repo.join("README.md").is_file());
+        let cfg = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+        assert!(!cfg.to_ascii_lowercase().contains("extraheader"));
+        // 3. Agent makes uncommitted edit (tests post-turn auto-harvest!).
+        std::fs::write(repo.join("README.md"), "updated by agent\n").unwrap();
+        *observed_slot_c.lock().unwrap() = Some(work.to_path_buf());
+        ExecutionResult {
+            stop_reason: "end_turn".to_owned(),
+            text: "done".into(),
+            cleanup_complete: true,
+            session_id: None,
+            custody_receipt: None,
+        }
+    });
+
+    let rt = ManagedRuntime::new_development(
+        dir.path(),
+        config,
+        "mdc_0123456789abcdef0123456789abcdef",
+    )
+    .unwrap()
+    .with_prestage_enabled(true)
+    .with_agent_directory(Rc::new(FakeDirectory { executor }));
+
+    rt.execute_assignment(&task).await.unwrap();
+    git_stop.store(true, Ordering::Relaxed);
+    let _ = git_thread.join();
+
+    assert_eq!(lease_calls.load(Ordering::Relaxed), 1);
+    let outcomes = server.hits("/api/endpoints/worker/complete");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["state"], "succeeded");
+    assert_eq!(outcomes[0]["result"]["publication"]["status"], "published");
+    assert_eq!(outcomes[0]["result"]["prNumber"], 99);
+
+    // Terminal spool GC must have deleted `work/` and `tmp/` while keeping
+    // `agent.stdout` and the durable journal record.
+    let spool = managed_dir(dir.path())
+        .join("spool")
+        .join(crate::b64::b64u_encode(task_id.as_bytes()));
+    assert!(!spool.join("work").exists());
+    assert!(!spool.join("tmp").exists());
+    assert!(spool.join("agent.stdout").is_file());
+    assert!(super::journal::load_record(dir.path(), &task_id)
+        .unwrap()
+        .is_some());
 }

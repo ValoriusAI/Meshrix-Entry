@@ -131,7 +131,7 @@ fn git_trim(repo: &Path, args: &[&str]) -> Option<String> {
     Some(value)
 }
 
-fn standalone_scratch_repo(repo: &Path) -> bool {
+pub(super) fn standalone_scratch_repo(repo: &Path) -> bool {
     let git = repo.join(".git");
     if !git.symlink_metadata().is_ok_and(|m| m.is_dir())
         || !git.join("config").symlink_metadata().is_ok_and(|m| m.is_file())
@@ -320,6 +320,359 @@ pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
         tree_sha,
         dirty,
     })
+}
+
+pub const HARVEST_COMMIT_MESSAGE: &str = "chore(harvest): automated post-turn worktree snapshot";
+const DEFAULT_HARVEST_AUTHOR_NAME: &str = "Meshrix Sandbox";
+const DEFAULT_HARVEST_AUTHOR_EMAIL: &str = "sandbox@meshrix.local";
+
+fn is_protected_harvest_path(rel: &str) -> bool {
+    let trimmed = rel.trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| *part == ".git" || *part == ".gitmodules" || *part == "..")
+    {
+        return true;
+    }
+    for sub in crate::sandbox::PROTECTED_WORKSPACE_SUBPATHS {
+        if trimmed == *sub || trimmed.starts_with(&format!("{sub}/")) {
+            return true;
+        }
+    }
+    for lit in crate::sandbox::PROTECTED_WORKSPACE_LITERALS {
+        if trimmed == *lit {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ignorable_untracked_junk(rel: &str, full_path: &Path) -> bool {
+    let file_name = Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if file_name == ".DS_Store" {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(full_path) {
+            let ft = meta.file_type();
+            if ft.is_socket() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device() {
+                return true;
+            }
+        }
+    }
+    let _ = full_path;
+    false
+}
+
+fn symlink_stays_within_repo(canonical_repo: &Path, link_path: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(link_path) else {
+        return false;
+    };
+    if target.is_absolute() {
+        return false;
+    }
+    let Some(parent) = link_path.parent() else {
+        return false;
+    };
+    // Lexically normalize `parent / target` and ensure it never steps above
+    // `canonical_repo` or into `.git`.
+    let joined = parent.join(&target);
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return false;
+                }
+            }
+            std::path::Component::Normal(name) => normalized.push(name),
+        }
+    }
+    let Ok(rel) = normalized.strip_prefix(canonical_repo) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if is_protected_harvest_path(&rel_str) {
+        return false;
+    }
+    // If the target exists, verify its canonical path also stays inside repo.
+    if let Ok(canon_target) = std::fs::canonicalize(&joined) {
+        if !canon_target.starts_with(canonical_repo) {
+            return false;
+        }
+        if let Ok(canon_rel) = canon_target.strip_prefix(canonical_repo) {
+            let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+            if is_protected_harvest_path(&canon_rel_str) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn contains_nested_git_dir(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" || name == ".gitmodules" {
+            return true;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() && contains_nested_git_dir(&path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn index_has_gitlink(repo_dir: &Path) -> bool {
+    let Ok(out) = local_git()
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["ls-files", "--stage"])
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.starts_with("160000 "))
+}
+
+fn harvest_author_identity() -> (String, String) {
+    let read_cfg = |key: &str| -> Option<String> {
+        let out = Command::new("git")
+            .args(["config", "--global", "--get", key])
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let val = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        (!val.is_empty() && val.len() <= 256 && !val.chars().any(char::is_control)).then_some(val)
+    };
+    if let (Some(name), Some(email)) = (read_cfg("user.name"), read_cfg("user.email")) {
+        if email.contains('@') && !email.chars().any(char::is_whitespace) {
+            return (name, email);
+        }
+    }
+    (
+        DEFAULT_HARVEST_AUTHOR_NAME.to_owned(),
+        DEFAULT_HARVEST_AUTHOR_EMAIL.to_owned(),
+    )
+}
+
+/// Automatically stage and commit safe uncommitted worktree edits left behind
+/// when a Worker finishes with `stopReason == "end_turn"`.
+///
+/// Fails closed (returns `None` so publication rejects with
+/// `publication_dirty_tree`) if the repository is not standalone, is detached
+/// or on a protected branch, mismatches `header`, or contains any escaping
+/// symlink, protected self-escalation path (`.git/hooks`, `.git/config`,
+/// `.codex`, `.claude`, `.env*`, etc.), or nested `.git`/submodule escape.
+pub fn harvest_dirty_scratch_repo(
+    work_dir: &Path,
+    header: Option<&DispatchRepoHeader>,
+) -> Option<ScratchRepoState> {
+    let state = inspect_scratch_repo(work_dir)?;
+    if !state.dirty {
+        return Some(state);
+    }
+    if state.branch.is_empty()
+        || is_protected_branch(&state.branch)
+        || state.default_branch.as_deref() == Some(state.branch.as_str())
+    {
+        return None;
+    }
+    if let Some(hdr) = header {
+        if !matches_resource(&state, hdr) {
+            return None;
+        }
+    }
+    let repo_dir = &state.repo_dir;
+    if !standalone_scratch_repo(repo_dir) || index_has_gitlink(repo_dir) {
+        return None;
+    }
+    let canonical_repo = std::fs::canonicalize(repo_dir).ok()?;
+
+    let status_out = local_git()
+        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .output()
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+
+    let mut entries = status_out.stdout.split(|b| *b == 0).peekable();
+    let mut junk_to_unlink: Vec<PathBuf> = Vec::new();
+    while let Some(raw) = entries.next() {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = std::str::from_utf8(raw).ok()?;
+        if line.len() < 4 {
+            return None;
+        }
+        let status_code = &line[..2];
+        let rel = &line[3..];
+        let is_rename_or_copy = status_code.as_bytes()[0] == b'R'
+            || status_code.as_bytes()[0] == b'C'
+            || status_code.as_bytes()[1] == b'R'
+            || status_code.as_bytes()[1] == b'C';
+        let orig_rel = if is_rename_or_copy {
+            let orig_raw = entries.next()?;
+            Some(std::str::from_utf8(orig_raw).ok()?)
+        } else {
+            None
+        };
+
+        if is_protected_harvest_path(rel)
+            || orig_rel.is_some_and(is_protected_harvest_path)
+        {
+            return None;
+        }
+
+        let full_path = canonical_repo.join(rel);
+        // Check ancestor components within repo for symlink escapes.
+        let mut cursor = canonical_repo.clone();
+        let rel_path = Path::new(rel);
+        let components: Vec<_> = rel_path.components().collect();
+        for (i, comp) in components.iter().enumerate() {
+            let std::path::Component::Normal(part) = comp else {
+                return None;
+            };
+            cursor.push(part);
+            if i + 1 < components.len() {
+                if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
+            if meta.file_type().is_symlink() {
+                if !symlink_stays_within_repo(&canonical_repo, &full_path) {
+                    return None;
+                }
+            } else if meta.is_dir() {
+                if contains_nested_git_dir(&full_path) {
+                    return None;
+                }
+            } else if status_code == "??" && is_ignorable_untracked_junk(rel, &full_path) {
+                junk_to_unlink.push(full_path);
+                continue;
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    let ft = meta.file_type();
+                    if ft.is_socket()
+                        || ft.is_fifo()
+                        || ft.is_char_device()
+                        || ft.is_block_device()
+                    {
+                        if status_code == "??" {
+                            junk_to_unlink.push(full_path);
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    for junk in junk_to_unlink {
+        let _ = std::fs::remove_file(&junk);
+    }
+
+    let add_out = local_git()
+        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["add", "-A", "--", ".", ":!**/.DS_Store"])
+        .output()
+        .ok()?;
+    if !add_out.status.success() {
+        return None;
+    }
+
+    if index_has_gitlink(repo_dir) {
+        let _ = local_git()
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["reset", "-q"])
+            .output();
+        return None;
+    }
+
+    let has_staged = !local_git()
+        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["diff", "--cached", "--quiet"])
+        .status()
+        .ok()?
+        .success();
+
+    if has_staged {
+        let (author_name, author_email) = harvest_author_identity();
+        let commit_out = local_git()
+            .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+            .env("GIT_AUTHOR_NAME", &author_name)
+            .env("GIT_AUTHOR_EMAIL", &author_email)
+            .env("GIT_COMMITTER_NAME", &author_name)
+            .env("GIT_COMMITTER_EMAIL", &author_email)
+            .arg("-C")
+            .arg(repo_dir)
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                HARVEST_COMMIT_MESSAGE,
+            ])
+            .output()
+            .ok()?;
+        if !commit_out.status.success() {
+            return None;
+        }
+    }
+
+    let refreshed = inspect_scratch_repo(work_dir)?;
+    (!refreshed.dirty).then_some(refreshed)
 }
 
 pub(super) fn matches_resource(repo: &ScratchRepoState, header: &DispatchRepoHeader) -> bool {
@@ -2020,6 +2373,103 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
             outcome_bad.error_code.as_deref(),
             Some("publication_invalid_result")
         );
+    }
+
+    #[test]
+    fn harvest_dirty_scratch_repo_commits_safe_changes_and_drops_ds_store() {
+        let input = json!({"workContext": work_context()});
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+        let (tmp, repo) = make_scratch_repo(&header.plan_branch, false);
+        run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+        let before = inspect_scratch_repo(tmp.path()).unwrap();
+        assert!(!before.dirty);
+
+        // Agent edits a tracked file, adds a new source file, and leaves `.DS_Store`.
+        fs::write(repo.join("README.md"), "agent edit\n").unwrap();
+        fs::write(repo.join("new_module.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        fs::write(repo.join(".DS_Store"), "finder junk").unwrap();
+        assert!(inspect_scratch_repo(tmp.path()).unwrap().dirty);
+
+        let harvested = harvest_dirty_scratch_repo(tmp.path(), Some(&header))
+            .expect("safe uncommitted edits should auto-harvest");
+        assert!(!harvested.dirty);
+        assert_ne!(harvested.commit_sha, before.commit_sha);
+        assert!(harvested.base_sha.is_some());
+        assert!(!repo.join(".DS_Store").exists());
+        let subject = git_trim(&repo, &["log", "-1", "--format=%s"]).unwrap();
+        assert_eq!(subject, HARVEST_COMMIT_MESSAGE);
+        assert!(standalone_scratch_repo(&repo));
+    }
+
+    #[test]
+    fn harvest_dirty_scratch_repo_rejects_escaping_symlinks_hooks_and_submodules() {
+        let input = json!({"workContext": work_context()});
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+
+        // 1. Absolute symlink escaping repo.
+        {
+            let (tmp, repo) = make_scratch_repo(&header.plan_branch, false);
+            run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+            std::os::unix::fs::symlink("/etc/hosts", repo.join("leak")).unwrap();
+            assert!(harvest_dirty_scratch_repo(tmp.path(), Some(&header)).is_none());
+            assert!(inspect_scratch_repo(tmp.path()).unwrap().dirty);
+        }
+
+        // 2. Relative symlink stepping above repo root.
+        {
+            let (tmp, repo) = make_scratch_repo(&header.plan_branch, false);
+            run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+            fs::write(tmp.path().join("outside.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink("../outside.txt", repo.join("rel-leak")).unwrap();
+            assert!(harvest_dirty_scratch_repo(tmp.path(), Some(&header)).is_none());
+        }
+
+        // 3. Symlink targeting `.git/config` inside repo.
+        {
+            let (tmp, repo) = make_scratch_repo(&header.plan_branch, false);
+            run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+            std::os::unix::fs::symlink(".git/config", repo.join("cfg-link")).unwrap();
+            assert!(harvest_dirty_scratch_repo(tmp.path(), Some(&header)).is_none());
+        }
+
+        // 4. Protected self-escalation path (`.codex/config.toml`, `.env`).
+        for blocked in [".codex/config.toml", ".claude/settings.json", ".env", ".gitmodules"] {
+            let (tmp, repo) = make_scratch_repo(&header.plan_branch, false);
+            run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+            let dst = repo.join(blocked);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&dst, "escalate").unwrap();
+            assert!(
+                harvest_dirty_scratch_repo(tmp.path(), Some(&header)).is_none(),
+                "expected harvest to reject protected path {blocked}"
+            );
+        }
+
+        // 5. Nested `.git` repository / submodule escape.
+        {
+            let (tmp, repo) = make_scratch_repo(&header.plan_branch, false);
+            run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+            let nested = repo.join("submod");
+            fs::create_dir_all(&nested).unwrap();
+            run_git(&nested, &["init", "-q", "-b", "main"]);
+            fs::write(nested.join("a.txt"), "x").unwrap();
+            assert!(harvest_dirty_scratch_repo(tmp.path(), Some(&header)).is_none());
+        }
+
+        // 6. Protected branch (`main`) and detached HEAD must be refused.
+        {
+            let (tmp, repo) = make_scratch_repo("main", false);
+            fs::write(repo.join("edit.txt"), "nope").unwrap();
+            assert!(harvest_dirty_scratch_repo(tmp.path(), None).is_none());
+        }
+        {
+            let (tmp, repo) = make_scratch_repo(&header.plan_branch, false);
+            run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+            fs::write(repo.join("edit.txt"), "nope").unwrap();
+            assert!(harvest_dirty_scratch_repo(tmp.path(), None).is_none());
+        }
     }
 }
 
