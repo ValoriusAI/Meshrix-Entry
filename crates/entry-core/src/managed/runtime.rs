@@ -3536,7 +3536,7 @@ fn git_task_prompt(target: &Value, task: &str, evaluator: bool) -> String {
     } else {
         "Work only in ./repo under this sandbox's current scratch directory. If absent, clone the signed Git resource there \
          using only permitted sandbox access, with the exact url as origin and no redirects, credential helpers or submodules. Use the specified branch from origin if present; \
-         otherwise create it from baseCommit or, if omitted, origin's default branch. Preserve origin's default branch ref. \
+         otherwise create it from baseCommit or, if omitted, origin/nightly if present (falling back to origin's default branch). Preserve origin's default branch ref. \
          If a checkout already exists, reuse it in place and preserve all work. Never overwrite, reset, force, clean or re-clone it. \
          Before editing verify origin, branch and that HEAD descends from baseCommit when supplied. \
          Stop and report any mismatch or blocked access. Commit the requested changes locally and leave the tree clean; never push or publish."

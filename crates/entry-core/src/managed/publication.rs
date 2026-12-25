@@ -28,7 +28,7 @@ use crate::custody::{select_custody_adapter, CustodyOptions, CustodyPreference};
 
 use super::config::{PublicationBridgeSettings, DEFAULT_PUBLICATION_CREDENTIAL_ENV};
 
-const PROTECTED_BRANCHES: &[&str] = &["main", "master", "release", "stable"];
+const PROTECTED_BRANCHES: &[&str] = &["main", "master", "release", "stable", "nightly"];
 pub const MAX_REPLY_BYTES: u64 = 64 * 1024;
 const REPO_DIR_ENV: &str = "MESHRIX_PUBLICATION_REPO_DIR";
 const BRANCH_ENV: &str = "MESHRIX_PUBLICATION_BRANCH";
@@ -293,11 +293,23 @@ pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
     .map(|s| !s.is_empty())
     .unwrap_or(true);
     let default_branch = resolve_default_branch(&repo_dir, &branch);
-    let base_sha = default_branch.as_deref().and_then(|def| {
-        let remote_ref = format!("refs/remotes/origin/{def}");
-        let base = git_trim(&repo_dir, &["merge-base", &remote_ref, &commit_sha])?;
-        (valid_commit_id(&base) && base != commit_sha).then_some(base)
-    });
+    let base_sha = {
+        let mut candidates = Vec::new();
+        if !branch.is_empty() && !is_protected_branch(&branch) {
+            candidates.push(branch.clone());
+        }
+        if default_branch.as_deref() != Some("nightly") {
+            candidates.push("nightly".to_owned());
+        }
+        if let Some(def) = &default_branch {
+            candidates.push(def.clone());
+        }
+        candidates.into_iter().find_map(|cand| {
+            let remote_ref = format!("refs/remotes/origin/{cand}");
+            let base = git_trim(&repo_dir, &["merge-base", &remote_ref, &commit_sha])?;
+            (valid_commit_id(&base) && base != commit_sha).then_some(base)
+        })
+    };
 
     Some(ScratchRepoState {
         repo_dir,
