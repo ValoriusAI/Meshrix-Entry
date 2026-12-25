@@ -256,11 +256,30 @@ fn resolve_default_branch(repo: &Path, current_branch: &str) -> Option<String> {
 /// repository and capture its HEAD commit, branch, base commit, and cleanliness.
 /// Never touches host checkouts or credentials; returns `None` if absent or ambiguous.
 pub fn inspect_scratch_repo(work_dir: &Path) -> Option<ScratchRepoState> {
+    inspect_scratch_repo_for_header(work_dir, None)
+}
+
+/// Inspect a workspace-unbound task's scratch work directory, preferring the
+/// pre-staged `./repo` checkout when a signed Git resource header is known and
+/// `./repo`'s origin matches that resource so sibling reference checkouts
+/// (e.g. `work/Meshrix.js`) never trigger a false `publication_target_mismatch`.
+pub fn inspect_scratch_repo_for_header(
+    work_dir: &Path,
+    header: Option<&DispatchRepoHeader>,
+) -> Option<ScratchRepoState> {
     if !work_dir.symlink_metadata().ok()?.is_dir() {
         return None;
     }
     let repo_dir = if work_dir.join(".git").try_exists().ok()? {
         work_dir.to_path_buf()
+    } else if header.is_some_and(|h| {
+        let candidate = work_dir.join("repo");
+        candidate.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && candidate.join(".git").try_exists().ok().unwrap_or(false)
+            && standalone_scratch_repo(&candidate)
+            && origin_matches_header(&candidate, h)
+    }) {
+        work_dir.join("repo")
     } else {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(work_dir).ok()? {
@@ -657,7 +676,7 @@ pub(crate) fn sanitize_unpushed_commits_with_identity(
     header: Option<&DispatchRepoHeader>,
     replacement_identity: Option<&(String, String)>,
 ) -> Option<ScratchRepoState> {
-    let state = inspect_scratch_repo(work_dir)?;
+    let state = inspect_scratch_repo_for_header(work_dir, header)?;
     if state.dirty
         || state.branch.is_empty()
         || is_protected_branch(&state.branch)
@@ -837,7 +856,7 @@ pub(crate) fn sanitize_unpushed_commits_with_identity(
         return Some(state);
     }
 
-    inspect_scratch_repo(work_dir)
+    inspect_scratch_repo_for_header(work_dir, header)
 }
 
 /// Automatically stage and commit safe uncommitted worktree edits left behind
@@ -852,47 +871,82 @@ pub fn harvest_dirty_scratch_repo(
     work_dir: &Path,
     header: Option<&DispatchRepoHeader>,
 ) -> Option<ScratchRepoState> {
-    let state = inspect_scratch_repo(work_dir)?;
+    harvest_dirty_scratch_repo_with_reason(work_dir, header).ok()
+}
+
+pub(super) fn harvest_dirty_scratch_repo_with_reason(
+    work_dir: &Path,
+    header: Option<&DispatchRepoHeader>,
+) -> std::result::Result<ScratchRepoState, String> {
+    let state = inspect_scratch_repo_for_header(work_dir, header)
+        .ok_or_else(|| "auto-harvest skipped: scratch repository could not be verified".to_owned())?;
     if !state.dirty {
-        return Some(state);
+        return Ok(state);
     }
-    if state.branch.is_empty()
-        || is_protected_branch(&state.branch)
+    if state.branch.is_empty() {
+        return Err("auto-harvest refused: HEAD is detached".to_owned());
+    }
+    if is_protected_branch(&state.branch)
         || state.default_branch.as_deref() == Some(state.branch.as_str())
     {
-        return None;
+        return Err(format!(
+            "auto-harvest refused: protected branch {}",
+            state.branch
+        ));
     }
     if let Some(hdr) = header {
         if !matches_resource(&state, hdr) {
-            return None;
+            return Err("auto-harvest refused: checkout does not match signed Git resource".to_owned());
         }
     }
     let repo_dir = &state.repo_dir;
-    if !standalone_scratch_repo(repo_dir) || index_has_gitlink(repo_dir) {
-        return None;
+    if !standalone_scratch_repo(repo_dir) {
+        return Err("auto-harvest refused: repository is not standalone".to_owned());
     }
-    let canonical_repo = std::fs::canonicalize(repo_dir).ok()?;
+    if index_has_gitlink(repo_dir) {
+        return Err("auto-harvest refused: index contains gitlink/submodule entry".to_owned());
+    }
+    let canonical_repo = std::fs::canonicalize(repo_dir)
+        .map_err(|_| "auto-harvest failed: could not canonicalize repository path".to_owned())?;
 
     let status_out = local_git()
-        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            repo_dir
+                .parent()
+                .ok_or_else(|| "auto-harvest failed: missing repo parent".to_owned())?,
+        )
         .arg("-C")
         .arg(repo_dir)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
         .output()
-        .ok()?;
+        .map_err(|_| "auto-harvest failed: could not inspect git status".to_owned())?;
     if !status_out.status.success() {
-        return None;
+        return Err("auto-harvest failed: git status exited nonzero".to_owned());
     }
 
     let mut entries = status_out.stdout.split(|b| *b == 0).peekable();
     let mut junk_to_unlink: Vec<PathBuf> = Vec::new();
+    let safe_label = |rel: &str| -> String {
+        let first = rel
+            .trim_start_matches("./")
+            .split('/')
+            .next()
+            .unwrap_or("entry");
+        first
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .take(64)
+            .collect()
+    };
     while let Some(raw) = entries.next() {
         if raw.is_empty() {
             continue;
         }
-        let line = std::str::from_utf8(raw).ok()?;
+        let line = std::str::from_utf8(raw)
+            .map_err(|_| "auto-harvest refused: non-UTF-8 status path".to_owned())?;
         if line.len() < 4 {
-            return None;
+            return Err("auto-harvest refused: malformed git status entry".to_owned());
         }
         let status_code = &line[..2];
         let rel = &line[3..];
@@ -901,8 +955,13 @@ pub fn harvest_dirty_scratch_repo(
             || status_code.as_bytes()[1] == b'R'
             || status_code.as_bytes()[1] == b'C';
         let orig_rel = if is_rename_or_copy {
-            let orig_raw = entries.next()?;
-            Some(std::str::from_utf8(orig_raw).ok()?)
+            let orig_raw = entries
+                .next()
+                .ok_or_else(|| "auto-harvest refused: truncated rename entry".to_owned())?;
+            Some(
+                std::str::from_utf8(orig_raw)
+                    .map_err(|_| "auto-harvest refused: non-UTF-8 rename path".to_owned())?,
+            )
         } else {
             None
         };
@@ -910,7 +969,10 @@ pub fn harvest_dirty_scratch_repo(
         if is_protected_harvest_path(rel)
             || orig_rel.is_some_and(is_protected_harvest_path)
         {
-            return None;
+            return Err(format!(
+                "auto-harvest refused: protected path {}",
+                safe_label(rel)
+            ));
         }
 
         let full_path = canonical_repo.join(rel);
@@ -920,13 +982,19 @@ pub fn harvest_dirty_scratch_repo(
         let components: Vec<_> = rel_path.components().collect();
         for (i, comp) in components.iter().enumerate() {
             let std::path::Component::Normal(part) = comp else {
-                return None;
+                return Err(format!(
+                    "auto-harvest refused: unsafe path component in {}",
+                    safe_label(rel)
+                ));
             };
             cursor.push(part);
             if i + 1 < components.len() {
                 if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
                     if meta.file_type().is_symlink() {
-                        return None;
+                        return Err(format!(
+                            "auto-harvest refused: symlink ancestor in {}",
+                            safe_label(rel)
+                        ));
                     }
                 }
             }
@@ -935,16 +1003,36 @@ pub fn harvest_dirty_scratch_repo(
         if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
             if meta.file_type().is_symlink() {
                 if !symlink_stays_within_repo(&canonical_repo, &full_path) {
-                    return None;
+                    return Err(format!(
+                        "auto-harvest refused: escaping symlink {}",
+                        safe_label(rel)
+                    ));
                 }
             } else if meta.is_dir() {
                 if contains_nested_git_dir(&full_path) {
-                    return None;
+                    return Err(format!(
+                        "auto-harvest refused: nested .git repository in {}",
+                        safe_label(rel)
+                    ));
                 }
             } else if status_code == "??" && is_ignorable_untracked_junk(rel, &full_path) {
                 junk_to_unlink.push(full_path);
                 continue;
             } else {
+                // Untracked files inside a nested `.git` checkout are reported
+                // individually by `--untracked-files=all`; surface the top dir.
+                if status_code == "??" {
+                    if let Some(first_comp) = rel.trim_start_matches("./").split('/').next() {
+                        if first_comp != rel
+                            && contains_nested_git_dir(&canonical_repo.join(first_comp))
+                        {
+                            return Err(format!(
+                                "auto-harvest refused: nested .git repository in {}",
+                                safe_label(rel)
+                            ));
+                        }
+                    }
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::FileTypeExt;
@@ -958,7 +1046,10 @@ pub fn harvest_dirty_scratch_repo(
                             junk_to_unlink.push(full_path);
                             continue;
                         }
-                        return None;
+                        return Err(format!(
+                            "auto-harvest refused: special file {}",
+                            safe_label(rel)
+                        ));
                     }
                 }
             }
@@ -970,14 +1061,19 @@ pub fn harvest_dirty_scratch_repo(
     }
 
     let add_out = local_git()
-        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            repo_dir
+                .parent()
+                .ok_or_else(|| "auto-harvest failed: missing repo parent".to_owned())?,
+        )
         .arg("-C")
         .arg(repo_dir)
         .args(["add", "-A", "--", ".", ":!**/.DS_Store"])
         .output()
-        .ok()?;
+        .map_err(|_| "auto-harvest failed: could not execute git add".to_owned())?;
     if !add_out.status.success() {
-        return None;
+        return Err("auto-harvest failed: git add exited nonzero".to_owned());
     }
 
     if index_has_gitlink(repo_dir) {
@@ -986,22 +1082,32 @@ pub fn harvest_dirty_scratch_repo(
             .arg(repo_dir)
             .args(["reset", "-q"])
             .output();
-        return None;
+        return Err("auto-harvest refused: staged gitlink/submodule entry".to_owned());
     }
 
     let has_staged = !local_git()
-        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            repo_dir
+                .parent()
+                .ok_or_else(|| "auto-harvest failed: missing repo parent".to_owned())?,
+        )
         .arg("-C")
         .arg(repo_dir)
         .args(["diff", "--cached", "--quiet"])
         .status()
-        .ok()?
+        .map_err(|_| "auto-harvest failed: could not inspect staged diff".to_owned())?
         .success();
 
     if has_staged {
         let (author_name, author_email) = harvest_author_identity();
         let commit_out = local_git()
-            .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                repo_dir
+                    .parent()
+                    .ok_or_else(|| "auto-harvest failed: missing repo parent".to_owned())?,
+            )
             .env("GIT_AUTHOR_NAME", &author_name)
             .env("GIT_AUTHOR_EMAIL", &author_email)
             .env("GIT_COMMITTER_NAME", &author_name)
@@ -1018,14 +1124,19 @@ pub fn harvest_dirty_scratch_repo(
                 HARVEST_COMMIT_MESSAGE,
             ])
             .output()
-            .ok()?;
+            .map_err(|_| "auto-harvest failed: could not execute git commit".to_owned())?;
         if !commit_out.status.success() {
-            return None;
+            return Err("auto-harvest failed: git commit exited nonzero".to_owned());
         }
     }
 
-    let refreshed = inspect_scratch_repo(work_dir)?;
-    (!refreshed.dirty).then_some(refreshed)
+    let refreshed = inspect_scratch_repo_for_header(work_dir, header)
+        .ok_or_else(|| "auto-harvest failed: could not re-inspect scratch repository".to_owned())?;
+    if refreshed.dirty {
+        Err("auto-harvest incomplete: repository still has uncommitted changes".to_owned())
+    } else {
+        Ok(refreshed)
+    }
 }
 
 fn is_candidate_realign_branch(branch: &str) -> bool {
@@ -1059,22 +1170,43 @@ pub fn realign_scratch_branch(
     work_dir: &Path,
     header: &DispatchRepoHeader,
 ) -> Option<ScratchRepoState> {
-    let state = inspect_scratch_repo(work_dir)?;
+    realign_scratch_branch_with_reason(work_dir, header).0
+}
+
+pub(super) fn realign_scratch_branch_with_reason(
+    work_dir: &Path,
+    header: &DispatchRepoHeader,
+) -> (Option<ScratchRepoState>, Option<String>) {
+    let Some(state) = inspect_scratch_repo_for_header(work_dir, Some(header)) else {
+        return (
+            None,
+            Some("scratch repository could not be verified".to_owned()),
+        );
+    };
     let target_branch = &header.plan_branch;
     if !is_candidate_realign_branch(target_branch) || state.branch == *target_branch {
-        return Some(state);
+        return (Some(state), None);
     }
 
     let repo_dir = &state.repo_dir;
-    if !standalone_scratch_repo(repo_dir) || !origin_matches_header(repo_dir, header) {
-        return Some(state);
+    if !standalone_scratch_repo(repo_dir) {
+        return (Some(state), Some("repository is not standalone".to_owned()));
+    }
+    if !origin_matches_header(repo_dir, header) {
+        return (
+            Some(state),
+            Some("origin remote URL does not match signed Git resource".to_owned()),
+        );
     }
 
     let target_base = if let Some(base) = header.base_commit.as_deref() {
         if !valid_commit_id(base)
             || git_trim(repo_dir, &["cat-file", "-t", base]).as_deref() != Some("commit")
         {
-            return Some(state);
+            return (
+                Some(state),
+                Some("signed baseCommit is missing from scratch repository".to_owned()),
+            );
         }
         base.to_owned()
     } else if let Some(remote_tip) = git_trim(
@@ -1092,7 +1224,7 @@ pub fn realign_scratch_branch(
     } else if let Some(base) = state.base_sha.as_deref() {
         base.to_owned()
     } else if let Some(def) = state.default_branch.as_deref() {
-        git_trim(
+        match git_trim(
             repo_dir,
             &[
                 "rev-parse",
@@ -1101,9 +1233,19 @@ pub fn realign_scratch_branch(
                 &format!("refs/remotes/origin/{def}^{{commit}}"),
             ],
         )
-        .filter(|sha| valid_commit_id(sha))?
+        .filter(|sha| valid_commit_id(sha))
+        {
+            Some(sha) => sha,
+            None => {
+                let reason = format!("origin/{def} ref is unavailable");
+                return (Some(state), Some(reason));
+            }
+        }
     } else {
-        return Some(state);
+        return (
+            Some(state),
+            Some("no base commit available to realign candidate branch".to_owned()),
+        );
     };
 
     // Case (a): target_base is an ancestor of HEAD (and either HEAD advanced or
@@ -1115,33 +1257,55 @@ pub fn realign_scratch_branch(
     .is_some();
     if base_is_ancestor {
         if state.commit_sha == target_base && !state.dirty {
-            return Some(state);
+            return (Some(state), None);
         }
-        let ok = local_git()
-            .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
-            .arg("-C")
-            .arg(repo_dir)
-            .args(["checkout", "-q", "-B", target_branch])
-            .status()
-            .ok()?
-            .success();
+        let ok = repo_dir
+            .parent()
+            .and_then(|parent| {
+                local_git()
+                    .env("GIT_CEILING_DIRECTORIES", parent)
+                    .arg("-C")
+                    .arg(repo_dir)
+                    .args(["checkout", "-q", "-B", target_branch])
+                    .status()
+                    .ok()
+            })
+            .is_some_and(|s| s.success());
         if !ok {
-            return Some(state);
+            return (
+                Some(state),
+                Some(format!("failed to checkout candidate branch {target_branch}")),
+            );
         }
-        return inspect_scratch_repo(work_dir);
+        return (inspect_scratch_repo_for_header(work_dir, Some(header)), None);
     }
 
     // Case (b): HEAD diverged from target_base (e.g. Agent checked out `main`
     // while `cand/plan_*` already had prior plan commits). Only rebase a clean
     // working tree with real new commits above `merge_base`.
     if state.dirty {
-        return Some(state);
+        let reason = format!(
+            "branch {} diverged from {target_branch} with uncommitted changes",
+            state.branch
+        );
+        return (Some(state), Some(reason));
     }
-    let merge_base = git_trim(repo_dir, &["merge-base", &target_base, "HEAD"])
-        .filter(|sha| valid_commit_id(sha))?;
+    let Some(merge_base) = git_trim(repo_dir, &["merge-base", &target_base, "HEAD"])
+        .filter(|sha| valid_commit_id(sha))
+    else {
+        let reason = format!(
+            "branch {} shares no merge-base with {target_branch}",
+            state.branch
+        );
+        return (Some(state), Some(reason));
+    };
     if merge_base == state.commit_sha {
         // Agent is strictly behind target_base with zero new commits.
-        return Some(state);
+        let reason = format!(
+            "branch {} is behind {target_branch} with no new commits",
+            state.branch
+        );
+        return (Some(state), Some(reason));
     }
 
     let orig_branch = state.branch.clone();
@@ -1164,43 +1328,55 @@ pub fn realign_scratch_branch(
     };
 
     // Detach before rebasing so we never rewrite local `main` or other refs.
-    if !local_git()
-        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["checkout", "-q", "--detach", &orig_head])
-        .status()
-        .ok()?
-        .success()
-    {
-        return Some(state);
+    let detached = repo_dir
+        .parent()
+        .and_then(|parent| {
+            local_git()
+                .env("GIT_CEILING_DIRECTORIES", parent)
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["checkout", "-q", "--detach", &orig_head])
+                .status()
+                .ok()
+        })
+        .is_some_and(|s| s.success());
+    if !detached {
+        return (
+            Some(state),
+            Some("failed to detach HEAD before branch realignment rebase".to_owned()),
+        );
     }
 
     let (committer_name, committer_email) = harvest_author_identity();
-    let rebase_ok = local_git()
-        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
-        .env("GIT_EDITOR", "true")
-        .env("GIT_SEQUENCE_EDITOR", "true")
-        .env("GIT_COMMITTER_NAME", &committer_name)
-        .env("GIT_COMMITTER_EMAIL", &committer_email)
-        .arg("-C")
-        .arg(repo_dir)
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "rerere.enabled=false",
-            "rebase",
-            "-q",
-            "--onto",
-            &target_base,
-            &merge_base,
-            "HEAD",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
+    let rebase_ok = repo_dir
+        .parent()
+        .and_then(|parent| {
+            local_git()
+                .env("GIT_CEILING_DIRECTORIES", parent)
+                .env("GIT_EDITOR", "true")
+                .env("GIT_SEQUENCE_EDITOR", "true")
+                .env("GIT_COMMITTER_NAME", &committer_name)
+                .env("GIT_COMMITTER_EMAIL", &committer_email)
+                .arg("-C")
+                .arg(repo_dir)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "rerere.enabled=false",
+                    "rebase",
+                    "-q",
+                    "--empty=drop",
+                    "--onto",
+                    &target_base,
+                    &merge_base,
+                    "HEAD",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()
+        })
         .is_some_and(|s| s.success());
 
     if !rebase_ok {
@@ -1212,7 +1388,17 @@ pub fn realign_scratch_branch(
             .stderr(Stdio::null())
             .status();
         restore_original(repo_dir);
-        return inspect_scratch_repo(work_dir);
+        return (
+            inspect_scratch_repo_for_header(work_dir, Some(header)),
+            Some(format!(
+                "rebase conflict realigning {} onto origin/{target_branch}",
+                if orig_branch.is_empty() {
+                    "detached HEAD"
+                } else {
+                    orig_branch.as_str()
+                }
+            )),
+        );
     }
 
     let rebased_head = match git_trim(repo_dir, &["rev-parse", "--verify", "HEAD^{commit}"])
@@ -1230,24 +1416,36 @@ pub fn realign_scratch_branch(
         }
         _ => {
             restore_original(repo_dir);
-            return inspect_scratch_repo(work_dir);
+            return (
+                inspect_scratch_repo_for_header(work_dir, Some(header)),
+                Some(format!(
+                    "rebased branch did not advance beyond {target_branch}"
+                )),
+            );
         }
     };
 
-    if !local_git()
-        .env("GIT_CEILING_DIRECTORIES", repo_dir.parent()?)
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["checkout", "-q", "-B", target_branch, &rebased_head])
-        .status()
-        .ok()?
-        .success()
-    {
+    let checked_out = repo_dir
+        .parent()
+        .and_then(|parent| {
+            local_git()
+                .env("GIT_CEILING_DIRECTORIES", parent)
+                .arg("-C")
+                .arg(repo_dir)
+                .args(["checkout", "-q", "-B", target_branch, &rebased_head])
+                .status()
+                .ok()
+        })
+        .is_some_and(|s| s.success());
+    if !checked_out {
         restore_original(repo_dir);
-        return inspect_scratch_repo(work_dir);
+        return (
+            inspect_scratch_repo_for_header(work_dir, Some(header)),
+            Some(format!("failed to update {target_branch} to rebased HEAD")),
+        );
     }
 
-    inspect_scratch_repo(work_dir)
+    (inspect_scratch_repo_for_header(work_dir, Some(header)), None)
 }
 
 pub(super) fn matches_resource(repo: &ScratchRepoState, header: &DispatchRepoHeader) -> bool {
@@ -3988,6 +4186,75 @@ exec sleep 60
             assert!(!repo.join(".git/rebase-apply").exists());
             assert!(!matches_resource(&after, &header));
         }
+    }
+
+    #[test]
+    fn inspect_scratch_repo_for_header_ignores_sibling_reference_checkout() {
+        let input = json!({"workContext": work_context()});
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+        let (tmp, repo) = make_scratch_repo(&header.plan_branch, true);
+        run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+
+        // Sibling checkout inside work/ (e.g. `work/Meshrix.js`) makes naive
+        // single-repo scan ambiguous, while header-scoped inspection still
+        // resolves the authoritative `work/repo` checkout cleanly.
+        let sibling = tmp.path().join("Meshrix.js");
+        fs::create_dir(&sibling).unwrap();
+        run_git(&sibling, &["init", "-q", "-b", "main"]);
+
+        assert!(inspect_scratch_repo(tmp.path()).is_none());
+        let resolved = inspect_scratch_repo_for_header(tmp.path(), Some(&header))
+            .expect("header-scoped inspect should resolve work/repo");
+        assert_eq!(resolved.repo_dir, repo);
+        assert_eq!(resolved.branch, header.plan_branch);
+        assert!(matches_resource(&resolved, &header));
+    }
+
+    #[test]
+    fn harvest_and_realign_report_diagnostic_reasons_on_refusal_or_conflict() {
+        let input = json!({"workContext": work_context()});
+        let header = parse_dispatch_repo_header_from_input(&input).unwrap();
+        let (tmp, repo) = make_scratch_repo(&header.plan_branch, true);
+        run_git(&repo, &["remote", "add", "origin", &header.repo_url]);
+
+        let nested = repo.join(".licoup-ref");
+        fs::create_dir_all(&nested).unwrap();
+        run_git(&nested, &["init", "-q", "-b", "main"]);
+        fs::write(nested.join("README.md"), "ref\n").unwrap();
+
+        let err = harvest_dirty_scratch_repo_with_reason(tmp.path(), Some(&header))
+            .expect_err("nested .git checkout must fail closed");
+        assert!(
+            err.contains("nested .git") && err.contains(".licoup-ref"),
+            "unexpected reason: {err}"
+        );
+
+        let mut conflict_input = json!({"workContext": work_context()});
+        conflict_input["workContext"]["resource"]["branch"] = json!("cand/plan_reason");
+        let (tmp2, repo2) = make_scratch_repo("main", false);
+        run_git(&repo2, &["checkout", "-qb", "cand/plan_reason"]);
+        fs::write(repo2.join("README.md"), "plan line\n").unwrap();
+        run_git(&repo2, &["commit", "-qam", "plan"]);
+        let plan_base = git_trim(&repo2, &["rev-parse", "HEAD"]).unwrap();
+        run_git(
+            &repo2,
+            &["update-ref", "refs/remotes/origin/cand/plan_reason", &plan_base],
+        );
+        conflict_input["workContext"]["resource"]["baseCommit"] = json!(plan_base);
+        let ch = parse_dispatch_repo_header_from_input(&conflict_input).unwrap();
+        run_git(&repo2, &["remote", "add", "origin", &ch.repo_url]);
+        run_git(&repo2, &["checkout", "-q", "main"]);
+        fs::write(repo2.join("README.md"), "main line\n").unwrap();
+        run_git(&repo2, &["commit", "-qam", "main"]);
+
+        let (after, reason) = realign_scratch_branch_with_reason(tmp2.path(), &ch);
+        assert_eq!(after.unwrap().branch, "main");
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("rebase conflict") && r.contains("cand/plan_reason")),
+            "unexpected realign reason: {reason:?}"
+        );
     }
 }
 

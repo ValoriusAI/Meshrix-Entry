@@ -2356,10 +2356,16 @@ impl Lane {
                             settlement.published = Some(header.clone());
                             (ManagedTaskOutcomeState::Succeeded, None)
                         } else if outcome.uncertain() {
-                            (
-                                ManagedTaskOutcomeState::Unknown,
-                                Some("managed_execution_unknown".to_string()),
-                            )
+                            let code = if outcome.published_sha.is_none() {
+                                outcome
+                                    .error_code
+                                    .clone()
+                                    .filter(|c| c.starts_with("publication_"))
+                                    .unwrap_or_else(|| "managed_execution_unknown".to_string())
+                            } else {
+                                "managed_execution_unknown".to_string()
+                            };
+                            (ManagedTaskOutcomeState::Unknown, Some(code))
                         } else {
                             (ManagedTaskOutcomeState::Failed, outcome.error_code.clone())
                         };
@@ -2771,54 +2777,74 @@ impl Lane {
         if state == ManagedTaskOutcomeState::Succeeded && workspace_unbound {
             let work_dir = agent_spool.join("work");
             let inspect_dir = work_dir.clone();
+            let inspect_hdr = dispatch_header.cloned();
             if let Ok(Some(mut repo_state)) = self
-                .blocking(move || Ok(super::publication::inspect_scratch_repo(&inspect_dir)))
+                .blocking(move || {
+                    Ok(super::publication::inspect_scratch_repo_for_header(
+                        &inspect_dir,
+                        inspect_hdr.as_ref(),
+                    ))
+                })
                 .await
             {
+                let mut diag_reason: Option<String> = None;
                 if pub_eligible && stop_reason == "end_turn" && !local_cancel {
                     if let Some(realign_hdr) = dispatch_header.cloned() {
                         let realign_dir = work_dir.clone();
-                        if let Ok(Some(realigned)) = self
+                        if let Ok((maybe_realigned, reason)) = self
                             .blocking(move || {
-                                Ok(super::publication::realign_scratch_branch(
+                                Ok(super::publication::realign_scratch_branch_with_reason(
                                     &realign_dir,
                                     &realign_hdr,
                                 ))
                             })
                             .await
                         {
-                            repo_state = realigned;
+                            if let Some(realigned) = maybe_realigned {
+                                repo_state = realigned;
+                            }
+                            if reason.is_some() {
+                                diag_reason = reason;
+                            }
                         }
                     }
                     if repo_state.dirty {
                         let harvest_dir = work_dir.clone();
                         let harvest_hdr = dispatch_header.cloned();
-                        if let Ok(Some(harvested)) = self
+                        if let Ok(harvest_result) = self
                             .blocking(move || {
-                                Ok(super::publication::harvest_dirty_scratch_repo(
+                                Ok(super::publication::harvest_dirty_scratch_repo_with_reason(
                                     &harvest_dir,
                                     harvest_hdr.as_ref(),
                                 ))
                             })
                             .await
                         {
-                            repo_state = harvested;
+                            match harvest_result {
+                                Ok(harvested) => repo_state = harvested,
+                                Err(reason) => diag_reason = Some(reason),
+                            }
                         }
                     }
                     if !repo_state.dirty {
                         if let Some(realign_hdr) = dispatch_header.cloned() {
                             if repo_state.branch != realign_hdr.plan_branch {
                                 let realign_dir = work_dir.clone();
-                                if let Ok(Some(realigned)) = self
+                                if let Ok((maybe_realigned, reason)) = self
                                     .blocking(move || {
-                                        Ok(super::publication::realign_scratch_branch(
+                                        Ok(super::publication::realign_scratch_branch_with_reason(
                                             &realign_dir,
                                             &realign_hdr,
                                         ))
                                     })
                                     .await
                                 {
-                                    repo_state = realigned;
+                                    if let Some(realigned) = maybe_realigned {
+                                        repo_state = realigned;
+                                    }
+                                    if reason.is_some() {
+                                        diag_reason = reason;
+                                    }
                                 }
                             }
                         }
@@ -2864,9 +2890,22 @@ impl Lane {
                             repo_state.commit_sha, repo_state.branch
                         ),
                     )));
-                    let (outcome, bundle_saved) = self
+                    let (mut outcome, bundle_saved) = self
                         .publish_agent_repo(dispatch_header, repo_state, cancel)
                         .await;
+                    if let Some(reason) = diag_reason {
+                        if matches!(
+                            outcome.error_code.as_deref(),
+                            Some("publication_dirty_tree" | "publication_target_mismatch")
+                        ) {
+                            let base = outcome.detail.unwrap_or_default();
+                            outcome.detail = Some(if base.is_empty() {
+                                reason
+                            } else {
+                                format!("{base} ({reason})")
+                            });
+                        }
+                    }
                     if outcome.status == "cancelled" {
                         state = ManagedTaskOutcomeState::Cancelled;
                     } else {
@@ -2875,6 +2914,13 @@ impl Lane {
                             settlement.published = dispatch_header.cloned();
                         } else if outcome.uncertain() {
                             state = ManagedTaskOutcomeState::Unknown;
+                            execution_error = if outcome.published_sha.is_none() {
+                                outcome
+                                    .error_code
+                                    .filter(|c| c.starts_with("publication_"))
+                            } else {
+                                None
+                            };
                         } else if outcome.status == "failed" {
                             state = ManagedTaskOutcomeState::Failed;
                             execution_error = outcome.error_code;
@@ -2904,9 +2950,11 @@ impl Lane {
                         Some("managed_task_cancelled".to_string())
                     }
                     ManagedTaskOutcomeState::Failed => execution_error,
-                    ManagedTaskOutcomeState::Unknown => {
-                        Some("managed_execution_unknown".to_string())
-                    }
+                    ManagedTaskOutcomeState::Unknown => Some(
+                        execution_error
+                            .filter(|c| c.starts_with("publication_"))
+                            .unwrap_or_else(|| "managed_execution_unknown".to_string()),
+                    ),
                     _ => None,
                 },
             },
@@ -3712,6 +3760,7 @@ fn git_task_prompt(target: &Value, task: &str, evaluator: bool, pre_staged: bool
             format!(
                 "`./repo` is pre-checked out on your target branch with Git defaults and build caches ready; \
                  feel free to adjust local tools, env vars, or commits as needed while focusing on the task below. \
+                 If you clone or copy any reference repositories, place them in the parent directory (`../<name>`), never inside `./repo`, so `./repo` stays clean for automated publishing. \
                  The framework handles remote signing and publishing automatically after you finish.\n\n{payload}"
             )
         };
