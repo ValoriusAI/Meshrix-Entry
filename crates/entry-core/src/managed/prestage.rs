@@ -348,6 +348,11 @@ fn network_git(
     }
 
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.env_clear();
     for key in [
         "PATH",

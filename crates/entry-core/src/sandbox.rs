@@ -336,6 +336,19 @@ impl PreparedSandbox {
         dirs
     }
 
+    fn git_empty_hooks_value(&self) -> String {
+        #[cfg(windows)]
+        {
+            let hooks_dir = self.home_dir.join("empty-hooks");
+            let _ = std::fs::create_dir_all(&hooks_dir);
+            hooks_dir.to_string_lossy().into_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            "/dev/null".to_string()
+        }
+    }
+
     /// Build a sandboxed `tokio::process::Command` for a configured command
     /// capability. Clears ambient credentials/user vars while preserving inert
     /// OS system paths (`PATH`, `SystemRoot`/`WINDIR`/`ComSpec`/`PATHEXT`, locale).
@@ -362,6 +375,8 @@ impl PreparedSandbox {
         ];
         let (program, wrapped_args) = self.wrap_program_and_args(executable, argv);
         let mut command = tokio::process::Command::new(program);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
         command.args(wrapped_args).current_dir(cwd).env_clear();
         for key in COMMAND_BASELINE_ENV {
             if let Some(val) = std::env::var_os(key) {
@@ -403,10 +418,11 @@ impl PreparedSandbox {
             }
         }
         if !env.contains_key("GIT_CONFIG_COUNT") {
+            let empty_hooks = self.git_empty_hooks_value();
             command
                 .env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", "core.hooksPath")
-                .env("GIT_CONFIG_VALUE_0", "/dev/null");
+                .env("GIT_CONFIG_VALUE_0", empty_hooks);
         }
         command
     }
@@ -491,7 +507,7 @@ impl PreparedSandbox {
             );
             set.insert(
                 "GIT_CONFIG_VALUE_0".to_string(),
-                a4aa::EnvValue::Literal("/dev/null".to_string()),
+                a4aa::EnvValue::Literal(self.git_empty_hooks_value()),
             );
         }
     }
@@ -575,6 +591,8 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &tmp_dir)?;
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &home_dir)?;
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &home_cache_dir)?;
+    #[cfg(windows)]
+    crate::private_fs::ensure_owned_dir(&plan.data_dir, &home_dir.join("empty-hooks"))?;
 
     let gitconfig_path = home_dir.join(".gitconfig");
     match std::fs::symlink_metadata(&gitconfig_path) {
@@ -1585,9 +1603,21 @@ mod tests {
                     set.get("GIT_CONFIG_KEY_0"),
                     Some(&a4aa::EnvValue::Literal("core.hooksPath".to_string()))
                 );
+                #[cfg(not(windows))]
                 assert_eq!(
                     set.get("GIT_CONFIG_VALUE_0"),
                     Some(&a4aa::EnvValue::Literal("/dev/null".to_string()))
+                );
+                #[cfg(windows)]
+                assert_eq!(
+                    set.get("GIT_CONFIG_VALUE_0"),
+                    Some(&a4aa::EnvValue::Literal(
+                        prepared
+                            .home_dir()
+                            .join("empty-hooks")
+                            .to_string_lossy()
+                            .into_owned()
+                    ))
                 );
             }
             other => panic!("expected Sanitized preserved, got {other:?}"),

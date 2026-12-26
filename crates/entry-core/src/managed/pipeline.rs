@@ -1151,6 +1151,8 @@ async fn invoke_gate_helper(
     error_prefix: &str,
 ) -> Result<Value> {
     let mut cmd = tokio::process::Command::new(executable);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     cmd.env_clear();
     for key in ["PATH", "HOME", "TMPDIR", "SystemRoot", "WINDIR", "PATHEXT"] {
         if let Some(val) = std::env::var_os(key) {

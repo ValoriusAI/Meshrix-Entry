@@ -87,6 +87,11 @@ fn is_protected_branch(branch: &str) -> bool {
 // object in a partial clone must never trigger a fetch using host credentials.
 pub(super) fn local_git() -> Command {
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.env_clear();
     for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT"] {
         if let Some(value) = std::env::var_os(key) {
@@ -467,7 +472,13 @@ fn index_has_gitlink(repo_dir: &Path) -> bool {
 
 fn verified_host_git_identity() -> Option<(String, String)> {
     let read_cfg = |key: &str| -> Option<String> {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd
             .args(["config", "--global", "--get", key])
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("GIT_CONFIG_COUNT")
@@ -2264,6 +2275,8 @@ pub(crate) async fn publish_with_watchdog(
         .or(device_credential)
         .filter(|value| !value.trim().is_empty());
     let mut command = tokio::process::Command::new(executable);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     command
         .args(&settings.args)
         .envs(&settings.env)

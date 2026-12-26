@@ -641,6 +641,11 @@ fn sanitize_git_identity_email(raw: &str) -> Option<String> {
 
 fn read_host_global_git_config(key: &str) -> Option<String> {
     let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.args(["config", "--global", "--get", key])
         .env_remove("GIT_CONFIG_GLOBAL")
         .env_remove("GIT_CONFIG_COUNT")
