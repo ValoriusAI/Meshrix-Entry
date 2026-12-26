@@ -2139,6 +2139,87 @@ async fn managed_active_events_replace_heartbeats_and_deduplicate_identical_prog
     }
 }
 
+#[tokio::test]
+async fn managed_progress_coalesces_stream_but_flushes_state_transitions_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_seen = Arc::new(tokio::sync::Notify::new());
+    let state_seen_srv = state_seen.clone();
+    let first_seen = Arc::new(tokio::sync::Notify::new());
+    let first_seen_srv = first_seen.clone();
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/event" => {
+            if let Some(ev) = body["events"].as_array().and_then(|arr| arr.first()) {
+                if ev["kind"] == "agent.message" {
+                    first_seen_srv.notify_one();
+                } else if ev["kind"] == "agent.state" {
+                    state_seen_srv.notify_one();
+                }
+            }
+            event_ok(body)
+        }
+        "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.heartbeat_ms = None;
+    // Default progress_flush_ms is 5_000ms.
+    assert_eq!(config.progress_flush_ms(), 5_000);
+    let (runtime, task) = progress_agent_runtime(
+        dir.path(),
+        &mut config,
+        Box::new(move |handlers| {
+            let first_seen = first_seen.clone();
+            let state_seen = state_seen.clone();
+            Box::pin(async move {
+                (handlers.before_prompt)().await?;
+                // First streaming message flushes immediately and starts the 5s coalescing window.
+                (handlers.on_progress)(ExecutionProgressKind::Message, "chunk 0".to_string())
+                    .await?;
+                first_seen.notified().await;
+                // Rapid non-urgent message previews stay coalesced inside the 5s window.
+                for idx in 1..=5 {
+                    (handlers.on_progress)(
+                        ExecutionProgressKind::Message,
+                        format!("chunk {idx}"),
+                    )
+                    .await?;
+                }
+                // A state transition must break out of the 5s coalescing window immediately.
+                let t0 = Instant::now();
+                (handlers.on_progress)(
+                    ExecutionProgressKind::State,
+                    "Publishing commit".to_string(),
+                )
+                .await?;
+                tokio::time::timeout(Duration::from_millis(1_000), state_seen.notified())
+                    .await
+                    .expect("state transition was delayed by progress_flush_ms");
+                assert!(
+                    t0.elapsed() < Duration::from_millis(1_000),
+                    "state transition took {:?}, expected immediate flush",
+                    t0.elapsed()
+                );
+                Ok(())
+            })
+        }),
+    );
+    tokio::time::timeout(Duration::from_secs(5), runtime.execute_assignment(&task))
+        .await
+        .unwrap()
+        .unwrap();
+    let events: Vec<_> = server
+        .hits("/api/endpoints/worker/event")
+        .into_iter()
+        .map(|body| body["events"][0].clone())
+        .collect();
+    assert_eq!(events.len(), 2, "rapid intermediate chunks must coalesce: {events:?}");
+    assert_eq!(events[0]["kind"], "agent.message");
+    assert_eq!(events[0]["payload"]["text"], "chunk 0");
+    assert_eq!(events[1]["kind"], "agent.state");
+    assert_eq!(events[1]["payload"]["text"], "Publishing commit");
+}
+
 struct CountingAgentExecutor {
     effects: Arc<std::sync::atomic::AtomicUsize>,
     text: String,
@@ -7047,7 +7128,7 @@ fn managed_timing_settings_accept_zero_wait_and_clamp_short_leases() {
     assert_eq!(config.idle_poll_intervals_ms(), (15_000, 60_000));
     assert_eq!(config.lease_timeout_ms(), 120_000);
     assert_eq!(config.heartbeat_ms(), 45_000);
-    assert_eq!(config.progress_flush_ms(), 2_000);
+    assert_eq!(config.progress_flush_ms(), 5_000);
     assert_eq!(config.concurrency(), 2);
     assert_eq!(config.output_preview_bytes(), 16_384);
     let defaults = serde_json::to_value(&config).unwrap();

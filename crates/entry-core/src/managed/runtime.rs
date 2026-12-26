@@ -2169,12 +2169,29 @@ impl Lane {
                 let mut last_projection = None;
                 let mut last_flush = None;
                 while latest_rx.changed().await.is_ok() {
+                    let is_urgent_state = |rx: &tokio::sync::watch::Receiver<
+                        Option<(&'static str, String)>,
+                    >,
+                                           prev: &Option<(&'static str, String)>|
+                     -> bool {
+                        let current = rx.borrow();
+                        matches!(*current, Some(("state", _))) && *current != *prev
+                    };
                     if let Some(since) = last_flush {
-                        // Coalesce until the next flush or sender close, whichever
-                        // comes first. Closing still flushes the final projection.
-                        tokio::select! {
-                            _ = config.wait(since, |c| Duration::from_millis(c.progress_flush_ms())) => {},
-                            _ = async { while latest_rx.changed().await.is_ok() {} } => {},
+                        if !is_urgent_state(&latest_rx, &last_projection) {
+                            // Coalesce non-urgent streaming previews until the next flush,
+                            // an urgent state transition, or sender close, whichever comes
+                            // first. Closing and state transitions flush without delay.
+                            tokio::select! {
+                                _ = config.wait(since, |c| Duration::from_millis(c.progress_flush_ms())) => {},
+                                _ = async {
+                                    while latest_rx.changed().await.is_ok() {
+                                        if is_urgent_state(&latest_rx, &last_projection) {
+                                            break;
+                                        }
+                                    }
+                                } => {},
+                            }
                         }
                     }
                     let projection = latest_rx.borrow_and_update().clone();
@@ -4896,7 +4913,17 @@ impl ManagedRuntime {
                 )
             } else if empty && request.wait_ms == 0 {
                 // Explicit short polling must not loop unpaced with live work.
-                Duration::from_millis(idle_base_ms)
+                // When WS wake is active and the operator did not pin a shorter
+                // interval, pace active-task checks at control_interval (30s)
+                // instead of the shorter idle base (15s).
+                if wake_confirmed
+                    && lane.config.poll_wait_ms.is_none()
+                    && lane.config.mailbox.poll_interval_ms.is_none()
+                {
+                    control_interval
+                } else {
+                    Duration::from_millis(idle_base_ms)
+                }
             } else {
                 explicit_interval
             };
