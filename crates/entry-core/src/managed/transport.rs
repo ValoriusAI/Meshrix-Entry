@@ -444,19 +444,31 @@ impl ManagedTransport {
         &self,
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<super::wake::WakeWaitOutcome> {
-        self.wait_for_wake_with_settings(stop, WakeSettings::default)
+        self.wait_for_wake_with_signal(stop, None, WakeSettings::default)
             .await
     }
 
-    pub(super) async fn wait_for_wake_with_settings(
+    /// Parks on `/api/endpoints/worker/wake` (`Upgrade: websocket`) using an
+    /// OS self-pipe wake signal for zero-wakeup idle waiting between keepalives.
+    pub async fn wait_for_wake_signaled(
         &self,
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        signal: std::sync::Arc<super::wake::WakeSignal>,
+    ) -> Result<super::wake::WakeWaitOutcome> {
+        self.wait_for_wake_with_signal(stop, Some(signal), WakeSettings::default)
+            .await
+    }
+
+    pub(super) async fn wait_for_wake_with_signal(
+        &self,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        signal: Option<std::sync::Arc<super::wake::WakeSignal>>,
         settings: impl Fn() -> WakeSettings + Send + 'static,
     ) -> Result<super::wake::WakeWaitOutcome> {
         let cfg = self.wake_config.clone();
         let stop = stop.clone();
         tokio::task::spawn_blocking(move || {
-            super::wake::wait_for_wake_blocking(&cfg, &stop, settings)
+            super::wake::wait_for_wake_with_signal(&cfg, &stop, signal.as_deref(), settings)
         })
         .await
         .map_err(|e| {

@@ -860,9 +860,11 @@ mod managed_ops {
                 )
                 .await
                 .ok();
+                let control_for_ctrl_c = runtime.control_handle();
                 let ctrl_c_task = tokio::spawn(async move {
                     let _ = tokio::signal::ctrl_c().await;
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    control_for_ctrl_c.reload_config();
                 });
                 let result = runtime.run_with_outcome().await;
                 let _ = handoff_done_tx.send(true);

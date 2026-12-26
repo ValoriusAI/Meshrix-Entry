@@ -449,7 +449,12 @@ impl PreparedSandbox {
         // while routing Git global config and XDG cache into writable `<spool>/home`.
         set.insert(
             "GIT_CONFIG_GLOBAL".to_string(),
-            a4aa::EnvValue::Literal(self.home_dir.join(".gitconfig").to_string_lossy().into_owned()),
+            a4aa::EnvValue::Literal(
+                self.home_dir
+                    .join(".gitconfig")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         );
         set.insert(
             "XDG_CACHE_HOME".to_string(),
@@ -1839,10 +1844,9 @@ mod tests {
         crate::managed::config::ensure_managed_root(data.path()).unwrap();
         let managed = crate::managed::config::managed_dir(data.path());
 
-        let slot0 =
-            crate::managed::prestage::acquire_build_cache_slot(data.path(), 2)
-                .unwrap()
-                .unwrap();
+        let slot0 = crate::managed::prestage::acquire_build_cache_slot(data.path(), 2)
+            .unwrap()
+            .unwrap();
         let slot1_dir = managed.join("cache/build-slots/slot-1/cargo-target");
         std::fs::create_dir_all(&slot1_dir).unwrap();
         let sibling_probe = slot1_dir.join("sibling.bin");
@@ -1967,7 +1971,7 @@ mod tests {
             let mut spec = a4aa::AgentSpec {
                 id: "devin".to_string(),
                 client_name: None,
-                lane: a4aa::LaneSpec::Cli(Box::new(a4aa::CliLaneSpec::default())),
+                lane: a4aa::LaneSpec::Cli(Box::default()),
                 command: a4aa::CommandSpec {
                     program: "/usr/bin/env".to_string(),
                     args: vec![],

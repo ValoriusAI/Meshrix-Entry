@@ -175,7 +175,7 @@ impl Default for WakeSettings {
         Self {
             connect_timeout_ms: 10_000,
             handshake_timeout_ms: 15_000,
-            read_slice_ms: 250,
+            read_slice_ms: 45_000,
             ping_interval_ms: 45_000,
             pong_timeout_ms: 30_000,
         }
@@ -1043,6 +1043,7 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
         ("backoff.maxSpinBaseMs", backoff.max_spin_base_ms),
         ("wake.connectTimeoutMs", wake.connect_timeout_ms),
         ("wake.handshakeTimeoutMs", wake.handshake_timeout_ms),
+        ("wake.readSliceMs", wake.read_slice_ms),
         ("wake.pingIntervalMs", wake.ping_interval_ms),
         ("wake.pongTimeoutMs", wake.pong_timeout_ms),
     ] {
@@ -1051,9 +1052,6 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
                 "{field} must be within 1..={MAX_INTERVAL_MS}"
             )));
         }
-    }
-    if !(1..=1_000).contains(&wake.read_slice_ms) {
-        return Err(invalid("wake.readSliceMs must be within 1..=1000"));
     }
     if !(1..=4096).contains(&config.mailbox.max_retained_tasks) {
         return Err(invalid("mailbox maxRetainedTasks must be within 1..=4096"));

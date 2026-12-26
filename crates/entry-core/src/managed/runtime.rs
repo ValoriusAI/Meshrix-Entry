@@ -371,6 +371,7 @@ pub struct ManagedRuntimeControl {
     events: tokio::sync::broadcast::Sender<ManagedRuntimeEvent>,
     ui_attached: Arc<AtomicBool>,
     reload: Arc<tokio::sync::Notify>,
+    wake_signal: Option<Arc<super::wake::WakeSignal>>,
 }
 
 impl ManagedRuntimeControl {
@@ -383,6 +384,7 @@ impl ManagedRuntimeControl {
             events,
             ui_attached: Arc::new(AtomicBool::new(false)),
             reload: Arc::new(tokio::sync::Notify::new()),
+            wake_signal: super::wake::WakeSignal::new().ok().map(Arc::new),
         }
     }
 
@@ -390,6 +392,9 @@ impl ManagedRuntimeControl {
     /// and modification timestamp did not change. Requests may coalesce.
     pub fn reload_config(&self) {
         self.reload.notify_one();
+        if let Some(sig) = &self.wake_signal {
+            sig.wake();
+        }
     }
 
     /// Subscribe to live runtime events and mark a local operator UI as attached.
@@ -2236,11 +2241,8 @@ impl Lane {
                             progress_state.borrow_mut().pending_states.pop_front();
                             continue;
                         }
-                        let event = task_event(
-                            &progress_seq,
-                            "agent.state",
-                            json!({ "text": state_text }),
-                        );
+                        let event =
+                            task_event(&progress_seq, "agent.state", json!({ "text": state_text }));
                         if transport
                             .events(&progress_assignment, &[event])
                             .await
@@ -2266,7 +2268,9 @@ impl Lane {
 
                     let preview_pending = {
                         let st = progress_state.borrow();
-                        st.latest_preview.as_ref().is_some_and(|p| Some(p) != last_preview.as_ref())
+                        st.latest_preview
+                            .as_ref()
+                            .is_some_and(|p| Some(p) != last_preview.as_ref())
                     };
                     if preview_pending {
                         let closed_now = progress_state.borrow().closed;
@@ -2886,9 +2890,11 @@ impl Lane {
         drop(streamed_text);
         let final_session_id = result_session_id.or(observed_session_id);
         let evaluator_verdict = (evaluator && state == ManagedTaskOutcomeState::Succeeded)
-            .then(|| extract_verdict_json(match &output {
-                AgentOutput::Final(text) | AgentOutput::Partial(text) => text,
-            }))
+            .then(|| {
+                extract_verdict_json(match &output {
+                    AgentOutput::Final(text) | AgentOutput::Partial(text) => text,
+                })
+            })
             .flatten();
         let stdout = self.spool_agent_stdout(&assignment.task_id, output).await;
         let mut outcome_result = json!({
@@ -3051,9 +3057,7 @@ impl Lane {
                         } else if outcome.uncertain() {
                             state = ManagedTaskOutcomeState::Unknown;
                             execution_error = if outcome.published_sha.is_none() {
-                                outcome
-                                    .error_code
-                                    .filter(|c| c.starts_with("publication_"))
+                                outcome.error_code.filter(|c| c.starts_with("publication_"))
                             } else {
                                 None
                             };
@@ -4597,7 +4601,10 @@ impl ManagedRuntime {
 
             let drain_state = {
                 let dd = self.data_dir.clone();
-                match lane.blocking(move || super::drain::read_drain_state(&dd)).await {
+                match lane
+                    .blocking(move || super::drain::read_drain_state(&dd))
+                    .await
+                {
                     Ok(state) => state,
                     Err(err) => {
                         // Fail closed on a corrupt/unsafe drain file: pause
@@ -5054,10 +5061,11 @@ impl ManagedRuntime {
                 // same future across reloads rather than orphaning a socket.
                 let waiter = wake.get_or_insert_with(|| {
                     let live = self.config.clone();
-                    Box::pin(
-                        self.transport
-                            .wait_for_wake_with_settings(&self.stop, move || live.0.borrow().wake),
-                    )
+                    Box::pin(self.transport.wait_for_wake_with_signal(
+                        &self.stop,
+                        self.control.wake_signal.clone(),
+                        move || live.0.borrow().wake,
+                    ))
                 });
                 let outcome = loop {
                     tokio::select! {
@@ -5216,7 +5224,7 @@ mod recovery_tests {
             ("wake", "connectTimeoutMs", 0),
             ("wake", "handshakeTimeoutMs", 3_600_001),
             ("wake", "readSliceMs", 0),
-            ("wake", "readSliceMs", 1_001),
+            ("wake", "readSliceMs", 3_600_001),
             ("wake", "pingIntervalMs", 0),
             ("wake", "pongTimeoutMs", 0),
             ("publication", "timeoutSecs", 0),

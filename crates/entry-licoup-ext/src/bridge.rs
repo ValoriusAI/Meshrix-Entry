@@ -161,6 +161,7 @@ impl HostRpcClient {
 
 struct WakeCarrierHandle {
     stop: Arc<AtomicBool>,
+    wake_signal: Option<Arc<meshrix_entry_core::managed::wake::WakeSignal>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -294,6 +295,10 @@ impl BridgeState {
         self.carrier_active.store(true, Ordering::SeqCst);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
+        let wake_signal = meshrix_entry_core::managed::wake::WakeSignal::new()
+            .ok()
+            .map(Arc::new);
+        let wake_signal_clone = wake_signal.clone();
         let state = Arc::clone(self);
 
         let task = tokio::spawn(async move {
@@ -308,7 +313,15 @@ impl BridgeState {
                 }
             }
             while !stop_clone.load(Ordering::SeqCst) {
-                match transport.wait_for_wake(&stop_clone).await {
+                let wait_result = match &wake_signal_clone {
+                    Some(sig) => {
+                        transport
+                            .wait_for_wake_signaled(&stop_clone, Arc::clone(sig))
+                            .await
+                    }
+                    None => transport.wait_for_wake(&stop_clone).await,
+                };
+                match wait_result {
                     Ok(WakeWaitOutcome::Woken) => {
                         let _ = state.sync_mailbox_with_transport(&transport, &config).await;
                         let _ = state.publish_page_to_host().await;
@@ -325,13 +338,20 @@ impl BridgeState {
             state.carrier_active.store(false, Ordering::SeqCst);
         });
 
-        *slot = Some(WakeCarrierHandle { stop, task });
+        *slot = Some(WakeCarrierHandle {
+            stop,
+            wake_signal,
+            task,
+        });
     }
 
     async fn stop_wake_carrier(&self) {
         let handle = self.wake_carrier.lock().await.take();
         if let Some(h) = handle {
             h.stop.store(true, Ordering::SeqCst);
+            if let Some(sig) = &h.wake_signal {
+                sig.wake();
+            }
             let _ = tokio::time::timeout(Duration::from_secs(3), h.task).await;
         }
         self.carrier_active.store(false, Ordering::SeqCst);

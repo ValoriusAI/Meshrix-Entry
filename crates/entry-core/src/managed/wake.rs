@@ -16,10 +16,103 @@ use rand::RngCore as _;
 use rustls::pki_types::{pem::PemObject as _, CertificateDer, ServerName};
 use url::Url;
 
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, RawFd};
+
 use crate::error::{entry_error, Result};
 
 use super::config::WakeSettings;
 use super::wire::{ManagedErrorBody, DEVICE_CREDENTIAL_HEADER};
+
+/// Cross-thread interrupt handle for waking an idle `poll()`-parked WebSocket
+/// waiter immediately on shutdown or settings reload without periodic spin
+/// timeouts.
+#[derive(Debug)]
+pub struct WakeSignal {
+    #[cfg(unix)]
+    read_fd: RawFd,
+    #[cfg(unix)]
+    write_fd: RawFd,
+    #[cfg(not(unix))]
+    _marker: (),
+}
+
+impl WakeSignal {
+    #[cfg(unix)]
+    pub fn new() -> io::Result<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: `fd` is a freshly created open pipe descriptor.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            }
+            let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if status >= 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) };
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn new() -> io::Result<Self> {
+        Ok(Self { _marker: () })
+    }
+
+    /// Wake any thread currently parked in `poll()` on this signal. Safe to
+    /// call multiple times and from any thread.
+    #[cfg(unix)]
+    pub fn wake(&self) {
+        let byte: u8 = 1;
+        // SAFETY: `write_fd` is open for the lifetime of `self` and non-blocking.
+        let _ = unsafe {
+            libc::write(
+                self.write_fd,
+                (&byte as *const u8).cast::<libc::c_void>(),
+                1,
+            )
+        };
+    }
+
+    #[cfg(not(unix))]
+    pub fn wake(&self) {}
+
+    #[cfg(unix)]
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `read_fd` is open for the lifetime of `self` and non-blocking.
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeSignal {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns both descriptors exclusively.
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_FRAME_PAYLOAD: usize = 4 * 1024;
@@ -87,17 +180,41 @@ pub(crate) fn build_tls_config(private_ca_pem: Option<&str>) -> Result<Arc<rustl
 
 trait ReadWriteTimeout: Read + Write {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
+    #[cfg(unix)]
+    fn raw_fd(&self) -> RawFd;
+    fn has_buffered_plaintext(&mut self) -> bool;
 }
 
 impl ReadWriteTimeout for TcpStream {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         TcpStream::set_read_timeout(self, dur)
     }
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> RawFd {
+        self.as_raw_fd()
+    }
+
+    fn has_buffered_plaintext(&mut self) -> bool {
+        false
+    }
 }
 
 impl ReadWriteTimeout for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
         self.sock.set_read_timeout(dur)
+    }
+
+    #[cfg(unix)]
+    fn raw_fd(&self) -> RawFd {
+        self.sock.as_raw_fd()
+    }
+
+    fn has_buffered_plaintext(&mut self) -> bool {
+        self.conn
+            .process_new_packets()
+            .map(|state| state.plaintext_bytes_to_read() > 0)
+            .unwrap_or(false)
     }
 }
 
@@ -612,9 +729,19 @@ impl BufferedSocket {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn wait_for_wake_blocking(
     cfg: &WakeConfig,
     stop: &AtomicBool,
+    settings: impl Fn() -> WakeSettings,
+) -> Result<WakeWaitOutcome> {
+    wait_for_wake_with_signal(cfg, stop, None, settings)
+}
+
+pub(crate) fn wait_for_wake_with_signal(
+    cfg: &WakeConfig,
+    stop: &AtomicBool,
+    signal: Option<&WakeSignal>,
     settings: impl Fn() -> WakeSettings,
 ) -> Result<WakeWaitOutcome> {
     if stop.load(Ordering::SeqCst) {
@@ -879,24 +1006,111 @@ pub(crate) fn wait_for_wake_blocking(
                 _ => {}
             },
             Ok(None) => {
-                let slice = Duration::from_millis(wake.read_slice_ms)
-                    .min(remaining.max(Duration::from_millis(1)));
-                if slice != read_slice {
-                    sock.stream.set_read_timeout(Some(slice)).map_err(|e| {
-                        entry_error(
-                            "managed_transport_unavailable",
-                            "Failed to set wake read timeout.",
-                        )
-                        .caused_by(e)
-                    })?;
-                    read_slice = slice;
+                if sock.stream.has_buffered_plaintext() {
+                    if let Err(error) = sock.read_more() {
+                        if !matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) {
+                            return Ok(WakeWaitOutcome::Disconnected);
+                        }
+                    }
+                    continue;
                 }
-                if let Err(error) = sock.read_more() {
-                    if !matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) {
+                #[cfg(unix)]
+                {
+                    // When an explicit interrupt self-pipe is attached, block in
+                    // poll(2) for the full remaining ping/pong deadline so an
+                    // idle daemon incurs zero intermediate thread wakeups.
+                    let wait = if signal.is_some() {
+                        remaining.max(Duration::from_millis(1))
+                    } else {
+                        Duration::from_millis(wake.read_slice_ms)
+                            .min(remaining.max(Duration::from_millis(1)))
+                    };
+                    let timeout_ms = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: sock.stream.raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: signal.map_or(-1, WakeSignal::read_fd),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let nfds: libc::nfds_t = if signal.is_some() { 2 } else { 1 };
+                    // SAFETY: `fds` holds `nfds` valid `pollfd` entries.
+                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+                    if ready < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
                         return Ok(WakeWaitOutcome::Disconnected);
+                    }
+                    if ready == 0 {
+                        continue;
+                    }
+                    if let Some(sig) = signal {
+                        if (fds[1].revents & libc::POLLIN) != 0 {
+                            sig.drain();
+                            if (fds[0].revents
+                                & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                                == 0
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    if (fds[0].revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                        != 0
+                    {
+                        let slice = remaining.max(Duration::from_millis(1));
+                        if slice != read_slice {
+                            sock.stream.set_read_timeout(Some(slice)).map_err(|e| {
+                                entry_error(
+                                    "managed_transport_unavailable",
+                                    "Failed to set wake read timeout.",
+                                )
+                                .caused_by(e)
+                            })?;
+                            read_slice = slice;
+                        }
+                        if let Err(error) = sock.read_more() {
+                            if !matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) {
+                                return Ok(WakeWaitOutcome::Disconnected);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = signal;
+                    let slice = Duration::from_millis(wake.read_slice_ms)
+                        .min(remaining.max(Duration::from_millis(1)));
+                    if slice != read_slice {
+                        sock.stream.set_read_timeout(Some(slice)).map_err(|e| {
+                            entry_error(
+                                "managed_transport_unavailable",
+                                "Failed to set wake read timeout.",
+                            )
+                            .caused_by(e)
+                        })?;
+                        read_slice = slice;
+                    }
+                    if let Err(error) = sock.read_more() {
+                        if !matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) {
+                            return Ok(WakeWaitOutcome::Disconnected);
+                        }
                     }
                 }
             }
@@ -1002,6 +1216,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (updates, settings) = tokio::sync::watch::channel(WakeSettings::default());
+        let signal = Arc::new(WakeSignal::new().unwrap());
+        let signal_for_server = Arc::clone(&signal);
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -1014,6 +1230,7 @@ mod tests {
                 wake.read_slice_ms = 10;
                 wake.ping_interval_ms = 40;
             });
+            signal_for_server.wake();
             let mut frame = [0; 10];
             stream.read_exact(&mut frame).unwrap();
             assert_eq!(&frame[..2], &[0x81, 0x84]);
@@ -1024,15 +1241,58 @@ mod tests {
             stream.read_exact(&mut frame).unwrap();
             assert_eq!(&frame[..2], &[0x81, 0x84]);
             updates.send_modify(|wake| wake.pong_timeout_ms = 30);
+            signal_for_server.wake();
             assert_eq!(stream.read(&mut frame).unwrap(), 0);
         });
-        let outcome = wait_for_wake_blocking(
+        let outcome = wait_for_wake_with_signal(
             &test_cfg(format!("http://{addr}")),
             &AtomicBool::new(false),
+            Some(&signal),
             || *settings.borrow(),
         )
         .unwrap();
         assert_eq!(outcome, WakeWaitOutcome::Disconnected);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn idle_wake_signal_interrupts_full_ping_wait_without_spin_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(WakeSignal::new().unwrap());
+        let stop_for_server = Arc::clone(&stop);
+        let signal_for_server = Arc::clone(&signal);
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let key = read_http_upgrade_key(&mut stream);
+            let accept = expected_accept(&key);
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            thread::sleep(Duration::from_millis(40));
+            stop_for_server.store(true, Ordering::SeqCst);
+            signal_for_server.wake();
+            // Client should send masked Close(1000) promptly despite 45s ping/read_slice.
+            let mut close_frame = [0u8; 8];
+            stream.read_exact(&mut close_frame).unwrap();
+            assert_eq!(close_frame[0], 0x88);
+        });
+        let started = Instant::now();
+        let outcome = wait_for_wake_with_signal(
+            &test_cfg(format!("http://{addr}")),
+            &stop,
+            Some(&signal),
+            WakeSettings::default,
+        )
+        .unwrap();
+        assert_eq!(outcome, WakeWaitOutcome::Stopped);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected prompt self-pipe wakeup, took {:?}",
+            started.elapsed()
+        );
         handle.join().unwrap();
     }
 
