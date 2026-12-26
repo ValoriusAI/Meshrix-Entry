@@ -3841,49 +3841,72 @@ impl WorkScratch {
     }
 }
 
-pub(super) fn extract_verdict_json(text: &str) -> Option<Value> {
-    let mut best: Option<Value> = None;
-    let mut rest = text;
-    let opener = "```meshrix-verdict";
-    while let Some(start) = rest.find(opener) {
-        let after_opener = &rest[start + opener.len()..];
-        let Some(after_line) = after_opener
-            .strip_prefix("\r\n")
-            .or_else(|| after_opener.strip_prefix('\n'))
-        else {
-            rest = after_opener;
-            continue;
-        };
-        let Some(end) = after_line.find("```") else {
-            break;
-        };
-        let body = after_line[..end].trim();
-        if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(body) {
-            let verdict_ok = map
-                .get("verdict")
-                .and_then(Value::as_str)
-                .is_some_and(|v| matches!(v.trim(), "pass" | "fail"));
-            let evidence_ok = map
-                .get("evidence")
-                .and_then(Value::as_str)
-                .is_some_and(|e| !e.trim().is_empty());
-            if verdict_ok && evidence_ok {
-                let verdict_str = map["verdict"].as_str().unwrap().trim().to_string();
-                let evidence_str = map["evidence"].as_str().unwrap().trim().to_string();
-                let mut normalized = serde_json::Map::new();
-                normalized.insert("verdict".to_string(), Value::String(verdict_str));
-                normalized.insert("evidence".to_string(), Value::String(evidence_str));
-                if let Some(findings) = map.remove("findings") {
-                    if findings.is_array() {
-                        normalized.insert("findings".to_string(), findings);
-                    }
-                }
-                best = Some(Value::Object(normalized));
-            }
+fn parse_verdict_object(body: &str) -> Option<Value> {
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(body.trim()) else {
+        return None;
+    };
+    let verdict_str = map
+        .get("verdict")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| matches!(*v, "pass" | "fail"))?
+        .to_string();
+    let evidence_str = map
+        .get("evidence")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|e| !e.is_empty())?
+        .to_string();
+    let mut normalized = serde_json::Map::new();
+    normalized.insert("verdict".to_string(), Value::String(verdict_str));
+    normalized.insert("evidence".to_string(), Value::String(evidence_str));
+    if let Some(findings) = map.remove("findings") {
+        if findings.is_array() {
+            normalized.insert("findings".to_string(), findings);
         }
-        rest = &after_line[end + 3..];
     }
-    best
+    Some(Value::Object(normalized))
+}
+
+pub(super) fn extract_verdict_json(text: &str) -> Option<Value> {
+    // 1. Prefer concluding custom verdict fences, then standard ```json fences.
+    for opener in ["```meshrix-verdict", "```valorius-verdict", "```json"] {
+        let mut best: Option<Value> = None;
+        let mut rest = text;
+        while let Some(start) = rest.find(opener) {
+            let after_opener = &rest[start + opener.len()..];
+            let Some(after_line) = after_opener
+                .strip_prefix("\r\n")
+                .or_else(|| after_opener.strip_prefix('\n'))
+            else {
+                rest = after_opener;
+                continue;
+            };
+            let Some(end) = after_line.find("```") else {
+                break;
+            };
+            if let Some(parsed) = parse_verdict_object(&after_line[..end]) {
+                best = Some(parsed);
+            }
+            rest = &after_line[end + 3..];
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    // 2. Fallback: exact bare JSON object (entire trimmed response or final standalone `{...}`).
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Some(parsed) = parse_verdict_object(trimmed) {
+            return Some(parsed);
+        }
+    }
+    if let Some(last_brace) = trimmed.rfind('{') {
+        if let Some(parsed) = parse_verdict_object(&trimmed[last_brace..]) {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn git_task_prompt(target: &Value, task: &str, evaluator: bool, pre_staged: bool) -> String {
@@ -3893,8 +3916,8 @@ fn git_task_prompt(target: &Value, task: &str, evaluator: bool, pre_staged: bool
             format!(
                 "`./repo` is pre-checked out at the exact candidate commit in read-only mode with build caches and temp directories ready; \
                  feel free to run tests or adjust local env vars as needed while verifying the task below. \
-                 End your response with a fenced ```meshrix-verdict JSON block: \
-                 {{\"verdict\":\"pass\"|\"fail\",\"evidence\":\"concrete summary & failing locations\"}}.\n\n{payload}"
+                 End your response with a fenced ```meshrix-verdict JSON block (verdict must be \"pass\" or \"fail\"): \
+                 {{\"verdict\":\"pass\",\"evidence\":\"concrete summary & failing locations\"}}.\n\n{payload}"
             )
         } else {
             format!(
@@ -3909,8 +3932,8 @@ fn git_task_prompt(target: &Value, task: &str, evaluator: bool, pre_staged: bool
         "Read-only evaluation. Inspect the exact commitSha in the signed candidate using only permitted read-only access. \
          Verify the actual commit identity; a branch tip, pull request or evidenceSummary alone is not proof. \
          Do not edit, check out, commit, push or publish. Report a blocker if you cannot inspect that commit. \
-         End your response with a fenced ```meshrix-verdict JSON block: \
-         {\"verdict\":\"pass\"|\"fail\",\"evidence\":\"concrete summary & failing locations\"}."
+         End your response with a fenced ```meshrix-verdict JSON block (verdict must be \"pass\" or \"fail\"): \
+         {\"verdict\":\"pass\",\"evidence\":\"concrete summary & failing locations\"}."
     } else {
         "Work only in ./repo under this sandbox's current scratch directory. If absent, clone the signed Git resource there \
          using only permitted sandbox access, with the exact url as origin and no redirects, credential helpers or submodules. Use the specified branch from origin if present; \

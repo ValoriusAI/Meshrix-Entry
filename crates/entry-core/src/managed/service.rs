@@ -196,7 +196,27 @@ impl ManagedService {
         let transport = self.transport(&config, None)?;
         let first = transport
             .begin_device_login(&credential, organization, capability, label)
-            .await?;
+            .await
+            .map_err(|err| {
+                let detail = err.to_string().to_lowercase();
+                if detail.contains("startdevicecode")
+                    || detail.contains("enrollmenttoken")
+                    || detail.contains("unexpected field")
+                    || detail.contains("unknown field")
+                    || detail.contains("404")
+                    || detail.contains("405")
+                    || detail.contains("400")
+                    || detail.contains("422")
+                {
+                    entry_error(
+                        "managed_device_login_unsupported",
+                        "This server appears to use token-based enrollment rather than device-code login (startDeviceCode). Pipe an enrollment token via `meshrix-entry managed enroll` or pass `--token-stdin` / `--token` to `managed login`.",
+                    )
+                    .caused_by(err)
+                } else {
+                    err
+                }
+            })?;
         let mut state = first;
         let mut pending_id = None;
         if !matches!(state, DeviceCodeState::Enrolled { .. }) {

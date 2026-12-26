@@ -223,53 +223,40 @@ fn dispatch_scanner_operation(
             let items = mailbox.list(&MailboxListFilter {
                 kind,
                 state,
-                task_id: args
-                    .get("taskId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                workflow_id: args
-                    .get("workflowId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                task_id: arg_str_opt(args, &["taskId", "task_id"]).map(str::to_string),
+                workflow_id: arg_str_opt(args, &["workflowId", "workflow_id"]).map(str::to_string),
                 limit,
             })?;
             Ok(json!({ "items": items }))
         }
         "mailbox_read" | "mailbox.read" => {
-            let item_id = required_str(args, "itemId")?;
+            let item_id = required_str_alias(args, &["itemId", "item_id"])?;
             let record = mailbox.read(item_id)?.ok_or_else(|| {
                 entry_error("mailbox_item_not_found", "Mailbox item does not exist.")
             })?;
             Ok(json!({ "item": record }))
         }
         "mailbox_claim" | "mailbox.claim" => {
-            let item_id = required_str(args, "itemId")?;
-            let claimant = args
-                .get("claimant")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("local-agent");
-            let lease_ms = args
-                .get("leaseMs")
-                .and_then(Value::as_u64)
+            let item_id = required_str_alias(args, &["itemId", "item_id"])?;
+            let claimant = arg_str_opt(args, &["claimant"]).unwrap_or("local-agent");
+            let lease_ms = arg_u64_opt(args, &["leaseMs", "lease_ms"])
                 .unwrap_or(DEFAULT_MAILBOX_CLAIM_LEASE_MS);
             let record = mailbox.claim(item_id, claimant, lease_ms)?;
             Ok(json!({ "item": record }))
         }
         "mailbox_ack" | "mailbox.ack" => {
-            let item_id = required_str(args, "itemId")?;
-            let claimant = args.get("claimant").and_then(Value::as_str);
-            let claim_token = args.get("claimToken").and_then(Value::as_str);
-            let note = args.get("note").and_then(Value::as_str);
-            let applied_sha = args.get("appliedCommitSha").and_then(Value::as_str);
+            let item_id = required_str_alias(args, &["itemId", "item_id"])?;
+            let claimant = arg_str_opt(args, &["claimant"]);
+            let claim_token = arg_str_opt(args, &["claimToken", "claim_token"]);
+            let note = arg_str_opt(args, &["note"]);
+            let applied_sha = arg_str_opt(args, &["appliedCommitSha", "applied_commit_sha"]);
             let record = mailbox.ack(item_id, claimant, claim_token, note, applied_sha)?;
             Ok(json!({ "item": record }))
         }
         "mailbox_apply_patch" | "mailbox.applyPatch" => {
-            let item_id = required_str(args, "itemId")?;
-            let worktree_raw = required_str(args, "worktreeDir")?;
+            let item_id = required_str_alias(args, &["itemId", "item_id"])?;
+            let worktree_raw =
+                required_str_alias(args, &["worktreeDir", "worktree_dir", "worktree"])?;
             let worktree_path = PathBuf::from(worktree_raw);
             if !worktree_path.is_absolute() {
                 return Err(entry_error(
@@ -277,7 +264,7 @@ fn dispatch_scanner_operation(
                     "worktreeDir must be an absolute local directory path.",
                 ));
             }
-            let task_id = args.get("taskId").and_then(Value::as_str);
+            let task_id = arg_str_opt(args, &["taskId", "task_id"]);
             let snap = apply_mailbox_patch_in_worktree(
                 data_dir,
                 mailbox,
@@ -294,11 +281,7 @@ fn dispatch_scanner_operation(
             }))
         }
         "pipeline_status" | "pipeline.status" => {
-            if let Some(task_id) = args
-                .get("taskId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(task_id) = arg_str_opt(args, &["taskId", "task_id"]) {
                 let ledger = load_pipeline_ledger(data_dir, task_id)?.ok_or_else(|| {
                     entry_error("pipeline_not_found", "Pipeline ledger does not exist.")
                 })?;
@@ -319,16 +302,30 @@ fn dispatch_scanner_operation(
     }
 }
 
-fn required_str<'a>(args: &'a Value, field: &str) -> std::result::Result<&'a str, EntryError> {
-    args.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            entry_error(
-                "mailbox_argument_missing",
-                format!("Required string parameter '{field}' is missing."),
-            )
-        })
+fn arg_str_opt<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        args.get(*key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    })
+}
+
+fn arg_u64_opt(args: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_u64))
+}
+
+fn required_str_alias<'a>(
+    args: &'a Value,
+    keys: &[&str],
+) -> std::result::Result<&'a str, EntryError> {
+    arg_str_opt(args, keys).ok_or_else(|| {
+        let primary = keys.first().copied().unwrap_or("value");
+        entry_error(
+            "mailbox_argument_missing",
+            format!("Required string parameter '{primary}' is missing."),
+        )
+    })
 }
 
 fn mcp_tool_definitions() -> Value {

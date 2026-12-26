@@ -81,7 +81,7 @@ enum ManagedCommand {
         #[arg(long)]
         private_ca_pem_file: Option<PathBuf>,
     },
-    /// Pair this device through the account portal after managed init --origin.
+    /// Pair this device through the account portal (or direct token enrollment on token-only servers) after managed init --origin.
     Login {
         #[arg(long)]
         organization: String,
@@ -89,6 +89,12 @@ enum ManagedCommand {
         capability: String,
         #[arg(long)]
         label: String,
+        /// Optional enrollment token for token-only JS servers (prefer --token-stdin).
+        #[arg(long)]
+        token: Option<String>,
+        /// Read enrollment token from stdin for token-only JS servers.
+        #[arg(long)]
+        token_stdin: bool,
     },
     /// Recover a confirmed registration using the one-time completion code from the website (stdin).
     Finish,
@@ -610,9 +616,48 @@ mod managed_ops {
                 organization,
                 capability,
                 label,
+                token,
+                token_stdin,
             } => {
                 let service = ManagedService::open(data_dir.to_path_buf());
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
+                if token.is_some() && *token_stdin {
+                    bail!("specify either --token or --token-stdin, not both");
+                }
+                if token.is_some() || *token_stdin {
+                    let _owner = service.registration_lock()?;
+                    let mut config = load_managed_config(data_dir)?
+                        .context("run `managed init --origin <https://...>` first")?;
+                    let raw_token = if let Some(t) = token {
+                        t.clone()
+                    } else {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf)?;
+                        buf
+                    };
+                    let trimmed = raw_token.trim();
+                    if trimmed.is_empty() {
+                        bail!("enrollment token must not be empty");
+                    }
+                    let credential = device_credential(&config, custody.as_ref())?;
+                    let transport = transport_for(&config, None)?;
+                    let response = transport
+                        .enroll(trimmed, &credential, &published_capabilities(&config))
+                        .await?;
+                    config.endpoint_id = Some(response.device.endpoint_id.clone());
+                    config.organization_id = Some(response.device.organization_id.clone());
+                    config.tenant_id = Some(response.device.tenant_id.clone());
+                    save_managed_config(data_dir, &config)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "state": "enrolled",
+                            "endpointId": response.endpoint.endpoint_id,
+                            "organizationId": response.endpoint.organization_id,
+                        }))?
+                    );
+                    return Ok(());
+                }
                 let result = service
                     .login(custody.as_ref(), organization, capability, label, |prompt| {
                         eprintln!(

@@ -2179,11 +2179,8 @@ async fn managed_progress_coalesces_stream_but_flushes_state_transitions_immedia
                 first_seen.notified().await;
                 // Rapid non-urgent message previews stay coalesced inside the 5s window.
                 for idx in 1..=5 {
-                    (handlers.on_progress)(
-                        ExecutionProgressKind::Message,
-                        format!("chunk {idx}"),
-                    )
-                    .await?;
+                    (handlers.on_progress)(ExecutionProgressKind::Message, format!("chunk {idx}"))
+                        .await?;
                 }
                 // A state transition must break out of the 5s coalescing window immediately.
                 let t0 = Instant::now();
@@ -2213,7 +2210,11 @@ async fn managed_progress_coalesces_stream_but_flushes_state_transitions_immedia
         .into_iter()
         .map(|body| body["events"][0].clone())
         .collect();
-    assert_eq!(events.len(), 2, "rapid intermediate chunks must coalesce: {events:?}");
+    assert_eq!(
+        events.len(),
+        2,
+        "rapid intermediate chunks must coalesce: {events:?}"
+    );
     assert_eq!(events[0]["kind"], "agent.message");
     assert_eq!(events[0]["payload"]["text"], "chunk 0");
     assert_eq!(events[1]["kind"], "agent.state");
@@ -2234,7 +2235,10 @@ async fn managed_progress_never_overwrites_unsent_state_with_preview_and_retries
             if attempt == 0 {
                 // Fail the very first event delivery transiently so the runtime must
                 // NOT mark that projection as sent and must retry it.
-                return (503, json!({ "error": { "code": "temporarily_unavailable" } }));
+                return (
+                    503,
+                    json!({ "error": { "code": "temporarily_unavailable" } }),
+                );
             }
             if let Some(ev) = body["events"].as_array().and_then(|arr| arr.first()) {
                 if ev["kind"] == "agent.message" && ev["payload"]["text"] == "after state" {
@@ -2266,21 +2270,12 @@ async fn managed_progress_never_overwrites_unsent_state_with_preview_and_retries
                 .await?;
                 (handlers.on_progress)(ExecutionProgressKind::Tool, "running git diff".to_string())
                     .await?;
-                (handlers.on_progress)(
-                    ExecutionProgressKind::Plan,
-                    "step 2 of 2".to_string(),
-                )
-                .await?;
-                (handlers.on_progress)(
-                    ExecutionProgressKind::Message,
-                    "after state".to_string(),
-                )
-                .await?;
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    delivered_notify.notified(),
-                )
-                .await;
+                (handlers.on_progress)(ExecutionProgressKind::Plan, "step 2 of 2".to_string())
+                    .await?;
+                (handlers.on_progress)(ExecutionProgressKind::Message, "after state".to_string())
+                    .await?;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), delivered_notify.notified()).await;
                 Ok(())
             })
         }),
@@ -2302,9 +2297,15 @@ async fn managed_progress_never_overwrites_unsent_state_with_preview_and_retries
         "expected failed attempt + retried state + trailing preview: {all_attempts:?}"
     );
     assert_eq!(all_attempts[0]["kind"], "agent.state");
-    assert_eq!(all_attempts[0]["payload"]["text"], "Applying verified patch");
+    assert_eq!(
+        all_attempts[0]["payload"]["text"],
+        "Applying verified patch"
+    );
     assert_eq!(all_attempts[1]["kind"], "agent.state");
-    assert_eq!(all_attempts[1]["payload"]["text"], "Applying verified patch");
+    assert_eq!(
+        all_attempts[1]["payload"]["text"],
+        "Applying verified patch"
+    );
     assert_eq!(all_attempts[2]["kind"], "agent.message");
     assert_eq!(all_attempts[2]["payload"]["text"], "after state");
 }
@@ -3940,11 +3941,28 @@ fn extract_verdict_json_parses_last_valid_fence() {
         ),
         Some(json!({"verdict": "pass", "evidence": "all tests green"}))
     );
-    assert!(
+    assert!(super::runtime::extract_verdict_json(
+        "```meshrix-verdict\n{\"verdict\":\"blocked\",\"evidence\":\"x\"}\n```"
+    )
+    .is_none());
+    // C02: accept valorius-verdict, standard json fences, and bare concluding JSON objects.
+    assert_eq!(
         super::runtime::extract_verdict_json(
-            "```meshrix-verdict\n{\"verdict\":\"blocked\",\"evidence\":\"x\"}\n```"
-        )
-        .is_none()
+            "Summary:\n```valorius-verdict\n{\"verdict\":\"fail\",\"evidence\":\"regression found\"}\n```"
+        ),
+        Some(json!({"verdict": "fail", "evidence": "regression found"}))
+    );
+    assert_eq!(
+        super::runtime::extract_verdict_json(
+            "Done.\n```json\n{\"verdict\":\"pass\",\"evidence\":\"checks ok\"}\n```"
+        ),
+        Some(json!({"verdict": "pass", "evidence": "checks ok"}))
+    );
+    assert_eq!(
+        super::runtime::extract_verdict_json(
+            "{\"verdict\":\"pass\",\"evidence\":\"bare json ok\"}"
+        ),
+        Some(json!({"verdict": "pass", "evidence": "bare json ok"}))
     );
 }
 
@@ -11094,9 +11112,15 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
             .arg("-C")
             .arg(&repo)
             .env("GIT_AUTHOR_NAME", "Devin AI")
-            .env("GIT_AUTHOR_EMAIL", "devin-ai-integration[bot]@users.noreply.github.com")
+            .env(
+                "GIT_AUTHOR_EMAIL",
+                "devin-ai-integration[bot]@users.noreply.github.com"
+            )
             .env("GIT_COMMITTER_NAME", "Devin AI")
-            .env("GIT_COMMITTER_EMAIL", "devin-ai-integration[bot]@users.noreply.github.com")
+            .env(
+                "GIT_COMMITTER_EMAIL",
+                "devin-ai-integration[bot]@users.noreply.github.com"
+            )
             .args([
                 "-c",
                 "commit.gpgsign=false",
@@ -11118,14 +11142,11 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
         }
     });
 
-    let rt = ManagedRuntime::new_development(
-        dir.path(),
-        config,
-        "mdc_0123456789abcdef0123456789abcdef",
-    )
-    .unwrap()
-    .with_prestage_enabled(true)
-    .with_agent_directory(Rc::new(FakeDirectory { executor }));
+    let rt =
+        ManagedRuntime::new_development(dir.path(), config, "mdc_0123456789abcdef0123456789abcdef")
+            .unwrap()
+            .with_prestage_enabled(true)
+            .with_agent_directory(Rc::new(FakeDirectory { executor }));
 
     rt.execute_assignment(&task).await.unwrap();
     git_stop.store(true, Ordering::Relaxed);
@@ -11194,8 +11215,7 @@ async fn managed_stalled_publisher_preserves_presealed_bundle_and_reports_public
     let seed_state = super::publication::inspect_scratch_repo(seed.path()).unwrap();
     ctx["resource"]["baseCommit"] = json!(seed_state.base_sha);
     let task = dispatch_task(json!({"prompt": "Implement and publish", "workContext": ctx}));
-    let header =
-        super::publication::parse_dispatch_repo_header_from_input(&task.input).unwrap();
+    let header = super::publication::parse_dispatch_repo_header_from_input(&task.input).unwrap();
 
     let executor = repo_executor(move |prompt, work, _| {
         let resource = signed_resource(prompt);
@@ -11216,8 +11236,7 @@ async fn managed_stalled_publisher_preserves_presealed_bundle_and_reports_public
     // Guard against unrelated host Probator activity during test execution by
     // verifying via `publish_with_watchdog` in `publication.rs` and checking
     // end-to-end runtime settlement with the real `healthCheckIntervalSecs` path.
-    let rt = runtime(dir.path(), &config)
-        .with_agent_directory(Rc::new(FakeDirectory { executor }));
+    let rt = runtime(dir.path(), &config).with_agent_directory(Rc::new(FakeDirectory { executor }));
     rt.execute_assignment(&task).await.unwrap();
 
     let outcomes = server.hits("/api/endpoints/worker/complete");
@@ -11235,14 +11254,14 @@ async fn managed_stalled_publisher_preserves_presealed_bundle_and_reports_public
 
     // Pre-sealed bundle exists on disk and `publication.pending` fence was cleared
     // so a subsequent `publicationOnlyCommit` retry can publish without re-coding!
-    assert!(!super::publication::publication_pending(dir.path(), &header));
-    let restore_work = dir.path().join("managed/spool/verify_restore/work");
-    let meta = super::publication::materialize_recoverable_commit(
+    assert!(!super::publication::publication_pending(
         dir.path(),
-        &header,
-        &restore_work,
-    )
-    .expect("recoverable bundle must be sealed and restorable");
+        &header
+    ));
+    let restore_work = dir.path().join("managed/spool/verify_restore/work");
+    let meta =
+        super::publication::materialize_recoverable_commit(dir.path(), &header, &restore_work)
+            .expect("recoverable bundle must be sealed and restorable");
     assert_eq!(meta.last_error_code, "publication_stalled");
     assert_eq!(meta.commit_sha, pub_obj["commitSha"].as_str().unwrap());
 }
@@ -11342,8 +11361,12 @@ async fn managed_drain_restart_once_finishes_in_flight_claims_zero_new_and_exits
                 .unwrap();
 
             // Activate graceful restart_once drain while task1 is mid-flight.
-            write_drain_state(&dir_path, DrainMode::RestartOnce, Some("wave4-upgrade".into()))
-                .unwrap();
+            write_drain_state(
+                &dir_path,
+                DrainMode::RestartOnce,
+                Some("wave4-upgrade".into()),
+            )
+            .unwrap();
             control.reload_config();
 
             // Wait until the poll loop observes drain and sends batchSize == 0,
@@ -11373,10 +11396,7 @@ async fn managed_drain_restart_once_finishes_in_flight_claims_zero_new_and_exits
                 .expect("runtime exited cleanly after drain")
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                outcome,
-                super::runtime::ManagedRunOutcome::RestartRequested
-            );
+            assert_eq!(outcome, super::runtime::ManagedRunOutcome::RestartRequested);
         })
         .await;
 
@@ -11447,7 +11467,10 @@ async fn managed_drain_pause_and_cancel_resumes_claiming_without_restart() {
             // While Pause drain is active, runtime stays alive and claims 0 tasks.
             tokio::time::sleep(Duration::from_millis(250)).await;
             assert!(!run_handle.is_finished(), "pause mode must stay alive");
-            assert!(!served.load(Ordering::SeqCst), "pause mode must claim 0 tasks");
+            assert!(
+                !served.load(Ordering::SeqCst),
+                "pause mode must claim 0 tasks"
+            );
 
             // Cancel drain -> runtime resumes claiming immediately without restart.
             assert!(clear_drain_state(&dir_path).unwrap());
