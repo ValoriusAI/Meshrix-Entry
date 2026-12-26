@@ -480,7 +480,8 @@ pub async fn start_peer_server(
     handler: Arc<dyn PeerControlHandler>,
 ) -> Result<PeerServerGuard> {
     ensure_managed_root(data_dir)?;
-    let _peers = ensure_peers_dir(data_dir)?;
+    #[cfg_attr(unix, allow(unused_variables))]
+    let peers = ensure_peers_dir(data_dir)?;
 
     // Check if an already-alive peer owns this endpoint; clean up stale artifacts.
     if probe_peer(data_dir, kind).await.is_some() {
