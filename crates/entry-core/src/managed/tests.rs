@@ -2220,6 +2220,95 @@ async fn managed_progress_coalesces_stream_but_flushes_state_transitions_immedia
     assert_eq!(events[1]["payload"]["text"], "Publishing commit");
 }
 
+#[tokio::test]
+async fn managed_progress_never_overwrites_unsent_state_with_preview_and_retries_failed_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let event_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let event_attempts_srv = event_attempts.clone();
+    let delivered_notify = Arc::new(tokio::sync::Notify::new());
+    let delivered_notify_srv = delivered_notify.clone();
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/event" => {
+            let attempt = event_attempts_srv.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                // Fail the very first event delivery transiently so the runtime must
+                // NOT mark that projection as sent and must retry it.
+                return (503, json!({ "error": { "code": "temporarily_unavailable" } }));
+            }
+            if let Some(ev) = body["events"].as_array().and_then(|arr| arr.first()) {
+                if ev["kind"] == "agent.message" && ev["payload"]["text"] == "after state" {
+                    delivered_notify_srv.notify_one();
+                }
+            }
+            event_ok(body)
+        }
+        "/api/endpoints/worker/complete" => (200, ack_view(body, DISPATCH)),
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.heartbeat_ms = None;
+    config.progress_flush_ms = Some(10);
+    let (runtime, task) = progress_agent_runtime(
+        dir.path(),
+        &mut config,
+        Box::new(move |handlers| {
+            let delivered_notify = delivered_notify.clone();
+            Box::pin(async move {
+                (handlers.before_prompt)().await?;
+                // Emit a lifecycle state transition and immediately follow it with
+                // streaming message/tool/plan previews before progress_lane runs.
+                // None of the previews may overwrite the unsent state transition.
+                (handlers.on_progress)(
+                    ExecutionProgressKind::State,
+                    "Applying verified patch".to_string(),
+                )
+                .await?;
+                (handlers.on_progress)(ExecutionProgressKind::Tool, "running git diff".to_string())
+                    .await?;
+                (handlers.on_progress)(
+                    ExecutionProgressKind::Plan,
+                    "step 2 of 2".to_string(),
+                )
+                .await?;
+                (handlers.on_progress)(
+                    ExecutionProgressKind::Message,
+                    "after state".to_string(),
+                )
+                .await?;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    delivered_notify.notified(),
+                )
+                .await;
+                Ok(())
+            })
+        }),
+    );
+    tokio::time::timeout(Duration::from_secs(5), runtime.execute_assignment(&task))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let all_attempts: Vec<_> = server
+        .hits("/api/endpoints/worker/event")
+        .into_iter()
+        .map(|body| body["events"][0].clone())
+        .collect();
+    // Attempt 0 failed with 503 for "Applying verified patch"; attempt 1 retried the exact
+    // same state transition and succeeded; then the trailing preview flushed.
+    assert!(
+        all_attempts.len() >= 3,
+        "expected failed attempt + retried state + trailing preview: {all_attempts:?}"
+    );
+    assert_eq!(all_attempts[0]["kind"], "agent.state");
+    assert_eq!(all_attempts[0]["payload"]["text"], "Applying verified patch");
+    assert_eq!(all_attempts[1]["kind"], "agent.state");
+    assert_eq!(all_attempts[1]["payload"]["text"], "Applying verified patch");
+    assert_eq!(all_attempts[2]["kind"], "agent.message");
+    assert_eq!(all_attempts[2]["payload"]["text"], "after state");
+}
+
 struct CountingAgentExecutor {
     effects: Arc<std::sync::atomic::AtomicUsize>,
     text: String,

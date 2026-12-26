@@ -7,7 +7,7 @@
 //! HTTP idle response is not a business-task timeout.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,67 @@ use super::wire::{
     ManagedPollResponse, ManagedTaskAssignment, ManagedTaskEvent, ManagedTaskOutcome,
     ManagedTaskOutcomeState, ManagedWorkspace,
 };
+
+const MAX_PENDING_PROGRESS_STATES: usize = 64;
+
+#[derive(Default)]
+struct ProgressChannelState {
+    pending_states: VecDeque<String>,
+    latest_preview: Option<(&'static str, String)>,
+    closed: bool,
+}
+
+struct ProgressSender {
+    state: Rc<RefCell<ProgressChannelState>>,
+    notify: Rc<tokio::sync::Notify>,
+}
+
+impl ProgressSender {
+    fn send(&self, item: Option<(&'static str, String)>) -> std::result::Result<(), ()> {
+        let Some((kind, text)) = item else {
+            return Ok(());
+        };
+        let mut st = self.state.borrow_mut();
+        if kind == "state" {
+            if st.pending_states.back().map(String::as_str) != Some(text.as_str()) {
+                if st.pending_states.len() >= MAX_PENDING_PROGRESS_STATES {
+                    st.pending_states.pop_front();
+                }
+                st.pending_states.push_back(text);
+            }
+            // Any older unsent streaming preview from before this lifecycle state
+            // transition is superseded; subsequent previews will never overwrite
+            // `pending_states`.
+            st.latest_preview = None;
+        } else {
+            st.latest_preview = Some((kind, text));
+        }
+        drop(st);
+        self.notify.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for ProgressSender {
+    fn drop(&mut self) {
+        self.state.borrow_mut().closed = true;
+        self.notify.notify_one();
+    }
+}
+
+fn progress_channel() -> (
+    ProgressSender,
+    Rc<RefCell<ProgressChannelState>>,
+    Rc<tokio::sync::Notify>,
+) {
+    let state = Rc::new(RefCell::new(ProgressChannelState::default()));
+    let notify = Rc::new(tokio::sync::Notify::new());
+    let sender = ProgressSender {
+        state: Rc::clone(&state),
+        notify: Rc::clone(&notify),
+    };
+    (sender, state, notify)
+}
 
 fn exponential_delay(base_ms: u64, streak: u32, max_shift: u32, cap_ms: u64) -> Duration {
     let shift = streak.saturating_sub(1).min(max_shift);
@@ -2156,8 +2217,7 @@ impl Lane {
         let data_dir = self.data_dir.clone();
         let waiters = self.permission_waiters.clone();
         let cancel_lane = cancel.clone();
-        let (progress_tx, mut latest_rx) =
-            tokio::sync::watch::channel::<Option<(&'static str, String)>>(None);
+        let (progress_tx, progress_state, progress_notify) = progress_channel();
         let progress_tx = Rc::new(progress_tx);
         let progress_lane = {
             let transport = transport.clone();
@@ -2166,54 +2226,113 @@ impl Lane {
             let progress_renewal = last_event_sent.clone();
             let config = self.live_config.clone();
             tokio::task::spawn_local(async move {
-                let mut last_projection = None;
-                let mut last_flush = None;
-                while latest_rx.changed().await.is_ok() {
-                    let is_urgent_state = |rx: &tokio::sync::watch::Receiver<
-                        Option<(&'static str, String)>,
-                    >,
-                                           prev: &Option<(&'static str, String)>|
-                     -> bool {
-                        let current = rx.borrow();
-                        matches!(*current, Some(("state", _))) && *current != *prev
-                    };
-                    if let Some(since) = last_flush {
-                        if !is_urgent_state(&latest_rx, &last_projection) {
-                            // Coalesce non-urgent streaming previews until the next flush,
-                            // an urgent state transition, or sender close, whichever comes
-                            // first. Closing and state transitions flush without delay.
-                            tokio::select! {
-                                _ = config.wait(since, |c| Duration::from_millis(c.progress_flush_ms())) => {},
-                                _ = async {
-                                    while latest_rx.changed().await.is_ok() {
-                                        if is_urgent_state(&latest_rx, &last_projection) {
-                                            break;
-                                        }
-                                    }
-                                } => {},
-                            }
+                let mut last_sent_state: Option<String> = None;
+                let mut last_preview: Option<(&'static str, String)> = None;
+                let mut last_flush: Option<TokioInstant> = None;
+                loop {
+                    let next_state = progress_state.borrow().pending_states.front().cloned();
+                    if let Some(state_text) = next_state {
+                        if last_sent_state.as_deref() == Some(state_text.as_str()) {
+                            progress_state.borrow_mut().pending_states.pop_front();
+                            continue;
                         }
-                    }
-                    let projection = latest_rx.borrow_and_update().clone();
-                    if projection == last_projection {
-                        continue;
-                    }
-                    if let Some((kind, text)) = &projection {
-                        last_flush = Some(TokioInstant::now());
                         let event = task_event(
                             &progress_seq,
-                            &format!("agent.{kind}"),
-                            json!({ "text": text }),
+                            "agent.state",
+                            json!({ "text": state_text }),
                         );
                         if transport
                             .events(&progress_assignment, &[event])
                             .await
                             .is_ok()
                         {
-                            progress_renewal.set(TokioInstant::now());
+                            let now = TokioInstant::now();
+                            progress_renewal.set(now);
+                            last_flush = Some(now);
+                            last_sent_state = Some(state_text);
+                            progress_state.borrow_mut().pending_states.pop_front();
+                        } else {
+                            if progress_state.borrow().closed {
+                                break;
+                            }
+                            let failed_at = TokioInstant::now();
+                            tokio::select! {
+                                _ = config.wait(failed_at, |c| Duration::from_millis(c.progress_flush_ms().max(50))) => {},
+                                _ = progress_notify.notified() => {},
+                            }
                         }
-                        last_projection = projection;
+                        continue;
                     }
+
+                    let preview_pending = {
+                        let st = progress_state.borrow();
+                        st.latest_preview.as_ref().is_some_and(|p| Some(p) != last_preview.as_ref())
+                    };
+                    if preview_pending {
+                        let closed_now = progress_state.borrow().closed;
+                        if let Some(since) = last_flush {
+                            if !closed_now {
+                                // Coalesce non-urgent streaming previews until the next flush,
+                                // an urgent state transition, or sender close, whichever comes
+                                // first. Closing and state transitions flush without delay.
+                                tokio::select! {
+                                    _ = config.wait(since, |c| Duration::from_millis(c.progress_flush_ms())) => {},
+                                    _ = async {
+                                        loop {
+                                            progress_notify.notified().await;
+                                            let st = progress_state.borrow();
+                                            if !st.pending_states.is_empty() || st.closed {
+                                                break;
+                                            }
+                                        }
+                                    } => {},
+                                }
+                            }
+                        }
+                        if !progress_state.borrow().pending_states.is_empty() {
+                            continue;
+                        }
+                        let projection = progress_state.borrow().latest_preview.clone();
+                        if projection == last_preview {
+                            continue;
+                        }
+                        if let Some((kind, text)) = &projection {
+                            let event = task_event(
+                                &progress_seq,
+                                &format!("agent.{kind}"),
+                                json!({ "text": text }),
+                            );
+                            if transport
+                                .events(&progress_assignment, &[event])
+                                .await
+                                .is_ok()
+                            {
+                                let now = TokioInstant::now();
+                                progress_renewal.set(now);
+                                last_flush = Some(now);
+                                last_preview = projection;
+                                let mut st = progress_state.borrow_mut();
+                                if st.latest_preview == last_preview {
+                                    st.latest_preview = None;
+                                }
+                            } else {
+                                if progress_state.borrow().closed {
+                                    break;
+                                }
+                                let failed_at = TokioInstant::now();
+                                tokio::select! {
+                                    _ = config.wait(failed_at, |c| Duration::from_millis(c.progress_flush_ms().max(50))) => {},
+                                    _ = progress_notify.notified() => {},
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if progress_state.borrow().closed {
+                        break;
+                    }
+                    progress_notify.notified().await;
                 }
             })
         };
