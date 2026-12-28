@@ -86,7 +86,10 @@ impl Bootstrap {
         {
             use std::os::unix::fs::MetadataExt;
             let metadata = file.metadata().map_err(|_| invalid())?;
-            if metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
+            // SAFETY: `geteuid` is thread-safe and takes no pointers.
+            #[allow(unsafe_code)]
+            let euid = unsafe { libc::geteuid() };
+            if metadata.mode() & 0o077 != 0 || metadata.uid() != euid {
                 return Err(invalid());
             }
         }

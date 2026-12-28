@@ -27,18 +27,16 @@ pub struct PageBuildContext<'a> {
     pub standalone_peer: Option<&'a PeerDescribeResult>,
 }
 
-pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
-    let config = load_managed_config(ctx.data_dir).ok().flatten();
-    let coord = load_coordination(ctx.data_dir).unwrap_or_default();
-    let mailbox_items = MailboxStore::open(ctx.data_dir)
-        .and_then(|store| {
-            store.list(&MailboxListFilter {
-                limit: Some(50),
-                ..Default::default()
-            })
+pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> meshrix_entry_core::Result<Value> {
+    let config = load_managed_config(ctx.data_dir)?;
+    let coord = load_coordination(ctx.data_dir)?;
+    let mailbox_items = MailboxStore::open(ctx.data_dir).and_then(|store| {
+        store.list(&MailboxListFilter {
+            limit: Some(50),
+            ..Default::default()
         })
-        .unwrap_or_default();
-    let ledgers = list_pipeline_ledgers(ctx.data_dir).unwrap_or_default();
+    })?;
+    let ledgers = list_pipeline_ledgers(ctx.data_dir)?;
 
     let unread_count = mailbox_items
         .iter()
@@ -273,7 +271,7 @@ pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
         ]
     });
 
-    json!({
+    Ok(json!({
         "schema": PAGE_RESOURCE_SCHEMA,
         "pluginId": PLUGIN_ID,
         "generation": ctx.generation,
@@ -286,7 +284,7 @@ pub fn build_page_resource(ctx: &PageBuildContext<'_>) -> Value {
             progress_section,
             settings_section
         ]
-    })
+    }))
 }
 
 pub fn project_collaboration_snapshot(

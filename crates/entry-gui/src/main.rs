@@ -2,6 +2,7 @@
 // otherwise flash a terminal window on launch. Debug builds keep the console
 // so tracing output stays visible.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
 
 //! Meshrix Entry — native GPU-accelerated managed-endpoint desktop shell (GPUI).
 
@@ -47,10 +48,13 @@ fn launch_args(
 fn main() -> anyhow::Result<()> {
     let opts = GuiOptions::parse_from(launch_args(std::env::args_os()));
 
-    let _ = tracing_subscriber::fmt()
+    if let Err(err) = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
-        .try_init();
+        .try_init()
+    {
+        eprintln!("warning: failed to initialize tracing subscriber: {err}");
+    }
 
     let data_dir = opts.bootstrap.data_dir()?;
     let wrap_secret = opts.bootstrap.wrap_secret()?;
@@ -59,7 +63,9 @@ fn main() -> anyhow::Result<()> {
     gpui_platform::application()
         .with_assets(EmbeddedAssets)
         .run(move |cx: &mut App| {
-            let _ = cx.text_system().add_fonts(crate::assets::embedded_fonts());
+            if let Err(err) = cx.text_system().add_fonts(crate::assets::embedded_fonts()) {
+                tracing::warn!(%err, "failed to load embedded fonts");
+            }
             bind_text_input_keys(cx);
             cx.activate(true);
 
@@ -82,10 +88,12 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             };
 
-            cx.open_window(window_options, |_window, cx| {
+            if let Err(err) = cx.open_window(window_options, |_window, cx| {
                 cx.new(|cx| EntryWorkspace::new(data_dir, bridge, cx))
-            })
-            .expect("open Meshrix Entry GPUI window");
+            }) {
+                tracing::error!(%err, "failed to open Meshrix Entry GPUI window");
+                cx.quit();
+            }
         });
 
     Ok(())

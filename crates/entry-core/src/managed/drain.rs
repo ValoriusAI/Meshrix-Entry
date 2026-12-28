@@ -146,31 +146,66 @@ pub fn clear_drain_state(data_dir: &Path) -> Result<bool> {
 /// so it wakes immediately from an idle `/wake` wait or poll sleep to observe
 /// updated `drain.json` state.
 pub async fn signal_running_daemon(data_dir: &Path) -> Option<u32> {
+    signal_running_daemon_with_sighup(data_dir, cfg!(unix)).await
+}
+
+async fn signal_running_daemon_with_sighup(data_dir: &Path, use_sighup: bool) -> Option<u32> {
+    let peer = super::coordination::probe_peer(
+        data_dir,
+        super::coordination::CoordinationPeerKind::Standalone,
+    )
+    .await?;
     #[cfg(unix)]
-    {
-        let peer = super::coordination::probe_peer(
-            data_dir,
-            super::coordination::CoordinationPeerKind::Standalone,
-        )
-        .await?;
-        if peer.pid > 1 && peer.pid != std::process::id() {
-            let rc = unsafe { libc::kill(peer.pid as libc::pid_t, libc::SIGHUP) };
+    if use_sighup && peer.reload_on_sighup == Some(true) {
+        let pid = peer_pid(peer.pid)?;
+        if peer.pid != std::process::id() {
+            // SAFETY: `peer_pid` guarantees `pid` is strictly in `2..=i32::MAX`,
+            // so `libc::kill` targets a single non-init process and can never wrap to `-1`
+            // or `0` (process group broadcast).
+            #[allow(unsafe_code)]
+            let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
             if rc == 0 {
                 return Some(peer.pid);
             }
         }
-        None
+        return None;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = data_dir;
-        None
+    if peer.reload_on_sighup.is_none() || !use_sighup {
+        if let Err(err) = super::coordination::notify_coordination_changed(
+            data_dir,
+            super::coordination::CoordinationPeerKind::Standalone,
+            peer.coordination_revision,
+        )
+        .await
+        {
+            tracing::debug!(
+                pid = peer.pid,
+                code = %err.code(),
+                "failed notifying standalone peer of drain change"
+            );
+        }
     }
+    None
+}
+
+#[cfg(unix)]
+pub(super) fn peer_pid(raw: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(raw).ok().filter(|pid| *pid > 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn pid_is_checked_before_conversion() {
+        for id in [0, 1, u32::MAX, i32::MAX as u32 + 1] {
+            assert!(peer_pid(id).is_none());
+        }
+        assert_eq!(peer_pid(2), Some(2));
+        assert_eq!(peer_pid(i32::MAX as u32), Some(i32::MAX));
+    }
 
     #[test]
     fn drain_state_roundtrips_and_clears_cleanly() {

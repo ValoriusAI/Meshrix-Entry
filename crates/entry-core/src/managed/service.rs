@@ -261,9 +261,13 @@ impl ManagedService {
             self.persist_enrollment(config, state, Some(organization), pending_id.as_deref())?;
         // Persist first. If the acknowledgement is lost, only this device can
         // redeem the remaining proof, and it expires at the service.
-        let _ = transport
+        if transport
             .acknowledge_login(&credential, &receipt.endpoint_id)
-            .await;
+            .await
+            .is_err()
+        {
+            tracing::warn!("login acknowledgement deferred after enrollment");
+        }
         Ok(receipt)
     }
 

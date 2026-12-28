@@ -268,18 +268,41 @@ pub fn list_pipeline_ledgers(data_dir: &Path) -> Result<Vec<PipelineLedgerRecord
     };
     let mut out = Vec::new();
     for entry in entries {
-        let Ok(entry) = entry else { continue };
+        let entry = entry.map_err(|e| {
+            entry_error(
+                "pipeline_ledger_list_failed",
+                "Failed reading pipeline directory entry.",
+            )
+            .caused_by(e)
+        })?;
         let ledger_path = entry.path().join(PIPELINE_LEDGER_FILE);
-        let Ok(mut file) = crate::private_fs::open_owned_file(&ledger_path) else {
-            continue;
+        let mut file = match crate::private_fs::open_owned_file(&ledger_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(entry_error(
+                    "pipeline_ledger_read_failed",
+                    "Failed opening pipeline ledger.",
+                )
+                .caused_by(e));
+            }
         };
         let mut raw = Vec::new();
-        if file.read_to_end(&mut raw).is_err() {
-            continue;
-        }
-        if let Ok(record) = serde_json::from_slice::<PipelineLedgerRecord>(&raw) {
-            out.push(record);
-        }
+        file.read_to_end(&mut raw).map_err(|e| {
+            entry_error(
+                "pipeline_ledger_read_failed",
+                "Failed reading pipeline ledger.",
+            )
+            .caused_by(e)
+        })?;
+        let record: PipelineLedgerRecord = serde_json::from_slice(&raw).map_err(|e| {
+            entry_error(
+                "pipeline_ledger_corrupt",
+                "Persisted pipeline ledger is malformed.",
+            )
+            .caused_by(e)
+        })?;
+        out.push(record);
     }
     out.sort_by(|a, b| {
         b.updated_at_ms
@@ -829,10 +852,7 @@ async fn execute_or_resume_pipeline_inner(
         };
 
         if let Err(err) = stage_res {
-            let terminal_cp_state = if err.code.contains("blocked")
-                || err.code.contains("missing_approval")
-                || err.code.contains("denied")
-            {
+            let terminal_cp_state = if is_blocked_stage_error_code(err.code()) {
                 EndpointStageExecutionState::Blocked
             } else {
                 EndpointStageExecutionState::Failed
@@ -863,6 +883,13 @@ async fn execute_or_resume_pipeline_inner(
     Ok(ledger)
 }
 
+/// Canonical classification of stage error codes shared by the durable ledger
+/// and host collaboration projections so both agree on blocked vs failed.
+#[must_use]
+pub fn is_blocked_stage_error_code(code: &str) -> bool {
+    code.contains("blocked") || code.contains("missing_approval") || code.contains("denied")
+}
+
 fn fail_stage<T>(
     data_dir: &Path,
     ledger: &mut PipelineLedgerRecord,
@@ -875,8 +902,8 @@ fn fail_stage<T>(
     } else {
         PipelineRunState::Failed
     };
-    ledger.error_code = Some(err.code.clone());
-    ledger.error_detail = Some(err.message.clone());
+    ledger.error_code = Some(err.code().to_owned());
+    ledger.error_detail = Some(err.message().to_owned());
     let failed_cp = EndpointStageCheckpoint {
         pipeline_id: ledger.pipeline_id.clone(),
         task_id: ledger.task_id.clone(),
@@ -891,7 +918,14 @@ fn fail_stage<T>(
         approval_receipt_digest: ledger.latest_approval_receipt_digest.clone(),
         recorded_at: now_epoch_ms(),
     };
-    let _ = append_checkpoint(data_dir, ledger, failed_cp);
+    if let Err(cp_err) = append_checkpoint(data_dir, ledger, failed_cp) {
+        tracing::warn!(
+            pipeline_id = %ledger.pipeline_id,
+            stage_id = %stage.stage_id,
+            code = %cp_err.code(),
+            "failed to append failure stage checkpoint"
+        );
+    }
     Err(err)
 }
 
@@ -1179,10 +1213,10 @@ async fn invoke_gate_helper(
 
     let read_fut = async {
         let mut stdout = Vec::new();
-        child
-            .stdout
-            .take()
-            .expect("gate helper stdout piped")
+        let Some(child_stdout) = child.stdout.take() else {
+            return Err(std::io::Error::other("gate helper stdout pipe unavailable"));
+        };
+        child_stdout
             .take(MAX_REPLY_BYTES + 1)
             .read_to_end(&mut stdout)
             .await?;
@@ -1399,18 +1433,18 @@ async fn run_approval_publish_stage(
     ledger.current_head_sha = Some(snap.head_sha.clone());
     ledger.current_tree_sha = Some(snap.tree_sha.clone());
 
-    if ledger.audited_head_sha.as_deref() != Some(snap.head_sha.as_str())
-        || ledger.latest_audit_receipt_digest.is_none()
-    {
+    let Some(audit_digest) = ledger.latest_audit_receipt_digest.clone() else {
+        return Err(entry_error(
+            "approval_publish_missing_audit_receipt",
+            "Candidate publication requires a passing privacy-gate audit receipt for the exact current HEAD commit.",
+        ));
+    };
+    if ledger.audited_head_sha.as_deref() != Some(snap.head_sha.as_str()) {
         return Err(entry_error(
             "approval_publish_missing_audit_receipt",
             "Candidate publication requires a passing privacy-gate audit receipt for the exact current HEAD commit.",
         ));
     }
-    let audit_digest = ledger
-        .latest_audit_receipt_digest
-        .clone()
-        .expect("checked above");
 
     let settings: &ApprovalGateSettings = &params.config.approval_gate;
     if !settings.enabled || settings.trusted_keys.is_empty() {

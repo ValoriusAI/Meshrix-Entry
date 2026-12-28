@@ -1308,8 +1308,9 @@ mod tests {
         let mut domain_input = Vec::with_capacity(
             super::super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.len() + canonical.len(),
         );
-        domain_input
-            .extend_from_slice(super::super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.as_bytes());
+        domain_input.extend_from_slice(
+            super::super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.as_bytes(),
+        );
         domain_input.extend_from_slice(&canonical);
         let raw_sig = signer.sign(&domain_input);
         v2_task.signature = Some(ManagedSignature {

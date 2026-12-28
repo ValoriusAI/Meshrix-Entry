@@ -124,7 +124,8 @@ pub fn random_bytes(len: usize) -> Vec<u8> {
 pub fn generate_mldsa87_keypair() -> MlDsa87Keypair {
     let mut seed = [0u8; ML_DSA_87_SEED_BYTES];
     rand::rng().fill(&mut seed);
-    let kp = mldsa87_keypair_from_seed(&seed).expect("32-byte ML-DSA-87 seed is always valid");
+    let signing_key = MlDsaSigningKey::<MlDsa87>::from_seed(&seed.into());
+    let kp = MlDsa87Keypair { seed, signing_key };
     seed.zeroize();
     kp
 }
@@ -345,21 +346,29 @@ pub fn mlkem1024_decapsulate(
 }
 
 /// HKDF-SHA-256 retained for encrypted local file-custody wrap-secret compatibility.
-pub fn hkdf_label(key: &[u8], label: &str, out_len: usize) -> Vec<u8> {
+pub fn hkdf_label(key: &[u8], label: &str, out_len: usize) -> Result<Vec<u8>> {
     let hk = Hkdf::<Sha256>::new(Some(ENTRY_KDF_SALT), key);
     let mut out = vec![0u8; out_len];
-    hk.expand(label.as_bytes(), &mut out)
-        .expect("HKDF-SHA-256 expand with valid length");
-    out
+    hk.expand(label.as_bytes(), &mut out).map_err(|_| {
+        entry_error(
+            "kdf_invalid_length",
+            "HKDF-SHA-256 output length is invalid.",
+        )
+    })?;
+    Ok(out)
 }
 
 /// HKDF-SHA-512 for post-quantum Category 5 symmetric key derivation.
-pub fn hkdf_sha512_label(key: &[u8], label: &str, out_len: usize) -> Vec<u8> {
+pub fn hkdf_sha512_label(key: &[u8], label: &str, out_len: usize) -> Result<Vec<u8>> {
     let hk = Hkdf::<Sha512>::new(Some(ENTRY_PQ_KDF_SALT), key);
     let mut out = vec![0u8; out_len];
-    hk.expand(label.as_bytes(), &mut out)
-        .expect("HKDF-SHA-512 expand with valid length");
-    out
+    hk.expand(label.as_bytes(), &mut out).map_err(|_| {
+        entry_error(
+            "kdf_invalid_length",
+            "HKDF-SHA-512 output length is invalid.",
+        )
+    })?;
+    Ok(out)
 }
 
 pub fn generate_opaque_id() -> String {
@@ -438,10 +447,16 @@ mod tests {
     #[test]
     fn hkdf_sha256_and_sha512_deterministic() {
         let ikm = [0x11u8; 32];
-        assert_eq!(hkdf_label(&ikm, "l", 32), hkdf_label(&ikm, "l", 32));
-        assert_ne!(hkdf_label(&ikm, "l", 32), hkdf_label(&ikm, "o", 32));
-        let pq = hkdf_sha512_label(&ikm, "pq", 64);
+        assert_eq!(
+            hkdf_label(&ikm, "l", 32).unwrap(),
+            hkdf_label(&ikm, "l", 32).unwrap()
+        );
+        assert_ne!(
+            hkdf_label(&ikm, "l", 32).unwrap(),
+            hkdf_label(&ikm, "o", 32).unwrap()
+        );
+        let pq = hkdf_sha512_label(&ikm, "pq", 64).unwrap();
         assert_eq!(pq.len(), 64);
-        assert_eq!(pq, hkdf_sha512_label(&ikm, "pq", 64));
+        assert_eq!(pq, hkdf_sha512_label(&ikm, "pq", 64).unwrap());
     }
 }

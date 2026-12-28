@@ -94,7 +94,9 @@ impl HostRpcClient {
             "method": method,
             "params": params,
         });
-        let _ = self.write_frame(&frame).await;
+        if self.write_frame(&frame).await.is_err() {
+            tracing::debug!("host RPC delivery failed");
+        }
     }
 
     pub async fn request(
@@ -151,10 +153,14 @@ impl HostRpcClient {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Host returned JSON-RPC error.");
-            let _ = tx.send(Err(entry_error(code, msg)));
+            if tx.send(Err(entry_error(code, msg))).is_err() {
+                tracing::debug!("receiver closed");
+            }
         } else {
             let result = frame.get("result").cloned().unwrap_or(Value::Null);
-            let _ = tx.send(Ok(result));
+            if tx.send(Ok(result)).is_err() {
+                tracing::debug!("receiver closed");
+            }
         }
     }
 }
@@ -177,6 +183,53 @@ struct HostAgentExecuteParams<'a> {
     base_sha: Option<&'a str>,
 }
 
+#[derive(Default)]
+pub(super) struct StageTracker {
+    /// Active handoff drain guard count; cleared automatically when handoff completes.
+    handoff_draining: usize,
+    /// Permanent shutdown fence set by `extension.shutdown`.
+    shutting_down: bool,
+    next_id: u64,
+    active: Vec<(u64, InFlightStageInfo)>,
+}
+
+pub(super) struct HandoffDrainGuard {
+    state: Arc<BridgeState>,
+}
+
+impl Drop for HandoffDrainGuard {
+    fn drop(&mut self) {
+        let mut tracker = self
+            .state
+            .stage_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.handoff_draining = tracker.handoff_draining.saturating_sub(1);
+    }
+}
+
+pub(super) struct ActiveStageGuard {
+    state: Arc<BridgeState>,
+    id: u64,
+}
+
+impl Drop for ActiveStageGuard {
+    fn drop(&mut self) {
+        let now_empty = {
+            let mut tracker = self
+                .state
+                .stage_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.active.retain(|(id, _)| *id != self.id);
+            tracker.active.is_empty()
+        };
+        if now_empty {
+            self.state.stage_drain_notify.notify_waiters();
+        }
+    }
+}
+
 pub struct BridgeState {
     data_dir: PathBuf,
     custody: Arc<dyn CustodyAdapter>,
@@ -186,10 +239,11 @@ pub struct BridgeState {
     carrier_active: AtomicBool,
     standby: AtomicBool,
     max_frame_bytes: AtomicU64,
-    in_flight_stage: Mutex<Option<InFlightStageInfo>>,
+    stage_tracker: std::sync::Mutex<StageTracker>,
     stage_drain_notify: tokio::sync::Notify,
     wake_carrier: Mutex<Option<WakeCarrierHandle>>,
-    peer_guard: Mutex<Option<PeerServerGuard>>,
+    peer_guard: std::sync::Mutex<Option<Arc<tokio::sync::OnceCell<PeerServerGuard>>>>,
+    last_valid_page: Mutex<Option<Value>>,
 }
 
 impl BridgeState {
@@ -207,30 +261,48 @@ impl BridgeState {
             carrier_active: AtomicBool::new(false),
             standby: AtomicBool::new(false),
             max_frame_bytes: AtomicU64::new(DEFAULT_MAX_FRAME_BYTES as u64),
-            in_flight_stage: Mutex::new(None),
+            stage_tracker: Default::default(),
             stage_drain_notify: tokio::sync::Notify::new(),
             wake_carrier: Mutex::new(None),
-            peer_guard: Mutex::new(None),
+            peer_guard: std::sync::Mutex::new(Some(Arc::default())),
+            last_valid_page: Mutex::new(None),
         })
     }
 
     async fn build_current_page(&self) -> Value {
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst);
         let standalone = probe_peer(&self.data_dir, CoordinationPeerKind::Standalone).await;
-        build_page_resource(&PageBuildContext {
+        let mut cache = self.last_valid_page.lock().await;
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst);
+        match build_page_resource(&PageBuildContext {
             data_dir: &self.data_dir,
             generation: gen,
             carrier_active: self.carrier_active.load(Ordering::SeqCst),
             standby: self.standby.load(Ordering::SeqCst),
             standalone_peer: standalone.as_ref(),
-        })
+        }) {
+            Ok(page) => {
+                *cache = Some(page.clone());
+                page
+            }
+            Err(error) => {
+                tracing::warn!(code = %error.code, "page storage read failed");
+                let mut page = cache.clone().unwrap_or_else(|| {
+                    json!({
+                    "schema":crate::page::PAGE_RESOURCE_SCHEMA, "pluginId":PLUGIN_ID,
+                    "title":"Meshrix Entry", "sections":[]})
+                });
+                page["generation"] = json!(gen);
+                page["banner"] = json!({"tone":"danger","detail":"Local store unavailable"});
+                page
+            }
+        }
     }
 
     async fn publish_page_to_host(&self) -> Value {
         let page = self.build_current_page().await;
         let badge_count = page.get("badgeCount").and_then(Value::as_u64).unwrap_or(0);
         let generation = page.get("generation").and_then(Value::as_u64).unwrap_or(1);
-        let _ = self
+        if self
             .rpc
             .request(
                 "host.ui.publish",
@@ -241,27 +313,55 @@ impl BridgeState {
                     "page": page,
                 }),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            tracing::debug!("host RPC delivery failed");
+        }
         page
     }
 
     async fn start_peer_listener(self: &Arc<Self>) {
-        let mut guard = self.peer_guard.lock().await;
-        if guard.is_some() {
-            return;
-        }
-        let handler: Arc<dyn PeerControlHandler> = Arc::new(PluginPeerHandler {
-            state: Arc::clone(self),
-        });
-        if let Ok(server) =
-            start_peer_server(&self.data_dir, CoordinationPeerKind::LicoupPlugin, handler).await
+        // Cancelled initializers leave the cell retryable. A retired cell
+        // cannot publish a guard into a later listener generation.
+        let slot = self
+            .peer_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(slot) = slot else { return };
+        if let Err(error) = slot
+            .get_or_try_init(|| async {
+                let handler: Arc<dyn PeerControlHandler> = Arc::new(PluginPeerHandler {
+                    state: Arc::clone(self),
+                });
+                start_peer_server(&self.data_dir, CoordinationPeerKind::LicoupPlugin, handler).await
+            })
+            .await
         {
-            *guard = Some(server);
+            tracing::warn!(code=%error.code,"listener start failed");
         }
+    }
+
+    fn shutdown_peer_listener(&self) {
+        let retired = self
+            .peer_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(retired);
     }
 
     async fn start_wake_carrier(self: &Arc<Self>) {
         let mut slot = self.wake_carrier.lock().await;
+        if self
+            .stage_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutting_down
+        {
+            return;
+        }
         if slot.is_some() {
             return;
         }
@@ -308,7 +408,9 @@ impl BridgeState {
             {
                 for ledger in ledgers {
                     if let Ok(req) = ledger.to_reconcile_request() {
-                        let _ = transport.reconcile_pipeline(&req).await;
+                        if transport.reconcile_pipeline(&req).await.is_err() {
+                            tracing::debug!("pipeline reconciliation failed");
+                        }
                     }
                 }
             }
@@ -323,7 +425,13 @@ impl BridgeState {
                 };
                 match wait_result {
                     Ok(WakeWaitOutcome::Woken) => {
-                        let _ = state.sync_mailbox_with_transport(&transport, &config).await;
+                        if state
+                            .sync_mailbox_with_transport(&transport, &config)
+                            .await
+                            .is_err()
+                        {
+                            tracing::debug!("mailbox synchronization failed");
+                        }
                         let _ = state.publish_page_to_host().await;
                     }
                     Ok(WakeWaitOutcome::Stopped) | Ok(WakeWaitOutcome::Unsupported) => break,
@@ -352,7 +460,17 @@ impl BridgeState {
             if let Some(sig) = &h.wake_signal {
                 sig.wake();
             }
-            let _ = tokio::time::timeout(Duration::from_secs(3), h.task).await;
+            let mut task = h.task;
+            match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => tracing::warn!("wake carrier failed"),
+                Err(_) => {
+                    task.abort();
+                    if task.await.is_err() {
+                        tracing::debug!("wake carrier cancelled");
+                    }
+                }
+            }
         }
         self.carrier_active.store(false, Ordering::SeqCst);
     }
@@ -363,20 +481,15 @@ impl BridgeState {
         config: &ManagedConfig,
     ) -> Result<()> {
         let store = MailboxStore::open(&self.data_dir)?;
-        let acked = store.acked_item_ids(128).unwrap_or_default();
+        let acked = store.acked_item_ids(128)?;
         let req = meshrix_entry_core::managed::mailbox::MailboxPollRequest {
             batch_size: 32,
             acknowledged_item_ids: acked,
         };
         if let Some(resp) = transport.poll_mailbox(&req).await? {
-            let mut ingested = 0usize;
-            for item in &resp.items {
-                if store.ingest_wire_item(item, config).is_ok() {
-                    ingested += 1;
-                }
-            }
-            if ingested > 0 {
-                let _ = self
+            let ingested = store.ingest_wire_batch(&resp.items, config)?;
+            if ingested > 0
+                && self
                     .rpc
                     .request(
                         "host.notify.post",
@@ -386,7 +499,10 @@ impl BridgeState {
                             "body": format!("已验签落盘 {ingested} 条新消息"),
                         }),
                     )
-                    .await;
+                    .await
+                    .is_err()
+            {
+                tracing::debug!("host RPC delivery failed");
             }
         }
         Ok(())
@@ -394,19 +510,27 @@ impl BridgeState {
 
     async fn maybe_auto_takeover(self: &Arc<Self>) {
         self.start_peer_listener().await;
-        let coord = load_coordination(&self.data_dir).unwrap_or_default();
+        let Ok(coord) = load_coordination(&self.data_dir) else {
+            tracing::warn!("coordination unavailable; takeover paused");
+            return;
+        };
         if coord.auto_takeover_by_licoup {
             if let Some(standalone) =
                 probe_peer(&self.data_dir, CoordinationPeerKind::Standalone).await
             {
                 if standalone.carrier_active {
-                    let _ = request_handoff(
+                    if request_handoff(
                         &self.data_dir,
                         CoordinationPeerKind::Standalone,
                         CoordinationPeerKind::LicoupPlugin,
                         true,
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("handoff failed");
+                        return;
+                    }
                     self.start_wake_carrier().await;
                     let _ = self.publish_page_to_host().await;
                     return;
@@ -416,19 +540,71 @@ impl BridgeState {
         }
     }
 
-    async fn wait_for_in_flight_stage_drain(&self) {
-        loop {
-            if self.in_flight_stage.lock().await.is_none() {
-                break;
-            }
-            self.stage_drain_notify.notified().await;
+    pub(super) fn begin_handoff_drain(self: &Arc<Self>) -> HandoffDrainGuard {
+        let mut tracker = self
+            .stage_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.handoff_draining = tracker.handoff_draining.saturating_add(1);
+        HandoffDrainGuard {
+            state: Arc::clone(self),
         }
     }
 
-    async fn set_in_flight_stage(&self, info: Option<InFlightStageInfo>) {
-        *self.in_flight_stage.lock().await = info;
-        if self.in_flight_stage.lock().await.is_none() {
-            self.stage_drain_notify.notify_waiters();
+    pub(super) fn begin_shutdown_drain(&self) {
+        self.stage_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutting_down = true;
+    }
+
+    pub(super) fn try_admit_forwarded_stage(
+        self: &Arc<Self>,
+        info: InFlightStageInfo,
+    ) -> std::result::Result<ActiveStageGuard, EntryError> {
+        let mut tracker = self
+            .stage_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tracker.handoff_draining > 0 || tracker.shutting_down {
+            return Err(entry_error(
+                "peer_draining",
+                "Plugin is draining or shutting down and cannot accept new stages.",
+            ));
+        }
+        tracker.next_id = tracker.next_id.wrapping_add(1);
+        let id = tracker.next_id;
+        tracker.active.push((id, info));
+        Ok(ActiveStageGuard {
+            state: Arc::clone(self),
+            id,
+        })
+    }
+
+    pub(super) fn current_in_flight_stage(&self) -> Option<InFlightStageInfo> {
+        self.stage_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .first()
+            .map(|(_, info)| info.clone())
+    }
+
+    pub(super) async fn wait_for_in_flight_stage_drain(&self) {
+        loop {
+            let notified = self.stage_drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let is_empty = self
+                .stage_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active
+                .is_empty();
+            if is_empty {
+                break;
+            }
+            notified.await;
         }
     }
 
@@ -533,7 +709,7 @@ impl BridgeState {
                                 CoordinationPeerKind::LicoupPlugin,
                                 true,
                             )
-                            .await;
+                            .await?;
                         }
                     }
                     self.start_wake_carrier().await;
@@ -558,6 +734,7 @@ impl BridgeState {
                 Ok(self.publish_page_to_host().await)
             }
             "handoff.yield" => {
+                let _drain = self.begin_handoff_drain();
                 self.wait_for_in_flight_stage_drain().await;
                 self.stop_wake_carrier().await;
                 self.standby.store(true, Ordering::SeqCst);
@@ -601,13 +778,13 @@ impl BridgeState {
                     &worktree_dir,
                     record.metadata.task_id.as_deref(),
                 )?;
-                let _ = store.ack(
+                store.ack(
                     item_id,
                     Some("licoup-plugin"),
                     None,
                     Some("patch verified and applied"),
                     Some(&snap.head_sha),
-                );
+                )?;
                 Ok(self.publish_page_to_host().await)
             }
             "mailbox.claim_execute" => {
@@ -714,10 +891,14 @@ impl BridgeState {
             "running",
             started_at_ms,
         );
-        let _ = self
+        if self
             .rpc
             .request("host.collaboration.upsert", initial_snap)
-            .await;
+            .await
+            .is_err()
+        {
+            tracing::debug!("host RPC delivery failed");
+        }
 
         let state_for_agents = Arc::clone(self);
         let data_dir_for_pipeline = self.data_dir.clone();
@@ -797,18 +978,22 @@ impl BridgeState {
                     "completed",
                     started_at_ms,
                 );
-                let _ = self
+                if self
                     .rpc
                     .request("host.collaboration.upsert", final_snap)
-                    .await;
-                let _ = store.ack(
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!("host RPC delivery failed");
+                }
+                store.ack(
                     item_id,
                     Some("licoup-plugin"),
                     claimed.claim.as_ref().map(|c| c.claim_token.as_str()),
                     Some("pipeline completed via LicoUp host.agent.execute"),
                     ledger.current_head_sha.as_deref(),
-                );
-                let _ = self
+                )?;
+                if self
                     .rpc
                     .request(
                         "host.notify.post",
@@ -818,7 +1003,11 @@ impl BridgeState {
                             "body": format!("任务 {} 四阶段流水线已完成", dispatch.task_id),
                         }),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!("host RPC delivery failed");
+                }
                 Ok(())
             }
             Err(err) => {
@@ -854,10 +1043,14 @@ impl BridgeState {
                     overall,
                     started_at_ms,
                 );
-                let _ = self
+                if self
                     .rpc
                     .request("host.collaboration.upsert", failed_snap)
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!("host RPC delivery failed");
+                }
                 Err(err)
             }
         }
@@ -956,15 +1149,21 @@ impl AgentExecutor for HostBridgeAgentExecutor {
         let base_sha = self.base_sha.clone();
         let started_at_ms = self.started_at_ms;
 
+        let admission = state.try_admit_forwarded_stage(InFlightStageInfo {
+            task_id: stage_info.0.clone(),
+            stage_id: stage_info.1.clone(),
+            stage_seq: stage_info.2,
+        });
         tokio::task::spawn_local(async move {
-            state
-                .set_in_flight_stage(Some(InFlightStageInfo {
-                    task_id: stage_info.0.clone(),
-                    stage_id: stage_info.1.clone(),
-                    stage_seq: stage_info.2,
-                }))
-                .await;
-
+            let _stage = match admission {
+                Ok(guard) => guard,
+                Err(error) => {
+                    if tx.send(Err(error)).is_err() {
+                        tracing::trace!("execution cancelled");
+                    }
+                    return;
+                }
+            };
             let mut statuses: BTreeMap<String, &'static str> = BTreeMap::new();
             for s in &policy.stages {
                 let st = if s.stage_seq < stage_info.2 {
@@ -985,10 +1184,14 @@ impl AgentExecutor for HostBridgeAgentExecutor {
                 "running",
                 started_at_ms,
             );
-            let _ = state
+            if state
                 .rpc
                 .request("host.collaboration.upsert", running_snap)
-                .await;
+                .await
+                .is_err()
+            {
+                tracing::debug!("host RPC delivery failed");
+            }
 
             let exec_res = state
                 .execute_agent_via_host(HostAgentExecuteParams {
@@ -1023,13 +1226,19 @@ impl AgentExecutor for HostBridgeAgentExecutor {
                 },
                 started_at_ms,
             );
-            let _ = state
+            if state
                 .rpc
                 .request("host.collaboration.upsert", after_snap)
-                .await;
+                .await
+                .is_err()
+            {
+                tracing::debug!("host RPC delivery failed");
+            }
 
-            state.set_in_flight_stage(None).await;
-            let _ = tx.send(exec_res);
+            drop(_stage);
+            if tx.send(exec_res).is_err() {
+                tracing::debug!("receiver closed");
+            }
         });
 
         Execution {
@@ -1056,7 +1265,8 @@ impl PeerControlHandler for PluginPeerHandler {
             pid: std::process::id(),
             carrier_active: self.state.carrier_active.load(Ordering::SeqCst),
             forwarding_to_licoup: false,
-            in_flight_stage: self.state.in_flight_stage.lock().await.clone(),
+            in_flight_stage: self.state.current_in_flight_stage(),
+            reload_on_sighup: Some(false),
             coordination_revision: coord.revision,
             last_checkpoint_seq: latest_checkpoint_seq(&self.state.data_dir),
             endpoint_id,
@@ -1072,6 +1282,7 @@ impl PeerControlHandler for PluginPeerHandler {
         _target: CoordinationPeerKind,
         drain_current_stage: bool,
     ) -> meshrix_entry_core::Result<HandoffReadyResult> {
+        let _drain = self.state.begin_handoff_drain();
         if drain_current_stage {
             self.state.wait_for_in_flight_stage_drain().await;
         }
@@ -1123,13 +1334,11 @@ impl PeerControlHandler for PluginPeerHandler {
             )
         });
 
-        self.state
-            .set_in_flight_stage(Some(InFlightStageInfo {
-                task_id: req.task_id.clone(),
-                stage_id: req.stage.stage_id.clone(),
-                stage_seq: req.stage.stage_seq,
-            }))
-            .await;
+        let _stage = self.state.try_admit_forwarded_stage(InFlightStageInfo {
+            task_id: req.task_id.clone(),
+            stage_id: req.stage.stage_id.clone(),
+            stage_seq: req.stage.stage_seq,
+        })?;
 
         let exec_res = self
             .state
@@ -1146,7 +1355,6 @@ impl PeerControlHandler for PluginPeerHandler {
             })
             .await;
 
-        self.state.set_in_flight_stage(None).await;
         let exec = exec_res?;
         let post_git = inspect_worktree_git(&ws_path)?;
         if !post_git.clean {
@@ -1213,7 +1421,7 @@ where
                             "id": Value::Null,
                             "error": { "code": -32700, "message": format!("Parse error: {e}") }
                         });
-                        let _ = rpc.write_frame(&err_frame).await;
+                        if rpc.write_frame(&err_frame).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                         continue;
                     }
                 };
@@ -1231,13 +1439,11 @@ where
                     let has_id = frame.get("id").is_some();
                     let id = frame.get("id").cloned().unwrap_or(Value::Null);
                     let Some(method) = frame.get("method").and_then(Value::as_str) else {
-                        if has_id {
-                            let _ = rpc.write_frame(&json!({
+                        if has_id && rpc.write_frame(&json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "error": { "code": -32600, "message": "Invalid Request: missing method" }
-                            })).await;
-                        }
+                            })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                         return;
                     };
                     let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1252,8 +1458,7 @@ where
                                 .clamp(MIN_MAX_FRAME_BYTES as u64, MAX_MAX_FRAME_BYTES as u64);
                             state.max_frame_bytes.store(negotiated, Ordering::SeqCst);
                             state.initialized.store(true, Ordering::SeqCst);
-                            if has_id {
-                                let _ = rpc.write_frame(&json!({
+                            if has_id && rpc.write_frame(&json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
@@ -1262,8 +1467,7 @@ where
                                         "profiles": ["host-bridge", "declarative-ui"],
                                         "methods": ADVERTISED_METHODS,
                                     }
-                                })).await;
-                            }
+                                })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                             rpc.notify("extension.ready", json!({
                                 "profiles": ["host-bridge", "declarative-ui"]
                             })).await;
@@ -1271,33 +1475,29 @@ where
                         }
                         "extension.ready" => {
                             state.maybe_auto_takeover().await;
-                            if has_id {
-                                let _ = rpc.write_frame(&json!({
+                            if has_id && rpc.write_frame(&json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": { "ready": true }
-                                })).await;
-                            }
+                                })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                         }
                         "extension.shutdown" => {
+                            state.begin_shutdown_drain();
                             state.wait_for_in_flight_stage_drain().await;
                             state.stop_wake_carrier().await;
-                            *state.peer_guard.lock().await = None;
-                            if has_id {
-                                let _ = rpc.write_frame(&json!({
+                            state.shutdown_peer_listener();
+                            if has_id && rpc.write_frame(&json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": { "outcome": "stopped" }
-                                })).await;
-                            }
+                                })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                             if let Some(tx) = shutdown_tx.lock().await.take() {
-                                let _ = tx.send(());
+                                if tx.send(()).is_err() { tracing::debug!("receiver closed"); }
                             }
                         }
                         "ui.describe" => {
                             if !state.initialized.load(Ordering::SeqCst) {
-                                if has_id {
-                                    let _ = rpc.write_frame(&json!({
+                                if has_id && rpc.write_frame(&json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "error": {
@@ -1305,24 +1505,20 @@ where
                                             "message": "not_initialized",
                                             "data": { "reasonCode": "not_initialized" }
                                         }
-                                    })).await;
-                                }
+                                    })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                                 return;
                             }
                             state.start_peer_listener().await;
                             let page = state.build_current_page().await;
-                            if has_id {
-                                let _ = rpc.write_frame(&json!({
+                            if has_id && rpc.write_frame(&json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": page
-                                })).await;
-                            }
+                                })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                         }
                         "ui.action" => {
                             if !state.initialized.load(Ordering::SeqCst) {
-                                if has_id {
-                                    let _ = rpc.write_frame(&json!({
+                                if has_id && rpc.write_frame(&json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
                                         "error": {
@@ -1330,8 +1526,7 @@ where
                                             "message": "not_initialized",
                                             "data": { "reasonCode": "not_initialized" }
                                         }
-                                    })).await;
-                                }
+                                    })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                                 return;
                             }
                             state.start_peer_listener().await;
@@ -1357,18 +1552,14 @@ where
                                     })
                                 }
                             };
-                            if has_id {
-                                let _ = rpc.write_frame(&reply).await;
-                            }
+                            if has_id && rpc.write_frame(&reply).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                         }
                         other => {
-                            if has_id {
-                                let _ = rpc.write_frame(&json!({
+                            if has_id && rpc.write_frame(&json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "error": { "code": -32601, "message": format!("Method not found: {other}") }
-                                })).await;
-                            }
+                                })).await.is_err() { tracing::debug!("host RPC delivery failed"); }
                         }
                     }
                 });
@@ -1376,8 +1567,9 @@ where
         }
     }
 
+    state.begin_shutdown_drain();
     state.stop_wake_carrier().await;
-    *state.peer_guard.lock().await = None;
+    state.shutdown_peer_listener();
     Ok(())
 }
 
@@ -1403,5 +1595,61 @@ fn normalize_reason_code(raw: &str) -> String {
         "plugin_action_failed".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    #[tokio::test]
+    async fn overlapping_stages_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let custody = Arc::new(
+            meshrix_entry_core::custody::FileCustodyAdapter::new(
+                dir.path().join("custody"),
+                [7u8; 32],
+            )
+            .unwrap(),
+        );
+        let (writer, _reader) = tokio::io::duplex(4096);
+        let state = BridgeState::new(dir.path().to_owned(), custody, HostRpcClient::new(writer));
+        let create = || {
+            state.try_admit_forwarded_stage(InFlightStageInfo {
+                task_id: "t".into(),
+                stage_id: "s".into(),
+                stage_seq: 1,
+            })
+        };
+        let first = state.build_current_page().await;
+        assert!(first["sections"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()));
+        std::fs::write(dir.path().join("managed/mailbox/items/corrupt.json"), b"{").unwrap();
+        let stale = state.build_current_page().await;
+        assert_eq!(stale["sections"], first["sections"]);
+        assert_eq!(stale["banner"]["tone"], "danger");
+        let a = create().unwrap();
+        let b = create().unwrap();
+        let drain = state.begin_handoff_drain();
+        drop(a);
+        assert!(state.current_in_flight_stage().is_some());
+        assert!(create().is_err());
+        drop(b);
+        state.wait_for_in_flight_stage_drain().await;
+        drop(drain);
+        assert!(create().is_ok());
+        tokio::join!(state.start_peer_listener(), state.start_peer_listener());
+        assert!(state
+            .peer_guard
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .initialized());
+        state.begin_shutdown_drain();
+        state.shutdown_peer_listener();
+        state.start_peer_listener().await;
+        assert!(state.peer_guard.lock().unwrap().is_none());
+        assert!(create().is_err());
     }
 }

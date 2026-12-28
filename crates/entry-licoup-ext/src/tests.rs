@@ -198,6 +198,7 @@ impl PeerControlHandler for MockStandalonePeer {
             carrier_active: self.carrier_active.load(Ordering::SeqCst),
             forwarding_to_licoup: false,
             in_flight_stage: None,
+            reload_on_sighup: Some(false),
             coordination_revision: self.seen_revision.load(Ordering::SeqCst),
             last_checkpoint_seq: 0,
             endpoint_id: Some("ep_00000000-0000-0000-0000-000000000001".to_string()),
@@ -674,6 +675,7 @@ fn page_resource_matches_host_bridge_schema_strictly() {
         carrier_active: true,
         forwarding_to_licoup: false,
         in_flight_stage: None,
+        reload_on_sighup: Some(false),
         coordination_revision: 1,
         last_checkpoint_seq: 0,
         endpoint_id: Some("ep_test".to_string()),
@@ -715,7 +717,7 @@ fn page_resource_matches_host_bridge_schema_strictly() {
     ];
 
     for ctx in &contexts {
-        let page = crate::page::build_page_resource(ctx);
+        let page = crate::page::build_page_resource(ctx).unwrap();
         let banner = page["banner"].as_object().unwrap();
         let tone = banner["tone"].as_str().unwrap();
         assert!(allowed_tones.contains(&tone), "invalid banner tone: {tone}");

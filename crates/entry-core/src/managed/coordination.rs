@@ -114,6 +114,11 @@ pub struct PeerDescribeResult {
     pub last_checkpoint_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_id: Option<String>,
+    /// True only when this peer installs a `SIGHUP` reload handler (the CLI
+    /// daemon). Defaults to absent so older/GUI peers are never killed by a
+    /// default `SIGHUP` disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_on_sighup: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,7 +401,11 @@ pub async fn update_and_notify_coordination(
         )
         .caused_by(e)
     })??;
-    let _ = notify_coordination_changed(data_dir, updated_by.other(), updated.revision).await;
+    if let Err(err) =
+        notify_coordination_changed(data_dir, updated_by.other(), updated.revision).await
+    {
+        tracing::trace!(revision = updated.revision, code = %err.code(), "peer coordination change notification skipped");
+    }
     Ok(updated)
 }
 
@@ -446,7 +455,10 @@ pub struct PeerServerGuard {
 impl Drop for PeerServerGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            // Best-effort shutdown signal; the task may have already exited.
+            if tx.send(()).is_err() {
+                tracing::trace!("peer server shutdown receiver already closed");
+            }
         }
         if let Some(handle) = self.join_handle.take() {
             handle.abort();
@@ -456,7 +468,9 @@ impl Drop for PeerServerGuard {
             use std::os::unix::fs::MetadataExt;
             if let Ok(meta) = std::fs::symlink_metadata(&self.socket_path) {
                 if meta.ino() == self.bound_inode {
-                    let _ = std::fs::remove_file(&self.socket_path);
+                    if let Err(err) = std::fs::remove_file(&self.socket_path) {
+                        tracing::debug!(path = %self.socket_path.display(), %err, "failed removing peer socket on drop");
+                    }
                 }
             }
         }
@@ -471,7 +485,10 @@ impl Drop for PeerServerGuard {
 #[cfg(unix)]
 fn current_euid() -> u32 {
     // SAFETY: `geteuid` is thread-safe and takes no pointers.
-    unsafe { libc::geteuid() }
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::geteuid()
+    }
 }
 
 pub async fn start_peer_server(
@@ -498,7 +515,9 @@ pub async fn start_peer_server(
         let sock_path = peer_socket_path(data_dir, kind);
         match std::fs::symlink_metadata(&sock_path) {
             Ok(_) => {
-                let _ = std::fs::remove_file(&sock_path);
+                if let Err(err) = std::fs::remove_file(&sock_path) {
+                    tracing::debug!(path = %sock_path.display(), %err, "failed removing stale peer socket");
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -646,7 +665,9 @@ async fn serve_peer_stream<R, W>(
                 "id": Value::Null,
                 "error": { "code": -32600, "message": "Peer RPC frame exceeds limit." }
             });
-            let _ = write_ndjson_line(&mut write_half, &err).await;
+            if let Err(werr) = write_ndjson_line(&mut write_half, &err).await {
+                tracing::debug!(%werr, "failed writing error response to peer");
+            }
             break;
         }
         let trimmed = line.trim();
@@ -661,7 +682,9 @@ async fn serve_peer_stream<R, W>(
                     "id": Value::Null,
                     "error": { "code": -32700, "message": "Invalid JSON." }
                 });
-                let _ = write_ndjson_line(&mut write_half, &err).await;
+                if let Err(werr) = write_ndjson_line(&mut write_half, &err).await {
+                    tracing::debug!(%werr, "failed writing error response to peer");
+                }
                 continue;
             }
         };
@@ -676,7 +699,9 @@ async fn serve_peer_stream<R, W>(
                         "id": req_id,
                         "error": { "code": -32001, "message": "Unauthorized peer token." }
                     });
-                    let _ = write_ndjson_line(&mut write_half, &err).await;
+                    if let Err(werr) = write_ndjson_line(&mut write_half, &err).await {
+                        tracing::debug!(%werr, "failed writing error response to peer");
+                    }
                 }
                 break;
             }
@@ -689,7 +714,9 @@ async fn serve_peer_stream<R, W>(
                     "id": req_id,
                     "error": { "code": -32600, "message": "Missing method." }
                 });
-                let _ = write_ndjson_line(&mut write_half, &err).await;
+                if let Err(werr) = write_ndjson_line(&mut write_half, &err).await {
+                    tracing::debug!(%werr, "failed writing error response to peer");
+                }
             }
             continue;
         };
@@ -749,8 +776,8 @@ async fn serve_peer_stream<R, W>(
                     "id": req_id,
                     "error": {
                         "code": -32000,
-                        "message": err.message,
-                        "data": { "code": err.code }
+                        "message": err.message(),
+                        "data": { "code": err.code() }
                     }
                 }),
             };
@@ -1006,6 +1033,7 @@ mod tests {
                 coordination_revision: self.last_seen_revision.load(Ordering::SeqCst),
                 last_checkpoint_seq: 2,
                 endpoint_id: Some("ep_test_01".to_string()),
+                reload_on_sighup: Some(false),
             }
         }
 
@@ -1056,7 +1084,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert_eq!(conflict.code, "coordination_revision_conflict");
+        assert_eq!(conflict.code(), "coordination_revision_conflict");
 
         #[cfg(unix)]
         {

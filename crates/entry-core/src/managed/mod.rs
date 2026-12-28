@@ -27,6 +27,7 @@ pub mod wake;
 pub mod wire;
 
 #[cfg(all(test, feature = "local-agent-runtime"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

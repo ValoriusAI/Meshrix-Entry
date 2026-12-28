@@ -17,21 +17,23 @@ const CORNER: f32 = 0.225;
 /// Obsidian tile fill matching the Meshrix-Platform organization mark.
 const TILE_BG: (u8, u8, u8) = (0x08, 0x09, 0x0c);
 
-fn main() {
-    let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let crate_dir = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is not set")?,
+    );
     let svg_path = crate_dir.join("../../assets/brand/logo.svg");
-    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
     let out_png = out_dir.join("logo.png");
     println!("cargo:rerun-if-changed={}", svg_path.display());
 
     if svg_path.is_file() {
-        let raw_svg = std::fs::read_to_string(&svg_path).expect("read assets/brand/logo.svg");
+        let raw_svg = std::fs::read_to_string(&svg_path)?;
         // Embedded GPUI chrome mark (rendered optically bold so 20px-64px UI tiles stay crisp).
         compose_tile(
             &tune_svg(&raw_svg, StrokeProfile::SmallUi),
             LOGO_SIZE,
             &out_png,
-        );
+        )?;
 
         // Multi-resolution app icon set in OUT_DIR for packaging/redeploy scripts.
         for &(sz, profile) in &[
@@ -44,22 +46,22 @@ fn main() {
             (16, StrokeProfile::Tiny),
         ] {
             let tuned = tune_svg(&raw_svg, profile);
-            compose_tile(&tuned, sz, &out_dir.join(format!("app_icon_{sz}.png")));
+            compose_tile(&tuned, sz, &out_dir.join(format!("app_icon_{sz}.png")))?;
         }
         // Full-bleed square mark (256x256) for web/email square-badge surfaces.
         compose_square(
             &tune_svg(&raw_svg, StrokeProfile::SmallUi),
             256,
             &out_dir.join("mark_square_256.png"),
-        );
+        )?;
     } else {
         let baked = crate_dir.join("assets/logo.png");
-        assert!(
-            baked.is_file(),
-            "neither assets/brand/logo.svg nor assets/logo.png found"
-        );
-        std::fs::copy(&baked, &out_png).expect("copy baked logo.png");
+        if !baked.is_file() {
+            return Err("neither assets/brand/logo.svg nor assets/logo.png found".into());
+        }
+        std::fs::copy(&baked, &out_png)?;
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -99,16 +101,20 @@ fn tune_svg(svg: &str, profile: StrokeProfile) -> Vec<u8> {
         .into_bytes()
 }
 
-fn compose_tile(svg: &[u8], canvas_size: u32, out: &Path) {
-    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default())
-        .expect("parse tuned logo.svg");
+fn compose_tile(
+    svg: &[u8],
+    canvas_size: u32,
+    out: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default())?;
     let svg_size = tree.size();
 
     let tile = canvas_size as f32 * TILE_FILL;
     let pad = (canvas_size as f32 - tile) / 2.0;
 
     // Render white-on-black SVG strokes scaled cleanly inside the rounded tile bounds.
-    let mut strokes = tiny_skia::Pixmap::new(canvas_size, canvas_size).expect("stroke pixmap");
+    let mut strokes = tiny_skia::Pixmap::new(canvas_size, canvas_size)
+        .ok_or("failed to allocate stroke pixmap")?;
     resvg::render(
         &tree,
         tiny_skia::Transform::from_scale(tile / svg_size.width(), tile / svg_size.height())
@@ -116,8 +122,9 @@ fn compose_tile(svg: &[u8], canvas_size: u32, out: &Path) {
         &mut strokes.as_mut(),
     );
 
-    let mut dst = tiny_skia::Pixmap::new(canvas_size, canvas_size).expect("tile pixmap");
-    let path = rounded_rect(pad, pad, tile, tile, tile * CORNER);
+    let mut dst =
+        tiny_skia::Pixmap::new(canvas_size, canvas_size).ok_or("failed to allocate tile pixmap")?;
+    let path = rounded_rect(pad, pad, tile, tile, tile * CORNER)?;
     let mut bg_paint = tiny_skia::Paint::default();
     bg_paint.set_color_rgba8(TILE_BG.0, TILE_BG.1, TILE_BG.2, 255);
     bg_paint.anti_alias = true;
@@ -131,21 +138,20 @@ fn compose_tile(svg: &[u8], canvas_size: u32, out: &Path) {
 
     // Composite white mark strokes onto the obsidian tile, preserving tile alpha.
     let s = strokes.pixels();
-    for (i, px) in dst.pixels_mut().iter_mut().enumerate() {
-        let cov = px.alpha() as u32;
+    for (px, stroke_px) in dst.pixels_mut().iter_mut().zip(s.iter()) {
+        let cov = u32::from(px.alpha());
         if cov == 0 {
             *px = tiny_skia::PremultipliedColorU8::TRANSPARENT;
             continue;
         }
-        let stroke = s[i].red() as u32;
+        let stroke = u32::from(stroke_px.red());
         let ch = |c: u32| (c * (255 - stroke) + 255 * stroke) / 255 * cov / 255;
-        *px = tiny_skia::PremultipliedColorU8::from_rgba(
-            ch(TILE_BG.0 as u32) as u8,
-            ch(TILE_BG.1 as u32) as u8,
-            ch(TILE_BG.2 as u32) as u8,
-            cov as u8,
-        )
-        .expect("premultiplied pixel");
+        let r = u8::try_from(ch(u32::from(TILE_BG.0)))?;
+        let g = u8::try_from(ch(u32::from(TILE_BG.1)))?;
+        let b = u8::try_from(ch(u32::from(TILE_BG.2)))?;
+        let a = u8::try_from(cov)?;
+        *px = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a)
+            .ok_or("invalid premultiplied pixel")?;
     }
 
     // Crisp subtle inner rim so the dark squircle stands out on dark OS Docks and headers.
@@ -157,7 +163,7 @@ fn compose_tile(svg: &[u8], canvas_size: u32, out: &Path) {
         tile - border_w,
         tile - border_w,
         (tile - border_w) * CORNER,
-    );
+    )?;
     let mut rim_paint = tiny_skia::Paint::default();
     rim_paint.set_color_rgba8(255, 255, 255, 42);
     rim_paint.anti_alias = true;
@@ -173,14 +179,19 @@ fn compose_tile(svg: &[u8], canvas_size: u32, out: &Path) {
         None,
     );
 
-    dst.save_png(out).expect("write tile png");
+    dst.save_png(out)?;
+    Ok(())
 }
 
-fn compose_square(svg: &[u8], canvas_size: u32, out: &Path) {
-    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default())
-        .expect("parse tuned logo.svg");
+fn compose_square(
+    svg: &[u8],
+    canvas_size: u32,
+    out: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default())?;
     let svg_size = tree.size();
-    let mut dst = tiny_skia::Pixmap::new(canvas_size, canvas_size).expect("square pixmap");
+    let mut dst = tiny_skia::Pixmap::new(canvas_size, canvas_size)
+        .ok_or("failed to allocate square pixmap")?;
     dst.fill(tiny_skia::Color::BLACK);
     resvg::render(
         &tree,
@@ -190,10 +201,17 @@ fn compose_square(svg: &[u8], canvas_size: u32, out: &Path) {
         ),
         &mut dst.as_mut(),
     );
-    dst.save_png(out).expect("write square png");
+    dst.save_png(out)?;
+    Ok(())
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, rad: f32) -> tiny_skia::Path {
+fn rounded_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rad: f32,
+) -> Result<tiny_skia::Path, Box<dyn std::error::Error>> {
     const K: f32 = 0.552_284_8;
     let k = rad * K;
     let (r, b) = (x + w, y + h);
@@ -208,5 +226,5 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, rad: f32) -> tiny_skia::Path {
     p.line_to(x, y + rad);
     p.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
     p.close();
-    p.finish().expect("rounded rect path")
+    Ok(p.finish().ok_or("failed to build rounded rect path")?)
 }

@@ -242,7 +242,9 @@ pub fn verify_virtual_agent_seal(va_home: &Path) -> Result<VirtualAgentSealHealt
         // Trigger Virtual-Agent's own integrity-violation snapshot + rollback if possible,
         // then fail closed immediately for this execution!
         if let Ok(Some(store)) = virtual_agent::Store::open_if_present(va_home) {
-            let _ = store.load();
+            if let Err(err) = store.load() {
+                tracing::warn!(%err, "Virtual-Agent store integrity check failed during seal mismatch rollback");
+            }
         }
         return Err(entry_error(
             "virtual_agent_seal_mismatch",
@@ -664,8 +666,8 @@ fn host_git_author_identity() -> Option<(String, String)> {
     static CACHED: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
-            let name =
-                read_host_global_git_config("user.name").and_then(|v| sanitize_git_identity_name(&v))?;
+            let name = read_host_global_git_config("user.name")
+                .and_then(|v| sanitize_git_identity_name(&v))?;
             let email = read_host_global_git_config("user.email")
                 .and_then(|v| sanitize_git_identity_email(&v))?;
             Some((name, email))
@@ -765,9 +767,7 @@ fn scrub_spec_environment_with_git_identity(
         let set = match &mut spec.command.env {
             a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => set,
         };
-        set.retain(|k, _| {
-            !k.starts_with("GIT_CONFIG_KEY_") && !k.starts_with("GIT_CONFIG_VALUE_")
-        });
+        set.retain(|k, _| !k.starts_with("GIT_CONFIG_KEY_") && !k.starts_with("GIT_CONFIG_VALUE_"));
         set.insert(
             "GIT_TERMINAL_PROMPT".to_string(),
             a4aa::EnvValue::Literal("0".to_string()),
@@ -988,7 +988,7 @@ impl a4aa::BeforeTurn for BeforePromptBridge {
         })?;
         result.map_err(|error| {
             a4aa::AdapterError::permanent("peer_prompt_reservation_failed", "meshrix/before-turn")
-                .with_detail(error.code)
+                .with_detail(error.code())
         })
     }
 }
@@ -1109,9 +1109,13 @@ async fn prompt_with_cancellation(
                     Some(acknowledge) => {
                         if !cancellation_sent {
                             cancellation_sent = true;
-                            let _ = session.cancel().await;
+                            if let Err(err) = session.cancel().await {
+                                tracing::debug!(%err, "agent session cancel returned error during shutdown");
+                            }
                         }
-                        let _ = acknowledge.send(());
+                        if acknowledge.send(()).is_err() {
+                            tracing::trace!("cancel waiter dropped before acknowledgement");
+                        }
                     }
                     None => cancellation_channel_open = false,
                 }
@@ -1298,7 +1302,9 @@ impl AgentExecutor for VirtualSelectorExecutor {
                 }
             };
             for _ in 0..event_rx.len() {
-                let _ = event_rx.try_recv();
+                if event_rx.try_recv().is_err() {
+                    break;
+                }
             }
             if reply.send(Ok(())).is_err() {
                 return;
@@ -1310,7 +1316,9 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     }
                 }
                 if let Some((kind, text)) = progress(event) {
-                    let _ = (on_progress_for_events)(kind, text).await;
+                    if let Err(err) = (on_progress_for_events)(kind, text).await {
+                        tracing::debug!(code = %err.code(), "streaming progress callback failed");
+                    }
                 }
             }
         });
@@ -1322,13 +1330,24 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     BridgeEvent::Permission(prompt, reply) => {
                         match request_permission(*prompt).await {
                             Ok(resolution) => {
-                                let _ = reply.send(resolution);
+                                if reply.send(resolution).is_err() {
+                                    tracing::trace!("permission reply waiter dropped");
+                                }
                             }
                             Err(error) => {
                                 *reservation_error_for_bridge.borrow_mut() = Some(error);
-                                let _ = reply.send(ExecutionPermissionResolution::Cancelled);
+                                if reply
+                                    .send(ExecutionPermissionResolution::Cancelled)
+                                    .is_err()
+                                {
+                                    tracing::trace!("permission reply waiter dropped after error");
+                                }
                                 let (ack, _rx) = oneshot::channel();
-                                let _ = cancel_tx_for_bridge.send(ack);
+                                if cancel_tx_for_bridge.send(ack).is_err() {
+                                    tracing::trace!(
+                                        "cancel channel closed before permission abort"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1345,10 +1364,16 @@ impl AgentExecutor for VirtualSelectorExecutor {
                         if let Err(error) = &result {
                             *reservation_error_for_bridge.borrow_mut() = Some(error.clone());
                         } else if let Some(sender) = turn_tx.take() {
-                            let _ = sender.send(reply);
+                            if sender.send(reply).is_err() {
+                                tracing::trace!(
+                                    "turn starter dropped before receiving before_prompt reply"
+                                );
+                            }
                             continue;
                         }
-                        let _ = reply.send(result);
+                        if reply.send(result).is_err() {
+                            tracing::trace!("before_prompt waiter dropped");
+                        }
                     }
                 }
             }
@@ -1360,7 +1385,9 @@ impl AgentExecutor for VirtualSelectorExecutor {
                 return Box::pin(async {}) as LocalBoxFuture<'static, ()>;
             }
             Box::pin(async move {
-                let _ = ack_rx.await;
+                if ack_rx.await.is_err() {
+                    tracing::trace!("cancel sender dropped before sending acknowledgement");
+                }
             }) as LocalBoxFuture<'static, ()>
         });
 
@@ -1510,7 +1537,9 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     if let Err(error) =
                         on_progress(ExecutionProgressKind::Session, sid.clone()).await
                     {
-                        let _ = session.close().await;
+                        if let Err(close_err) = session.close().await {
+                            tracing::debug!(%close_err, "agent session close failed after session progress error");
+                        }
                         return Err(error);
                     }
                 }
@@ -1531,7 +1560,9 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     if let Err(error) =
                         on_progress(ExecutionProgressKind::Session, reported.to_owned()).await
                     {
-                        let _ = session.close().await;
+                        if let Err(close_err) = session.close().await {
+                            tracing::debug!(%close_err, "agent session close failed after reported session progress error");
+                        }
                         return Err(error.with_effect(crate::error::effect_outcome::UNKNOWN));
                     }
                     resumable_id = Some(reported.to_owned());
@@ -1571,7 +1602,9 @@ impl AgentExecutor for VirtualSelectorExecutor {
 
             cancel_rx.close();
             while let Ok(reply) = cancel_rx.try_recv() {
-                let _ = reply.send(());
+                if reply.send(()).is_err() {
+                    tracing::trace!("drained cancel waiter already dropped");
+                }
             }
             drop(event_tx);
             drop(bridge_tx);
@@ -1580,8 +1613,12 @@ impl AgentExecutor for VirtualSelectorExecutor {
 
         tokio::task::spawn_local(async move {
             let mut outcome = run.await;
-            let _ = event_task.await;
-            let _ = drainer.await;
+            if let Err(err) = event_task.await {
+                tracing::debug!(%err, "event_task join failed");
+            }
+            if let Err(err) = drainer.await {
+                tracing::debug!(%err, "drainer task join failed");
+            }
             if let Ok(result) = &mut outcome {
                 if result.text.is_empty() {
                     if let Some(text) = streamed_text.borrow_mut().take() {
@@ -1589,7 +1626,9 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     }
                 }
             }
-            let _ = result_tx.send(outcome);
+            if result_tx.send(outcome).is_err() {
+                tracing::trace!("execution result receiver dropped before completion");
+            }
         });
 
         Execution {
@@ -1810,7 +1849,7 @@ pub(crate) mod tests {
             SealHealthState::Mismatch
         );
         let err = verify_virtual_agent_seal(&va_home).unwrap_err();
-        assert_eq!(err.code, "virtual_agent_seal_mismatch");
+        assert_eq!(err.code(), "virtual_agent_seal_mismatch");
 
         // Confirm `va` recorded the integrity-violation snapshot and rolled back on disk.
         let commits = store.commits().unwrap();
@@ -1823,7 +1862,7 @@ pub(crate) mod tests {
         // Missing seal file MUST also fail closed.
         std::fs::remove_file(va_home.join("registry.seal.json")).unwrap();
         assert_eq!(
-            verify_virtual_agent_seal(&va_home).unwrap_err().code,
+            verify_virtual_agent_seal(&va_home).unwrap_err().code(),
             "virtual_agent_seal_missing"
         );
     }

@@ -381,7 +381,9 @@ impl EntryWorkspace {
     }
 
     pub fn send_cmd(&self, cmd: WorkerCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        if self.cmd_tx.send(cmd).is_err() {
+            tracing::debug!("worker command channel closed");
+        }
     }
 
     pub fn set_theme_preference(&mut self, pref: ThemePreference, cx: &mut Context<Self>) {

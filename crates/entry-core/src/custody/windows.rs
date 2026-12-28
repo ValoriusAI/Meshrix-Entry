@@ -29,9 +29,14 @@ impl WindowsDpapiCustodyAdapter {
     }
 
     fn protect(secret: &[u8]) -> Result<Vec<u8>> {
+        // SAFETY: `input` borrows `secret` for the duration of `CryptProtectData`,
+        // `output` is written by the OS and freed via `LocalFree` after copying out.
+        #[allow(unsafe_code)]
         unsafe {
             let input = CRYPT_INTEGER_BLOB {
-                cbData: secret.len() as u32,
+                cbData: u32::try_from(secret.len()).map_err(|_| {
+                    entry_error("custody_payload_invalid", "DPAPI input exceeds u32 length.")
+                })?,
                 pbData: secret.as_ptr() as *mut u8,
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
@@ -50,9 +55,14 @@ impl WindowsDpapiCustodyAdapter {
     }
 
     fn unprotect(blob: &[u8]) -> Result<Vec<u8>> {
+        // SAFETY: `input` borrows `blob` for the duration of `CryptUnprotectData`,
+        // `output` is written by the OS and freed via `LocalFree` after copying out.
+        #[allow(unsafe_code)]
         unsafe {
             let input = CRYPT_INTEGER_BLOB {
-                cbData: blob.len() as u32,
+                cbData: u32::try_from(blob.len()).map_err(|_| {
+                    entry_error("custody_payload_invalid", "DPAPI blob exceeds u32 length.")
+                })?,
                 pbData: blob.as_ptr() as *mut u8,
             };
             let mut output = CRYPT_INTEGER_BLOB::default();

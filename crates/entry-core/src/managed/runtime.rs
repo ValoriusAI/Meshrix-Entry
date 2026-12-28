@@ -60,9 +60,9 @@ struct ProgressSender {
 }
 
 impl ProgressSender {
-    fn send(&self, item: Option<(&'static str, String)>) -> std::result::Result<(), ()> {
+    fn send(&self, item: Option<(&'static str, String)>) {
         let Some((kind, text)) = item else {
-            return Ok(());
+            return;
         };
         let mut st = self.state.borrow_mut();
         if kind == "state" {
@@ -81,13 +81,14 @@ impl ProgressSender {
         }
         drop(st);
         self.notify.notify_one();
-        Ok(())
     }
 }
 
 impl Drop for ProgressSender {
     fn drop(&mut self) {
-        self.state.borrow_mut().closed = true;
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.closed = true;
+        }
         self.notify.notify_one();
     }
 }
@@ -483,17 +484,27 @@ impl ManagedRuntimeControl {
             )?;
         }
         if let Some(tx) = slot.sender.take() {
-            let _ = tx.send(resolution);
+            if tx.send(resolution).is_err() {
+                tracing::trace!("permission resolution waiter dropped");
+            }
         }
-        let _ = self.events.send(ManagedRuntimeEvent::PermissionResolved {
-            task_id: slot.request.task_id,
-            permission_id: permission_id.to_string(),
-        });
+        if self
+            .events
+            .send(ManagedRuntimeEvent::PermissionResolved {
+                task_id: slot.request.task_id,
+                permission_id: permission_id.to_string(),
+            })
+            .is_err()
+        {
+            tracing::trace!("no runtime event subscribers attached");
+        }
         Ok(true)
     }
 
     fn emit(&self, event: ManagedRuntimeEvent) {
-        let _ = self.events.send(event);
+        if self.events.send(event).is_err() {
+            tracing::trace!("no runtime event subscribers attached");
+        }
     }
 }
 
@@ -822,7 +833,9 @@ struct PermissionWaiter {
 
 impl Drop for PermissionWaiter {
     fn drop(&mut self) {
-        self.waiters.borrow_mut().remove(&self.permission_id);
+        if let Ok(mut waiters) = self.waiters.try_borrow_mut() {
+            waiters.remove(&self.permission_id);
+        }
     }
 }
 
@@ -871,7 +884,7 @@ where
             self.0.notify_waiters();
         }
     }
-    let wake = WakeOnDrop(wake.clone());
+    let wake = WakeOnDrop(Rc::clone(wake));
     tokio::task::spawn_local(async move {
         let _wake = wake;
         future.await
@@ -1009,7 +1022,9 @@ impl Uploader {
         struct Guard<'a>(&'a RefCell<bool>);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                *self.0.borrow_mut() = false;
+                if let Ok(mut flag) = self.0.try_borrow_mut() {
+                    *flag = false;
+                }
             }
         }
         let _guard = Guard(&self.in_flight);
@@ -1233,7 +1248,7 @@ impl Lane {
                 return false;
             }
             Err(error) => {
-                tracing::warn!(code = %error.code, "invalid managed configuration; retaining previous settings");
+                tracing::warn!(code = %error.code(), "invalid managed configuration; retaining previous settings");
                 return false;
             }
         };
@@ -1476,9 +1491,12 @@ impl Lane {
                 let dd = self.data_dir.clone();
                 let tid = assignment.task_id.clone();
                 let sl = status_label.clone();
-                let _ = self
+                if let Err(err) = self
                     .blocking(move || journal::record_signature_status(&dd, &tid, &sl))
-                    .await;
+                    .await
+                {
+                    tracing::debug!(code = %err.code(), "failed recording signature status");
+                }
                 self.control.emit(ManagedRuntimeEvent::TaskStarted {
                     task_id: assignment.task_id.clone(),
                     capability_id: assignment.capability_id.clone(),
@@ -1489,10 +1507,13 @@ impl Lane {
             Err(sig_error) => {
                 let dd = self.data_dir.clone();
                 let tid = assignment.task_id.clone();
-                let sl = format!("rejected:{}", sig_error.code);
-                let _ = self
+                let sl = format!("rejected:{}", sig_error.code());
+                if let Err(err) = self
                     .blocking(move || journal::record_signature_status(&dd, &tid, &sl))
-                    .await;
+                    .await
+                {
+                    tracing::debug!(code = %err.code(), "failed recording signature status");
+                }
                 self.persist_outcome(
                     assignment,
                     ManagedTaskOutcome {
@@ -1501,7 +1522,7 @@ impl Lane {
                         lease_seq: assignment.lease_seq,
                         state: ManagedTaskOutcomeState::Failed,
                         result: Value::Null,
-                        error_code: Some(sig_error.code),
+                        error_code: Some(sig_error.code().to_owned()),
                     },
                     None,
                 )
@@ -1511,7 +1532,7 @@ impl Lane {
         }
 
         if let Err(error) = self.start_gate(assignment, cancel).await {
-            if error.code == "managed_task_cancelled" {
+            if error.code() == "managed_task_cancelled" {
                 self.persist_outcome(
                     assignment,
                     ManagedTaskOutcome {
@@ -1555,8 +1576,8 @@ impl Lane {
                         lease_id: assignment.lease_id.clone(),
                         lease_seq: assignment.lease_seq,
                         state: ManagedTaskOutcomeState::Failed,
-                        result: json!({ "error": error.message }),
-                        error_code: Some(error.code),
+                        result: json!({ "error": error.message() }),
+                        error_code: Some(error.code().to_owned()),
                     },
                     None,
                 )
@@ -1605,7 +1626,7 @@ impl Lane {
                 // overwritten and never retried.
                 Err(error)
                     if matches!(
-                        error.code.as_str(),
+                        error.code(),
                         "managed_journal_conflict" | "managed_journal_invalid"
                     ) =>
                 {
@@ -1619,7 +1640,9 @@ impl Lane {
         // Persist the outcome even if a best-effort progress request is
         // still in flight. Only the wire completion waits for the lane.
         if let Some(agent) = settlement {
-            let _ = agent.progress.await;
+            if let Err(err) = agent.progress.await {
+                tracing::debug!(%err, "agent progress lane join failed during settlement");
+            }
         }
         self.uploader.notify(&assignment.task_id);
         self.control.emit(ManagedRuntimeEvent::TaskFinished {
@@ -1637,7 +1660,7 @@ impl Lane {
         loop {
             let data_dir = self.data_dir.clone();
             let for_journal = assignment.clone();
-            let error_code = failure.code.clone();
+            let error_code = failure.code().to_owned();
             let not_attempted =
                 failure.effect.as_deref() == Some(crate::error::effect_outcome::NOT_ATTEMPTED);
             let settled = self
@@ -1706,7 +1729,7 @@ impl Lane {
                 Ok(settled) => return Ok(settled),
                 Err(error)
                     if matches!(
-                        error.code.as_str(),
+                        error.code(),
                         "managed_journal_conflict" | "managed_journal_invalid"
                     ) =>
                 {
@@ -1741,7 +1764,9 @@ impl Lane {
                         continue;
                     }
                     // Empty batches renew the lease without consuming timeline entries.
-                    let _ = self.transport.events(assignment, &[]).await;
+                    if let Err(err) = self.transport.events(assignment, &[]).await {
+                        tracing::debug!(code = %err.code(), "lease heartbeat events call failed");
+                    }
                     last_attempt = TokioInstant::now();
                 }
                 _ = cancel_rx.changed() => break,
@@ -1894,7 +1919,9 @@ impl Lane {
         let write_input = tokio::task::spawn(async move {
             use tokio::io::AsyncWriteExt;
             let write = stdin.write_all(&input_bytes).await;
-            let _ = stdin.shutdown().await;
+            if let Err(err) = stdin.shutdown().await {
+                tracing::debug!(%err, "command stdin shutdown failed");
+            }
             write
         });
         let stdout_path2 = stdout_path.clone();
@@ -2008,7 +2035,7 @@ impl Lane {
                 ManagedTaskOutcomeState::Cancelled => Some("managed_task_cancelled".to_string()),
                 ManagedTaskOutcomeState::Failed => Some("managed_command_failed".to_string()),
                 ManagedTaskOutcomeState::Unknown => Some("managed_execution_unknown".to_string()),
-                _ => None,
+                ManagedTaskOutcomeState::Succeeded => None,
             },
         })
     }
@@ -2053,7 +2080,7 @@ impl Lane {
     }
 
     async fn bind_native_scratch(&self, scratch: &WorkScratch, session: &str) -> Result<()> {
-        let path = scratch.session_path(session);
+        let path = scratch.session_path(session)?;
         let task = scratch.task_id.clone();
         self.blocking(move || crate::private_fs::private_write_atomic(&path, task.as_bytes()))
             .await
@@ -2080,13 +2107,18 @@ impl Lane {
                     // publisher so coding work is never lost if publication stalls
                     // or the host restarts mid-publish.
                     if !is_cancelled && !target.dirty && target.base_sha.is_some() {
-                        let _ = publication::save_recoverable_commit(
+                        if let Err(err) = publication::save_recoverable_commit(
                             &dd,
                             &hdr,
                             &target,
                             "publication_not_applied",
                             Some("pre-sealed local commit before publication"),
-                        );
+                        ) {
+                            tracing::warn!(
+                                code = %err.code(),
+                                "failed to pre-seal recoverable commit before publication"
+                            );
+                        }
                     }
                     Ok(Some(pending))
                 })
@@ -2362,7 +2394,8 @@ impl Lane {
             {
                 Ok(scratch) => Some(Rc::new(scratch)),
                 Err(error)
-                    if publication_only.is_some() && error.code == "managed_work_context_busy" =>
+                    if publication_only.is_some()
+                        && error.code() == "managed_work_context_busy" =>
                 {
                     return Ok((unresolved(), Some(settlement)));
                 }
@@ -2439,7 +2472,7 @@ impl Lane {
                     if *cancel.borrow() {
                         return Ok((cancelled(), Some(settlement)));
                     }
-                    let _ = progress_tx.send(Some((
+                    progress_tx.send(Some((
                         "state",
                         format!(
                             "Republishing recovered commit {} on {}",
@@ -2563,7 +2596,7 @@ impl Lane {
                     None
                 };
                 if let Some(target) = target {
-                    let _ = progress_tx.send(Some((
+                    progress_tx.send(Some((
                         "state",
                         "Pre-staging repository checkout on host".to_string(),
                     )));
@@ -2576,14 +2609,16 @@ impl Lane {
                     )
                     .await
                     {
-                        Ok(super::prestage::PrestageOutcome::PreStaged { .. })
-                        | Ok(super::prestage::PrestageOutcome::ReusedExisting) => {
+                        Ok(
+                            super::prestage::PrestageOutcome::PreStaged { .. }
+                            | super::prestage::PrestageOutcome::ReusedExisting,
+                        ) => {
                             pre_staged = true;
                         }
                         Err(err) => {
                             tracing::warn!(
                                 task_id = %assignment.task_id,
-                                code = %err.code,
+                                code = %err.code(),
                                 "host pre-stage checkout unavailable; falling back to sandbox checkout"
                             );
                         }
@@ -2720,8 +2755,7 @@ impl Lane {
                         // dropped; the durable final text/outcome is never
                         // carried by the event timeline.
                         if let Some(latest_tx) = latest_tx.upgrade() {
-                            let _ =
-                                latest_tx.send(Some((kind, text_prefix(&text, 4096).to_string())));
+                            latest_tx.send(Some((kind, text_prefix(&text, 4096).to_string())));
                         }
                         Ok(())
                     })
@@ -2852,7 +2886,7 @@ impl Lane {
         };
         let resume_error = result.as_ref().is_err_and(|error| {
             matches!(
-                error.code.as_str(),
+                error.code(),
                 "agent_session_resume_failed" | "agent_session_resume_unsupported"
             )
         });
@@ -2877,7 +2911,7 @@ impl Lane {
                 let code = if resume_error && !native_resume_failed {
                     "agent_execution_failed".to_owned()
                 } else {
-                    error.code
+                    error.code().to_owned()
                 };
                 (
                     AgentOutput::Partial(streamed_text.take()),
@@ -3025,7 +3059,7 @@ impl Lane {
                     {
                         hooks.before_spawn.wait().await;
                     }
-                    let _ = progress_tx.send(Some((
+                    progress_tx.send(Some((
                         "state",
                         format!(
                             "Encoded local commit {} on {}; starting publication...",
@@ -3095,7 +3129,7 @@ impl Lane {
                             .filter(|c| c.starts_with("publication_"))
                             .unwrap_or_else(|| "managed_execution_unknown".to_string()),
                     ),
-                    _ => None,
+                    ManagedTaskOutcomeState::Succeeded => None,
                 },
             },
             Some(settlement),
@@ -3105,14 +3139,14 @@ impl Lane {
 
 /// Definitive credential/endpoint revocation — never a transient outage.
 fn is_revocation(error: &EntryError) -> bool {
-    error.code.ends_with("credential_invalid") || error.code.ends_with("endpoint_revoked")
+    error.code().ends_with("credential_invalid") || error.code().ends_with("endpoint_revoked")
 }
 
 /// Transient transport failures preserve the awaiting operation; definitive
 /// server domain codes propagate untouched.
 fn is_transient(error: &EntryError) -> bool {
     matches!(
-        error.code.as_str(),
+        error.code(),
         "managed_transport_unavailable" | "managed_transport_failed" | "managed_response_invalid"
     )
 }
@@ -3812,7 +3846,7 @@ impl WorkScratch {
             reused: false,
         };
         if let Some(session) = resume {
-            match crate::private_fs::open_owned_file(&scratch.session_path(session)) {
+            match crate::private_fs::open_owned_file(&scratch.session_path(session)?) {
                 Ok(mut record) => {
                     let mut original = String::new();
                     record.read_to_string(&mut original)?;
@@ -3834,10 +3868,10 @@ impl WorkScratch {
         Ok(scratch)
     }
 
-    fn session_path(&self, session: &str) -> PathBuf {
+    fn session_path(&self, session: &str) -> Result<PathBuf> {
         use sha2::{Digest, Sha256};
-        let key = serde_json::to_vec(&(&self.scope, session.trim())).expect("session key is JSON");
-        self.directory.join(format!("{:x}", Sha256::digest(key)))
+        let key = serde_json::to_vec(&(&self.scope, session.trim()))?;
+        Ok(self.directory.join(format!("{:x}", Sha256::digest(key))))
     }
 }
 
@@ -4295,12 +4329,10 @@ impl ManagedRuntime {
         let cfg = self.config.current();
         let dd = self.data_dir.clone();
         let acked = tokio::task::spawn_blocking(move || {
-            super::mailbox::MailboxStore::open(&dd)
-                .and_then(|s| s.acked_item_ids(128))
-                .unwrap_or_default()
+            super::mailbox::MailboxStore::open(&dd).and_then(|s| s.acked_item_ids(128))
         })
         .await
-        .unwrap_or_default();
+        .map_err(|e| entry_error("mailbox_sync_failed", "Mailbox scan failed").caused_by(e))??;
 
         let req = super::mailbox::MailboxPollRequest {
             batch_size: 32,
@@ -4317,13 +4349,7 @@ impl ManagedRuntime {
         let cfg_owned = (*cfg).clone();
         let ingested = tokio::task::spawn_blocking(move || -> Result<usize> {
             let store = super::mailbox::MailboxStore::open(&dd)?;
-            let mut count = 0usize;
-            for item in &items {
-                if store.ingest_wire_item(item, &cfg_owned).is_ok() {
-                    count += 1;
-                }
-            }
-            Ok(count)
+            store.ingest_wire_batch(&items, &cfg_owned)
         })
         .await
         .map_err(|e| {
@@ -4359,7 +4385,7 @@ impl ManagedRuntime {
                     Ok(_) => reconciled += 1,
                     Err(err)
                         if matches!(
-                            err.code.as_str(),
+                            err.code(),
                             "managed_request_denied_404" | "managed_request_denied_405"
                         ) =>
                     {
@@ -4428,7 +4454,7 @@ impl ManagedRuntime {
                         break;
                     }
                     Err(error) => {
-                        tracing::warn!(code = %error.code, "managed catalog update failed");
+                        tracing::warn!(code = %error.code(), "managed catalog update failed");
                         published = None;
                         failures = if is_transient(&error) {
                             failures.saturating_add(1)
@@ -4462,9 +4488,9 @@ impl ManagedRuntime {
                 Err(error) if is_transient(&error) => {
                     catalog_errors = catalog_errors.saturating_add(1);
                     tracing::warn!(
-                        code = %error.code,
+                        code = %error.code(),
                         attempt = catalog_errors,
-                        message = %error.message,
+                        message = %error.message(),
                         "managed catalog publish transiently unavailable; retrying with backoff"
                     );
                     lane.wait_retry(&mut stamp, Some(&self.stop), &revoked, catalog_errors)
@@ -4479,8 +4505,8 @@ impl ManagedRuntime {
                 return Err(error);
             }
             tracing::warn!(
-                code = %error.code,
-                message = %error.message,
+                code = %error.code(),
+                message = %error.message(),
                 "managed signature policy sync failed; refusing unsigned tasks until synced"
             );
         }
@@ -4633,7 +4659,7 @@ impl ManagedRuntime {
                         // Fail closed on a corrupt/unsafe drain file: pause
                         // new task admission without killing live work.
                         tracing::warn!(
-                            code = %err.code,
+                            code = %err.code(),
                             "managed drain control file unreadable; pausing new task admission"
                         );
                         Some(super::drain::DrainState {
@@ -4670,28 +4696,38 @@ impl ManagedRuntime {
                     }
                     let pending_acks_empty = {
                         let dd = self.data_dir.clone();
-                        lane.blocking(move || journal::pending_ack_batch(&dd))
-                            .await
-                            .map(|acks| acks.is_empty())
-                            .unwrap_or(true)
+                        match lane.blocking(move || journal::pending_ack_batch(&dd)).await {
+                            Ok(acks) => acks.is_empty(),
+                            Err(err) => {
+                                tracing::warn!(
+                                    code = %err.code(),
+                                    "pending ack journal unreadable during drain; refusing to restart"
+                                );
+                                false
+                            }
+                        }
                     };
                     if pending_acks_empty {
                         if drain.mode == super::drain::DrainMode::RestartOnce {
                             let dd = self.data_dir.clone();
-                            if let Err(err) = lane
+                            match lane
                                 .blocking(move || super::drain::clear_drain_state(&dd))
                                 .await
                             {
-                                tracing::warn!(
-                                    code = %err.code,
-                                    "failed to clear drain.json before restart exit"
-                                );
-                            }
-                            tracing::info!(
+                                Ok(_) => {
+                                    tracing::info!(
                                 "managed graceful drain complete (restart_once); requesting in-place re-exec"
                             );
-                            run_outcome = ManagedRunOutcome::RestartRequested;
-                            break;
+                                    run_outcome = ManagedRunOutcome::RestartRequested;
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        code = %err.code(),
+                                        "failed to clear drain.json before restart exit; staying paused to prevent restart loop"
+                                    );
+                                }
+                            }
                         }
                         // Pause mode: remain parked at 0 in-flight without
                         // claiming tasks until `--cancel` clears drain.json.
@@ -4750,9 +4786,12 @@ impl ManagedRuntime {
             {
                 let data_dir = self.data_dir.clone();
                 let max_retained = lane.config.mailbox.max_retained_tasks;
-                let _ = lane
+                if let Err(err) = lane
                     .blocking(move || journal::prune_mailbox(&data_dir, max_retained))
-                    .await;
+                    .await
+                {
+                    tracing::debug!(code = %err.code(), "mailbox prune failed");
+                }
             }
             let request = lane.poll_request(batch_size, wake_confirmed || wake.is_some(), acks);
             let acks = &request.acknowledged_permission_ids;
@@ -4825,9 +4864,12 @@ impl ManagedRuntime {
             if !acks.is_empty() {
                 let data_dir = self.data_dir.clone();
                 let sent = acks.clone();
-                let _ = lane
+                if let Err(err) = lane
                     .blocking(move || journal::clear_acks(&data_dir, &sent))
-                    .await;
+                    .await
+                {
+                    tracing::debug!(code = %err.code(), "failed clearing sent mailbox acks");
+                }
             }
 
             // Durably ingest any Mailbox items piggybacked on the poll response.
@@ -4835,23 +4877,15 @@ impl ManagedRuntime {
                 let dd = self.data_dir.clone();
                 let items = poll.mailbox_items.clone();
                 let cfg_owned = (*lane.config).clone();
-                if let Ok(ingested) = lane
+                let ingested = lane
                     .blocking(move || {
-                        let store = super::mailbox::MailboxStore::open(&dd)?;
-                        let mut count = 0usize;
-                        for item in &items {
-                            if store.ingest_wire_item(item, &cfg_owned).is_ok() {
-                                count += 1;
-                            }
-                        }
-                        Ok(count)
+                        super::mailbox::MailboxStore::open(&dd)?
+                            .ingest_wire_batch(&items, &cfg_owned)
                     })
-                    .await
-                {
-                    if ingested > 0 {
-                        self.control
-                            .emit(ManagedRuntimeEvent::MailboxSynced { ingested });
-                    }
+                    .await?;
+                if ingested > 0 {
+                    self.control
+                        .emit(ManagedRuntimeEvent::MailboxSynced { ingested });
                 }
             }
 
@@ -4940,7 +4974,9 @@ impl ManagedRuntime {
                                 option_id: id.to_string(),
                             })
                             .unwrap_or(ExecutionPermissionResolution::Cancelled);
-                        let _ = waiter.send(selected);
+                        if waiter.send(selected).is_err() {
+                            tracing::trace!("permission waiter dropped before resolution delivery");
+                        }
                     }
                 }
             }
@@ -5118,7 +5154,9 @@ impl ManagedRuntime {
                         consecutive_wake_errors = 0;
                         consecutive_idle_polls = 0;
                         consecutive_spin_polls = 0;
-                        let _ = self.sync_mailbox().await;
+                        if let Err(err) = self.sync_mailbox().await {
+                            tracing::debug!(code = %err.code(), "mailbox sync after wake failed");
+                        }
                         continue;
                     }
                     Ok(super::wake::WakeWaitOutcome::Stopped) => {
@@ -5199,7 +5237,9 @@ impl ManagedRuntime {
         // reply is aborted and still-unacknowledged outcomes stay durable
         // pending — recovered on the next run, never discarded.
         uploader_task.abort();
-        let _ = uploader_task.await;
+        if let Err(err) = uploader_task.await {
+            tracing::debug!(%err, "uploader task join failed on shutdown");
+        }
         Ok(run_outcome)
     }
 

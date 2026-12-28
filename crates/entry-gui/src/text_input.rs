@@ -706,14 +706,16 @@ impl Element for TextInputElement {
             window.paint_quad(selection);
         }
         if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(
+            if let Err(err) = line.paint(
                 bounds.origin,
                 window.line_height(),
                 gpui::TextAlign::Left,
                 None,
                 window,
                 cx,
-            );
+            ) {
+                tracing::debug!(%err, "text input line paint failed");
+            }
             self.input.update(cx, |input, _cx| {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);

@@ -188,10 +188,27 @@ pub fn spawn_worker(
     std::thread::Builder::new()
         .name("meshrix-entry-worker".to_string())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("build current-thread tokio runtime for entry-gui worker");
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    tracing::error!(%err, "failed to build entry-gui worker tokio runtime");
+                    if event_tx
+                        .send(WorkerEvent::Notice {
+                            tone: NoticeTone::Error,
+                            message: format!("后台运行环境初始化失败：{err}"),
+                        })
+                        .is_err()
+                    {
+                        tracing::trace!(
+                            "worker event channel closed before reporting runtime init failure"
+                        );
+                    }
+                    return;
+                }
+            };
             rt.block_on(worker_main(service, custody, cmd_rx, event_tx));
         })?;
 
@@ -218,8 +235,15 @@ fn send_notice(
     msg: impl Into<String>,
 ) {
     let message = msg.into();
-    let _ = event_tx.send(WorkerEvent::Log(message.clone()));
-    let _ = event_tx.send(WorkerEvent::Notice { tone, message });
+    if event_tx.send(WorkerEvent::Log(message.clone())).is_err() {
+        tracing::trace!("worker event receiver dropped");
+    }
+    if event_tx
+        .send(WorkerEvent::Notice { tone, message })
+        .is_err()
+    {
+        tracing::trace!("worker event receiver dropped");
+    }
 }
 
 enum PeerSignal {
@@ -251,6 +275,7 @@ impl PeerControlHandler for GuiPeerHandler {
             carrier_active: false,
             forwarding_to_licoup: false,
             in_flight_stage: None,
+            reload_on_sighup: Some(false),
             coordination_revision: coord.revision,
             last_checkpoint_seq: latest_checkpoint_seq(&self.data_dir),
             endpoint_id: None,
@@ -258,7 +283,13 @@ impl PeerControlHandler for GuiPeerHandler {
     }
 
     async fn on_coordination_changed(&self, _revision: u64) {
-        let _ = self.signal_tx.send(PeerSignal::CoordinationChanged);
+        if self
+            .signal_tx
+            .send(PeerSignal::CoordinationChanged)
+            .is_err()
+        {
+            tracing::trace!("peer signal channel closed");
+        }
     }
 
     async fn on_handoff_request(
@@ -293,10 +324,14 @@ async fn worker_main(
     tokio::task::LocalSet::new()
         .run_until(async move {
             let push = |ev: WorkerEvent| {
-                let _ = event_tx.send(ev);
+                if event_tx.send(ev).is_err() {
+                    tracing::trace!("worker event receiver dropped");
+                }
             };
             let push_log = |msg: String| {
-                let _ = event_tx.send(WorkerEvent::Log(msg));
+                if event_tx.send(WorkerEvent::Log(msg)).is_err() {
+                    tracing::trace!("worker event receiver dropped");
+                }
             };
 
             let mut runtime_slot: Option<ActiveRuntimeSlot> = None;
@@ -382,7 +417,7 @@ async fn worker_main(
                                 let coord = load_coordination(service.data_dir()).unwrap_or_default();
                                 let endpoint_id = service.config().ok().flatten().and_then(|c| c.endpoint_id);
                                 let carrier_active = runtime_slot.is_some();
-                                let _ = reply.send(PeerDescribeResult {
+                                if reply.send(PeerDescribeResult {
                                     peer: CoordinationPeerKind::Standalone,
                                     pid: std::process::id(),
                                     carrier_active,
@@ -390,10 +425,11 @@ async fn worker_main(
                                         && coord.auto_forward_to_licoup
                                         && licoup_peer.is_some(),
                                     in_flight_stage: None,
+reload_on_sighup: Some(false),
                                     coordination_revision: coord.revision,
                                     last_checkpoint_seq: latest_checkpoint_seq(service.data_dir()),
                                     endpoint_id,
-                                });
+                                }).is_err() { tracing::debug!("peer query cancelled"); }
                             }
                             PeerSignal::CoordinationChanged => {
                                 licoup_peer = probe_peer(service.data_dir(), CoordinationPeerKind::LicoupPlugin).await;
@@ -414,13 +450,17 @@ async fn worker_main(
                                     emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
                                 } else {
                                     let endpoint_id = service.config().ok().flatten().and_then(|c| c.endpoint_id);
-                                    let _ = reply.send(Ok(HandoffReadyResult {
+                                    if reply.send(Ok(HandoffReadyResult {
                                         endpoint_id,
                                         last_checkpoint_seq: latest_checkpoint_seq(service.data_dir()),
                                         drained: true,
                                         transition: "shutdown".to_string(),
-                                    }));
-                                    let _ = event_tx.send(WorkerEvent::ShutdownRequested);
+                                    })).is_err() {
+                                        tracing::trace!("handoff reply waiter dropped");
+                                    }
+                                    if event_tx.send(WorkerEvent::ShutdownRequested).is_err() {
+    tracing::trace!("worker event receiver dropped");
+}
                                 }
                             }
                         }
@@ -434,8 +474,12 @@ async fn worker_main(
                         login = None;
                         match result {
                             Ok(Ok(receipt)) => {
-                                let _ = event_tx.send(WorkerEvent::EnrollmentConfirmed);
-                                let _ = service.sync_signature_policy(custody.as_ref()).await;
+                                if event_tx.send(WorkerEvent::EnrollmentConfirmed).is_err() {
+                                    tracing::trace!("worker event receiver dropped");
+                                }
+                                if let Err(err) = service.sync_signature_policy(custody.as_ref()).await {
+                                    tracing::debug!(code = %err.code(), "post-enrollment signature policy sync failed");
+                                }
                                 send_notice(&event_tx, NoticeTone::Success, format!("登录成功，设备已登记：{}", receipt.endpoint_id));
                             }
                             Ok(Err(e)) => send_notice(&event_tx, NoticeTone::Error, format!("桌面登录失败：{e}")),
@@ -466,14 +510,18 @@ async fn worker_main(
                             let endpoint_id = service.config().ok().flatten().and_then(|c| c.endpoint_id);
                             let seq = latest_checkpoint_seq(service.data_dir());
                             for tx in pending_handoff_replies.drain(..) {
-                                let _ = tx.send(Ok(HandoffReadyResult {
+                                if tx.send(Ok(HandoffReadyResult {
                                     endpoint_id: endpoint_id.clone(),
                                     last_checkpoint_seq: seq,
                                     drained: true,
                                     transition: "shutdown".to_string(),
-                                }));
+                                })).is_err() {
+                                    tracing::trace!("handoff reply waiter dropped");
+                                }
                             }
-                            let _ = event_tx.send(WorkerEvent::ShutdownRequested);
+                            if event_tx.send(WorkerEvent::ShutdownRequested).is_err() {
+    tracing::trace!("worker event receiver dropped");
+}
                         }
                         emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
                     }
@@ -535,7 +583,9 @@ fn start_runtime_slot(
         loop {
             match rx.recv().await {
                 Ok(rt_ev) => {
-                    let _ = tx_clone.send(WorkerEvent::RuntimeEvent(rt_ev));
+                    if tx_clone.send(WorkerEvent::RuntimeEvent(rt_ev)).is_err() {
+                        tracing::trace!("worker event receiver dropped");
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -620,7 +670,9 @@ async fn handle_command(
                             capability.trim(),
                             label.trim(),
                             |prompt| {
-                                let _ = tx.send(WorkerEvent::OpenAccountPortal(prompt.url));
+                                if tx.send(WorkerEvent::OpenAccountPortal(prompt.url)).is_err() {
+                                    tracing::trace!("worker event receiver dropped");
+                                }
                             },
                         )
                         .await
@@ -633,7 +685,9 @@ async fn handle_command(
             } else {
                 if let Some(job) = login.take() {
                     job.abort();
-                    let _ = job.await;
+                    if let Err(err) = job.await {
+                        tracing::debug!(%err, "background worker job join failed");
+                    }
                 }
                 let service = ManagedService::open(service.data_dir().to_owned());
                 let custody = custody_handle.clone();
@@ -732,7 +786,9 @@ async fn handle_command(
             } else {
                 match service.enroll(custody, &trimmed).await {
                     Ok(receipt) => {
-                        let _ = service.sync_signature_policy(custody).await;
+                        if let Err(err) = service.sync_signature_policy(custody).await {
+                            tracing::debug!(code = %err.code(), "signature policy sync failed");
+                        }
                         send_notice(
                             event_tx,
                             NoticeTone::Success,
@@ -1152,10 +1208,20 @@ async fn handle_command(
             licoup_peer.clone(),
         ) {
             Ok(snap) => {
-                let _ = event_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
+                if event_tx
+                    .send(WorkerEvent::Snapshot(Box::new(snap)))
+                    .is_err()
+                {
+                    tracing::trace!("worker event receiver dropped");
+                }
             }
             Err(e) => {
-                let _ = event_tx.send(WorkerEvent::Log(format!("状态快照刷新失败: {e}")));
+                if event_tx
+                    .send(WorkerEvent::Log(format!("状态快照刷新失败: {e}")))
+                    .is_err()
+                {
+                    tracing::trace!("worker event receiver dropped");
+                }
             }
         }
     }
@@ -1175,12 +1241,16 @@ fn drain_spool_into_ui(
         let progressed = chunk.next_offset > watched.next_offset;
         let first_empty = watched.next_offset == 0 && chunk.bytes.is_empty();
         watched.next_offset = chunk.next_offset;
-        if progressed || first_empty {
-            let _ = event_tx.send(WorkerEvent::TaskOutput {
-                task_id: watched.task_id.clone(),
-                stream: watched.stream,
-                chunk: chunk.clone(),
-            });
+        if (progressed || first_empty)
+            && event_tx
+                .send(WorkerEvent::TaskOutput {
+                    task_id: watched.task_id.clone(),
+                    stream: watched.stream,
+                    chunk: chunk.clone(),
+                })
+                .is_err()
+        {
+            tracing::trace!("worker event receiver dropped");
         }
         if !progressed || chunk.next_offset >= chunk.total_bytes {
             break;

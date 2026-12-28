@@ -102,13 +102,24 @@ impl MailboxItemState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MailboxClaimInfo {
     pub claimed_by: String,
     pub claim_token: String,
     pub claimed_at_ms: i64,
     pub expires_at_ms: i64,
+}
+
+impl std::fmt::Debug for MailboxClaimInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailboxClaimInfo")
+            .field("claimed_by", &self.claimed_by)
+            .field("claim_token", &"<redacted>")
+            .field("claimed_at_ms", &self.claimed_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +381,37 @@ impl MailboxStore {
     }
 
     /// Ingest a wire item using the device's `ManagedConfig` trust roots.
+    pub fn ingest_wire_batch(
+        &self,
+        items: &[MailboxWireItem],
+        config: &ManagedConfig,
+    ) -> Result<usize> {
+        let mut count = 0;
+        for item in items {
+            match self.ingest_wire_item(item, config) {
+                Ok(_) => count += 1,
+                Err(err)
+                    if matches!(
+                        err.code.as_str(),
+                        "mailbox_corrupt"
+                            | "private_path_unsafe"
+                            | "mailbox_read_failed"
+                            | "mailbox_list_failed"
+                            | "mailbox_write_failed"
+                            | "mailbox_busy"
+                            | "mailbox_lock_failed"
+                            | "mailbox_serialize_failed"
+                            | "io_error"
+                    ) =>
+                {
+                    return Err(err)
+                }
+                Err(err) => tracing::warn!(code = %err.code, "rejected mailbox item"),
+            }
+        }
+        Ok(count)
+    }
+
     pub fn ingest_wire_item(
         &self,
         wire: &MailboxWireItem,
@@ -436,7 +478,13 @@ impl MailboxStore {
                 if let Some(m) = core_copy.as_object_mut() {
                     m.remove("signatures");
                 }
-                let policy_core = validate_policy_core_v2(&core_copy)?;
+                let corrupt = || entry_error("mailbox_corrupt", "Invalid local policy record");
+                if compute_endpoint_policy_digest(&core_copy).map_err(|_| corrupt())?
+                    != verified.payload.policy_digest
+                {
+                    return Err(corrupt());
+                }
+                let policy_core = validate_policy_core_v2(&core_copy).map_err(|_| corrupt())?;
                 check_dispatch_against_policy(
                     &policy_core,
                     &verified.payload.policy_digest,
@@ -502,8 +550,12 @@ impl MailboxStore {
                     (id, MailboxItemKind::Verdict, meta, None)
                 }
                 WorkflowStepSubmission::Patch(p) => {
-                    let vp =
-                        validated_patch.expect("patch submission always returns validated patch");
+                    let vp = validated_patch.ok_or_else(|| {
+                        entry_error(
+                            "mailbox_patch_invalid",
+                            "Patch submission is missing its validated patch payload.",
+                        )
+                    })?;
                     let short_hash = &sha256_hex(outer_jcs.as_bytes())[..16];
                     let id = format!("patch.{}.{}.{}", p.workflow_id, p.step_id, short_hash);
                     let meta = MailboxItemMetadata {
@@ -696,21 +748,36 @@ impl MailboxStore {
         let now_ms = now_epoch_ms();
         let mut records = Vec::new();
         for entry in entries {
-            let Ok(entry) = entry else { continue };
+            let entry = entry.map_err(|e| {
+                entry_error(
+                    "mailbox_list_failed",
+                    "Failed reading mailbox directory entry.",
+                )
+                .caused_by(e)
+            })?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(mut file) = crate::private_fs::open_owned_file(&path) else {
-                continue;
+            let mut file = match crate::private_fs::open_owned_file(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(entry_error(
+                        "mailbox_read_failed",
+                        "Failed opening mailbox record.",
+                    )
+                    .caused_by(e));
+                }
             };
             let mut raw = Vec::new();
-            if file.read_to_end(&mut raw).is_err() {
-                continue;
-            }
-            let Ok(mut record) = serde_json::from_slice::<MailboxRecord>(&raw) else {
-                continue;
-            };
+            file.read_to_end(&mut raw).map_err(|e| {
+                entry_error("mailbox_read_failed", "Failed reading mailbox record.").caused_by(e)
+            })?;
+            let mut record: MailboxRecord = serde_json::from_slice(&raw).map_err(|e| {
+                entry_error("mailbox_corrupt", "Persisted mailbox record is malformed.")
+                    .caused_by(e)
+            })?;
             let _ = refresh_expired_claim(&mut record, now_ms);
             if let Some(kind) = filter.kind {
                 if record.kind != kind {

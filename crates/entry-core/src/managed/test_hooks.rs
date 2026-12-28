@@ -26,7 +26,9 @@ impl Event {
     pub fn notify(&self) {
         let sender = self.0.lock().unwrap().take();
         if let Some(sender) = sender {
-            let _ = sender.send(());
+            if sender.send(()).is_err() {
+                // Test waiter may already be dropped.
+            }
         }
     }
 }
@@ -93,8 +95,12 @@ impl Gate {
     pub async fn wait(&self) {
         let gate = self.0.lock().unwrap().take();
         if let Some((hit, wait)) = gate {
-            let _ = hit.send(());
-            let _ = wait.await;
+            if hit.send(()).is_err() {
+                // Test observer may already be dropped.
+            }
+            if wait.await.is_err() {
+                // Test release sender may already be dropped.
+            }
         }
     }
 }

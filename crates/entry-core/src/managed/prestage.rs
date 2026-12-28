@@ -231,7 +231,13 @@ fn derive_repo_url_from_pr(pr_url: &str) -> Option<String> {
         None => host.to_owned(),
     };
     let repo = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
-    let derived = format!("{}://{}/{}/{}.git", parsed.scheme(), authority, segments[0], repo);
+    let derived = format!(
+        "{}://{}/{}/{}.git",
+        parsed.scheme(),
+        authority,
+        segments[0],
+        repo
+    );
     valid_remote_repo_url(&derived).then_some(derived)
 }
 
@@ -240,10 +246,7 @@ pub fn canonical_mirror_key(repo_url: &str) -> String {
     let canonical = match url::Url::parse(repo_url) {
         Ok(parsed) => {
             let scheme = parsed.scheme().to_ascii_lowercase();
-            let host = parsed
-                .host_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
+            let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
             let authority = match parsed.port() {
                 Some(port) => format!("{host}:{port}"),
                 None => host,
@@ -414,7 +417,10 @@ fn network_git(
             ));
         }
         cmd.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", format!("http.{origin_prefix}.extraheader"))
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("http.{origin_prefix}.extraheader"),
+            )
             .env("GIT_CONFIG_VALUE_0", header_value);
     }
 
@@ -454,7 +460,9 @@ fn ensure_bare_mirror(data_dir: &Path, mirror_dir: &Path) -> Result<()> {
         return Ok(());
     }
     if mirror_dir.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_dir_all(mirror_dir);
+        if let Err(err) = std::fs::remove_dir_all(mirror_dir) {
+            tracing::debug!(path = %mirror_dir.display(), %err, "failed removing stale mirror dir");
+        }
     }
     crate::private_fs::ensure_owned_dir(data_dir, mirror_dir)?;
     let out = local_git()
@@ -469,7 +477,9 @@ fn ensure_bare_mirror(data_dir: &Path, mirror_dir: &Path) -> Result<()> {
             .caused_by(e)
         })?;
     if !out.status.success() {
-        let _ = std::fs::remove_dir_all(mirror_dir);
+        if let Err(err) = std::fs::remove_dir_all(mirror_dir) {
+            tracing::debug!(path = %mirror_dir.display(), %err, "failed removing stale mirror dir");
+        }
         return Err(entry_error(
             "managed_prestage_mirror_failed",
             "Failed to initialize bare Git mirror cache.",
@@ -491,10 +501,12 @@ fn mirror_has_commit(mirror_dir: &Path, sha: &str) -> bool {
 
 fn touch_last_used(mirrors_dir: &Path, key: &str) {
     let marker = mirrors_dir.join(format!("{key}.last-used"));
-    let _ = crate::private_fs::private_write_atomic(
+    if let Err(err) = crate::private_fs::private_write_atomic(
         &marker,
         super::config::now_iso8601_utc().as_bytes(),
-    );
+    ) {
+        tracing::debug!(path = %marker.display(), code = %err.code(), "failed updating mirror last-used marker");
+    }
 }
 
 enum MirrorFetchOutcome {
@@ -516,7 +528,13 @@ fn fetch_into_mirror_blocking(
     let out = network_git(allow_loopback_http, clone_url, extra_header)?
         .arg("-C")
         .arg(mirror_dir)
-        .args(["fetch", "--prune", "--no-tags", clone_url, "+refs/heads/*:refs/heads/*"])
+        .args([
+            "fetch",
+            "--prune",
+            "--no-tags",
+            clone_url,
+            "+refs/heads/*:refs/heads/*",
+        ])
         .output()
         .map_err(|e| {
             entry_error(
@@ -550,37 +568,42 @@ fn fetch_into_mirror_blocking(
             } = target
             {
                 let pr_ref = format!("+refs/pull/{pr_num}/head:refs/pull/{pr_num}/head");
-                let _ = network_git(allow_loopback_http, clone_url, extra_header)?
+                if let Err(err) = network_git(allow_loopback_http, clone_url, extra_header)?
                     .arg("-C")
                     .arg(mirror_dir)
                     .args(["fetch", "--no-tags", clone_url, &pr_ref])
-                    .output();
+                    .output()
+                {
+                    tracing::debug!(%err, "best-effort mirror fetch of pr ref failed");
+                }
             }
             if !mirror_has_commit(mirror_dir, sha) {
                 let target_ref = format!("+{sha}:refs/meshrix-commits/{sha}");
-                let _ = network_git(allow_loopback_http, clone_url, extra_header)?
+                if let Err(err) = network_git(allow_loopback_http, clone_url, extra_header)?
                     .arg("-C")
                     .arg(mirror_dir)
                     .args(["fetch", "--no-tags", clone_url, &target_ref])
-                    .output();
+                    .output()
+                {
+                    tracing::debug!(%err, "best-effort mirror fetch of target ref failed");
+                }
             }
         }
     }
 
     // Resolve remote HEAD symref so the mirror's HEAD matches the remote's
     // default branch (important for `refs/remotes/origin/HEAD` in clones).
-    let default_branch = probe_remote_default_branch(
-        mirror_dir,
-        clone_url,
-        allow_loopback_http,
-        extra_header,
-    );
+    let default_branch =
+        probe_remote_default_branch(mirror_dir, clone_url, allow_loopback_http, extra_header);
     if let Some(branch) = &default_branch {
-        let _ = local_git()
+        if let Err(err) = local_git()
             .arg("-C")
             .arg(mirror_dir)
             .args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
-            .output();
+            .output()
+        {
+            tracing::debug!(%err, "failed updating mirror HEAD symbolic ref");
+        }
     }
 
     Ok(MirrorFetchOutcome::Fetched { default_branch })
@@ -593,7 +616,10 @@ fn probe_remote_default_branch(
     extra_header: Option<(&str, &str)>,
 ) -> Option<String> {
     if let Ok(mut cmd) = network_git(allow_loopback_http, clone_url, extra_header) {
-        if let Ok(out) = cmd.args(["ls-remote", "--symref", clone_url, "HEAD"]).output() {
+        if let Ok(out) = cmd
+            .args(["ls-remote", "--symref", clone_url, "HEAD"])
+            .output()
+        {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
@@ -716,11 +742,14 @@ fn materialize_from_mirror_blocking(
             if git_trim_local(&staging, &["rev-parse", "--verify", "--quiet", &origin_def])
                 .is_some()
             {
-                let _ = local_git()
+                if let Err(err) = local_git()
                     .arg("-C")
                     .arg(&staging)
                     .args(["symbolic-ref", "refs/remotes/origin/HEAD", &origin_def])
-                    .status();
+                    .status()
+                {
+                    tracing::debug!(%err, "failed setting staging origin/HEAD symbolic ref");
+                }
             }
         }
 
@@ -730,16 +759,19 @@ fn materialize_from_mirror_blocking(
             PrestageTarget::Evaluator { commit_sha, .. } => Some(commit_sha.as_str()),
         };
         if let Some(sha) = required_sha {
-            let has = git_trim_local(&staging, &["cat-file", "-t", sha]).as_deref()
-                == Some("commit");
+            let has =
+                git_trim_local(&staging, &["cat-file", "-t", sha]).as_deref() == Some("commit");
             if !has {
-                let _ = local_mirror_clone_git()
+                if let Err(err) = local_mirror_clone_git()
                     .arg("-C")
                     .arg(&staging)
                     .args(["fetch", "--no-tags"])
                     .arg(mirror_dir)
                     .arg(sha)
-                    .output();
+                    .output()
+                {
+                    tracing::debug!(%err, sha, "best-effort staging fetch from mirror failed");
+                }
             }
         }
 
@@ -852,13 +884,17 @@ fn materialize_from_mirror_blocking(
     let head_sha = match materialize {
         Ok(sha) => sha,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging);
+            if let Err(err) = std::fs::remove_dir_all(&staging) {
+                tracing::debug!(path = %staging.display(), %err, "failed removing staging checkout dir");
+            }
             return Err(err);
         }
     };
 
     if let Err(err) = std::fs::rename(&staging, &repo_dst) {
-        let _ = std::fs::remove_dir_all(&staging);
+        if let Err(err) = std::fs::remove_dir_all(&staging) {
+            tracing::debug!(path = %staging.display(), %err, "failed removing staging checkout dir");
+        }
         return Err(entry_error(
             "managed_prestage_clone_failed",
             "Could not finalize pre-staged scratch repository.",
@@ -876,17 +912,23 @@ fn resolve_worker_start_ref(
     default_branch: Option<&str>,
 ) -> Option<String> {
     let origin_target = format!("refs/remotes/origin/{target_branch}");
-    let has_origin_target =
-        git_trim_local(repo, &["rev-parse", "--verify", "--quiet", &format!("{origin_target}^{{commit}}")])
-            .is_some();
+    let has_origin_target = git_trim_local(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{origin_target}^{{commit}}"),
+        ],
+    )
+    .is_some();
 
     if has_origin_target {
         let base_ok = match base_commit {
-            Some(base) => git_trim_local(
-                repo,
-                &["merge-base", "--is-ancestor", base, &origin_target],
-            )
-            .is_some(),
+            Some(base) => {
+                git_trim_local(repo, &["merge-base", "--is-ancestor", base, &origin_target])
+                    .is_some()
+            }
             None => true,
         };
         if base_ok {
@@ -903,7 +945,12 @@ fn resolve_worker_start_ref(
     let origin_nightly = "refs/remotes/origin/nightly";
     if git_trim_local(
         repo,
-        &["rev-parse", "--verify", "--quiet", &format!("{origin_nightly}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{origin_nightly}^{{commit}}"),
+        ],
     )
     .is_some()
     {
@@ -914,7 +961,12 @@ fn resolve_worker_start_ref(
         let origin_def = format!("refs/remotes/origin/{def}");
         if git_trim_local(
             repo,
-            &["rev-parse", "--verify", "--quiet", &format!("{origin_def}^{{commit}}")],
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{origin_def}^{{commit}}"),
+            ],
         )
         .is_some()
         {
@@ -922,9 +974,20 @@ fn resolve_worker_start_ref(
         }
     }
 
-    if let Some(sym) = git_trim_local(repo, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
-        if git_trim_local(repo, &["rev-parse", "--verify", "--quiet", &format!("{sym}^{{commit}}")])
-            .is_some()
+    if let Some(sym) = git_trim_local(
+        repo,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    ) {
+        if git_trim_local(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{sym}^{{commit}}"),
+            ],
+        )
+        .is_some()
         {
             return Some(sym);
         }
@@ -932,8 +995,16 @@ fn resolve_worker_start_ref(
 
     for candidate in ["main", "master", "release", "stable"] {
         let r = format!("refs/remotes/origin/{candidate}");
-        if git_trim_local(repo, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")])
-            .is_some()
+        if git_trim_local(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{r}^{{commit}}"),
+            ],
+        )
+        .is_some()
         {
             return Some(r);
         }
@@ -1088,7 +1159,9 @@ pub async fn prestage_git_repo(
     })
 }
 
-#[cfg(all(test, unix, feature = "local-agent-runtime"))]
+#[cfg(test)]
+#[cfg(all(unix, feature = "local-agent-runtime"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
@@ -1176,8 +1249,12 @@ mod tests {
                         thread::sleep(std::time::Duration::from_millis(5));
                         continue;
                     };
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    if (stream.set_nonblocking(false)).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
+                    if (stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                     let mut buf = [0u8; 8192];
                     let Ok(n) = stream.read(&mut buf) else {
                         continue;
@@ -1198,20 +1275,22 @@ mod tests {
                             .any(|line| line.trim().to_ascii_lowercase() == expected_lower);
                         if !authorized {
                             let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                            let _ = stream.write_all(resp.as_bytes());
+                            if (stream.write_all(resp.as_bytes())).is_err() {
+                                // Best-effort test harness cleanup or closed-channel send.
+                            }
                             continue;
                         }
                         auth_hits_c.fetch_add(1, Ordering::Relaxed);
                     }
 
                     // Route `/org/repo.git/<rel>` to `<bare_root>/<rel>`
-                    let rel = path_only
-                        .strip_prefix("/org/repo.git/")
-                        .unwrap_or("");
+                    let rel = path_only.strip_prefix("/org/repo.git/").unwrap_or("");
                     if rel.is_empty() || rel.contains("..") {
-                        let _ = stream.write_all(
+                        if (stream.write_all(
                             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
+                        )).is_err() {
+                            // Best-effort test harness cleanup or closed-channel send.
+                        }
                         continue;
                     }
                     let file_path = bare_root.join(rel);
@@ -1221,13 +1300,19 @@ mod tests {
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
-                            let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(&body);
+                            if (stream.write_all(header.as_bytes())).is_err() {
+                                // Best-effort test harness cleanup or closed-channel send.
+                            }
+                            if (stream.write_all(&body)).is_err() {
+                                // Best-effort test harness cleanup or closed-channel send.
+                            }
                         }
                         Err(_) => {
-                            let _ = stream.write_all(
+                            if (stream.write_all(
                                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            );
+                            )).is_err() {
+                                // Best-effort test harness cleanup or closed-channel send.
+                            }
                         }
                     }
                 }
@@ -1246,7 +1331,9 @@ mod tests {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
             if let Some(h) = self.handle.take() {
-                let _ = h.join();
+                if (h.join()).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
             }
         }
     }
@@ -1293,9 +1380,12 @@ mod tests {
         let git_server = DumbGitHttpServer::start(bare, None);
         let repo_url = format!("{}/org/repo.git", git_server.origin);
 
-        let transport =
-            ManagedTransport::new_development(&git_server.origin, Some("mdc_0123456789abcdef0123456789abcdef"), None)
-                .unwrap();
+        let transport = ManagedTransport::new_development(
+            &git_server.origin,
+            Some("mdc_0123456789abcdef0123456789abcdef"),
+            None,
+        )
+        .unwrap();
         let assignment = dummy_assignment();
 
         // 1. Worker targeting existing remote branch `cand/plan_123`
@@ -1413,14 +1503,16 @@ mod tests {
             } => {
                 assert_eq!(head_sha, feat_sha);
                 assert_eq!(run_git(&repo_dir, &["rev-parse", "HEAD"]), feat_sha);
-                assert!(local_git()
-                    .arg("-C")
-                    .arg(&repo_dir)
-                    .args(["symbolic-ref", "--quiet", "HEAD"])
-                    .status()
-                    .unwrap()
-                    .code()
-                    != Some(0));
+                assert!(
+                    local_git()
+                        .arg("-C")
+                        .arg(&repo_dir)
+                        .args(["symbolic-ref", "--quiet", "HEAD"])
+                        .status()
+                        .unwrap()
+                        .code()
+                        != Some(0)
+                );
             }
             other => panic!("expected PreStaged, got {other:?}"),
         }
@@ -1430,7 +1522,8 @@ mod tests {
     async fn prestage_private_repo_falls_back_to_git_lease_without_persisting_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let (bare, _main_sha, nightly_sha, _) = make_bare_http_repo(dir.path(), None);
-        let secret_header = "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c3ludGhldGljLXRlc3Q=".to_owned();
+        let secret_header =
+            "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46c3ludGhldGljLXRlc3Q=".to_owned();
         let git_server = DumbGitHttpServer::start(bare, Some(secret_header.clone()));
         let repo_url = format!("{}/org/repo.git", git_server.origin);
 
@@ -1450,7 +1543,9 @@ mod tests {
                     thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 };
-                let _ = stream.set_nonblocking(false);
+                if (stream.set_nonblocking(false)).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 let mut buf = [0u8; 4096];
                 let Ok(n) = stream.read(&mut buf) else {
                     continue;
@@ -1471,11 +1566,17 @@ mod tests {
                         body.len(),
                         body
                     );
-                    let _ = stream.write_all(resp.as_bytes());
+                    if (stream.write_all(resp.as_bytes())).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                 } else {
-                    let _ = stream.write_all(
+                    if (stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                    ))
+                    .is_err()
+                    {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                 }
             }
         });
@@ -1504,7 +1605,9 @@ mod tests {
         .unwrap();
 
         cp_stop.store(true, Ordering::Relaxed);
-        let _ = cp_thread.join();
+        if (cp_thread.join()).is_err() {
+            // Best-effort test harness cleanup or closed-channel send.
+        }
 
         assert_eq!(lease_hits.load(Ordering::Relaxed), 1);
         assert!(git_server.auth_hits.load(Ordering::Relaxed) >= 1);

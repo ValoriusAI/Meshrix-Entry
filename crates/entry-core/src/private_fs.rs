@@ -101,7 +101,12 @@ pub fn open_owned_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
+        // SAFETY: `stat` is a plain C struct safely zero-initialized before `fstat` fills it.
+        #[allow(unsafe_code)]
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.as_raw_fd()` is a live open descriptor owned by `file`,
+        // and `&mut stat` points to valid writable storage of size `sizeof(libc::stat)`.
+        #[allow(unsafe_code)]
         if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } != 0
             || (stat.st_mode & libc::S_IFMT) != libc::S_IFREG
         {
@@ -118,6 +123,9 @@ pub fn open_owned_file(path: &Path) -> std::io::Result<std::fs::File> {
             FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
         };
         let mut info = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: `file.as_raw_handle()` is a live open handle owned by `file`,
+        // and `&mut info` points to a valid `FILE_ATTRIBUTE_TAG_INFO` matching the passed size.
+        #[allow(unsafe_code)]
         unsafe {
             if GetFileInformationByHandleEx(
                 windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
@@ -233,12 +241,16 @@ pub fn private_write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     drop(file);
     if let Err(error) = result {
         // Clean only the temporary this call created.
-        let _ = std::fs::remove_file(&temporary);
+        if let Err(rm_err) = std::fs::remove_file(&temporary) {
+            tracing::debug!(path = %temporary.display(), %rm_err, "failed removing temp file after write failure");
+        }
         return Err(error);
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&temporary);
+            if let Err(rm_err) = std::fs::remove_file(&temporary) {
+                tracing::debug!(path = %temporary.display(), %rm_err, "failed removing temp file after symlink check");
+            }
             return Err(entry_error(
                 "private_write_refused",
                 "The write path is an unsafe symlink.",
@@ -248,7 +260,9 @@ pub fn private_write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     if let Err(error) = std::fs::rename(&temporary, path).map_err(|e| {
         entry_error("private_write_failed", "The write could not be committed.").caused_by(e)
     }) {
-        let _ = std::fs::remove_file(&temporary);
+        if let Err(rm_err) = std::fs::remove_file(&temporary) {
+            tracing::debug!(path = %temporary.display(), %rm_err, "failed removing temp file after rename failure");
+        }
         return Err(error);
     }
     // Flush the parent so the rename itself is durable.

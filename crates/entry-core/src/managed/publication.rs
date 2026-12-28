@@ -745,7 +745,10 @@ pub(crate) fn sanitize_unpushed_commits_with_identity(
     let mut needs_rewrite = false;
     let mut plans = Vec::with_capacity(commits.len());
     for sha in &commits {
-        let tree_sha = git_trim(repo_dir, &["rev-parse", "--verify", &format!("{sha}^{{tree}}")])?;
+        let tree_sha = git_trim(
+            repo_dir,
+            &["rev-parse", "--verify", &format!("{sha}^{{tree}}")],
+        )?;
         let author_name = git_trim(repo_dir, &["show", "-s", "--format=%an", sha])?;
         let author_email = git_trim(repo_dir, &["show", "-s", "--format=%ae", sha])?;
         let author_date = git_trim(repo_dir, &["show", "-s", "--format=%aI", sha])?;
@@ -849,8 +852,14 @@ pub(crate) fn sanitize_unpushed_commits_with_identity(
     }
 
     // Verify byte-identical tree before updating the branch ref.
-    let new_tree = git_trim(repo_dir, &["rev-parse", "--verify", &format!("{parent}^{{tree}}")])?;
-    if original_tree.as_deref().is_some_and(|orig| orig != new_tree) {
+    let new_tree = git_trim(
+        repo_dir,
+        &["rev-parse", "--verify", &format!("{parent}^{{tree}}")],
+    )?;
+    if original_tree
+        .as_deref()
+        .is_some_and(|orig| orig != new_tree)
+    {
         return Some(state);
     }
 
@@ -889,8 +898,9 @@ pub(super) fn harvest_dirty_scratch_repo_with_reason(
     work_dir: &Path,
     header: Option<&DispatchRepoHeader>,
 ) -> std::result::Result<ScratchRepoState, String> {
-    let state = inspect_scratch_repo_for_header(work_dir, header)
-        .ok_or_else(|| "auto-harvest skipped: scratch repository could not be verified".to_owned())?;
+    let state = inspect_scratch_repo_for_header(work_dir, header).ok_or_else(|| {
+        "auto-harvest skipped: scratch repository could not be verified".to_owned()
+    })?;
     if !state.dirty {
         return Ok(state);
     }
@@ -907,7 +917,9 @@ pub(super) fn harvest_dirty_scratch_repo_with_reason(
     }
     if let Some(hdr) = header {
         if !matches_resource(&state, hdr) {
-            return Err("auto-harvest refused: checkout does not match signed Git resource".to_owned());
+            return Err(
+                "auto-harvest refused: checkout does not match signed Git resource".to_owned(),
+            );
         }
     }
     let repo_dir = &state.repo_dir;
@@ -977,9 +989,7 @@ pub(super) fn harvest_dirty_scratch_repo_with_reason(
             None
         };
 
-        if is_protected_harvest_path(rel)
-            || orig_rel.is_some_and(is_protected_harvest_path)
-        {
+        if is_protected_harvest_path(rel) || orig_rel.is_some_and(is_protected_harvest_path) {
             return Err(format!(
                 "auto-harvest refused: protected path {}",
                 safe_label(rel)
@@ -1048,10 +1058,7 @@ pub(super) fn harvest_dirty_scratch_repo_with_reason(
                 {
                     use std::os::unix::fs::FileTypeExt;
                     let ft = meta.file_type();
-                    if ft.is_socket()
-                        || ft.is_fifo()
-                        || ft.is_char_device()
-                        || ft.is_block_device()
+                    if ft.is_socket() || ft.is_fifo() || ft.is_char_device() || ft.is_block_device()
                     {
                         if status_code == "??" {
                             junk_to_unlink.push(full_path);
@@ -1068,7 +1075,9 @@ pub(super) fn harvest_dirty_scratch_repo_with_reason(
     }
 
     for junk in junk_to_unlink {
-        let _ = std::fs::remove_file(&junk);
+        if let Err(err) = std::fs::remove_file(&junk) {
+            tracing::debug!(path = %junk.display(), %err, "failed removing junk file during harvest");
+        }
     }
 
     let add_out = local_git()
@@ -1088,11 +1097,14 @@ pub(super) fn harvest_dirty_scratch_repo_with_reason(
     }
 
     if index_has_gitlink(repo_dir) {
-        let _ = local_git()
+        if let Err(err) = local_git()
             .arg("-C")
             .arg(repo_dir)
             .args(["reset", "-q"])
-            .output();
+            .output()
+        {
+            tracing::debug!(%err, "failed resetting staged gitlink entry");
+        }
         return Err("auto-harvest refused: staged gitlink/submodule entry".to_owned());
     }
 
@@ -1159,7 +1171,11 @@ fn is_candidate_realign_branch(branch: &str) -> bool {
 fn origin_matches_header(repo_dir: &Path, header: &DispatchRepoHeader) -> bool {
     let expected = Some(header.repo_url.as_str());
     git_trim(repo_dir, &["remote", "get-url", "--all", "origin"]).as_deref() == expected
-        && git_trim(repo_dir, &["remote", "get-url", "--push", "--all", "origin"]).as_deref()
+        && git_trim(
+            repo_dir,
+            &["remote", "get-url", "--push", "--all", "origin"],
+        )
+        .as_deref()
             == expected
 }
 
@@ -1285,10 +1301,15 @@ pub(super) fn realign_scratch_branch_with_reason(
         if !ok {
             return (
                 Some(state),
-                Some(format!("failed to checkout candidate branch {target_branch}")),
+                Some(format!(
+                    "failed to checkout candidate branch {target_branch}"
+                )),
             );
         }
-        return (inspect_scratch_repo_for_header(work_dir, Some(header)), None);
+        return (
+            inspect_scratch_repo_for_header(work_dir, Some(header)),
+            None,
+        );
     }
 
     // Case (b): HEAD diverged from target_base (e.g. Agent checked out `main`
@@ -1324,17 +1345,23 @@ pub(super) fn realign_scratch_branch_with_reason(
 
     let restore_original = |repo_dir: &Path| {
         if !orig_branch.is_empty() {
-            let _ = local_git()
+            if let Err(err) = local_git()
                 .arg("-C")
                 .arg(repo_dir)
                 .args(["checkout", "-q", &orig_branch])
-                .status();
+                .status()
+            {
+                tracing::debug!(%err, branch = %orig_branch, "failed restoring original branch");
+            }
         } else {
-            let _ = local_git()
+            if let Err(err) = local_git()
                 .arg("-C")
                 .arg(repo_dir)
                 .args(["checkout", "-q", "--detach", &orig_head])
-                .status();
+                .status()
+            {
+                tracing::debug!(%err, head = %orig_head, "failed restoring original detached HEAD");
+            }
         }
     };
 
@@ -1391,13 +1418,16 @@ pub(super) fn realign_scratch_branch_with_reason(
         .is_some_and(|s| s.success());
 
     if !rebase_ok {
-        let _ = local_git()
+        if let Err(err) = local_git()
             .arg("-C")
             .arg(repo_dir)
             .args(["rebase", "--abort"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+        {
+            tracing::debug!(%err, "failed aborting conflicted rebase");
+        }
         restore_original(repo_dir);
         return (
             inspect_scratch_repo_for_header(work_dir, Some(header)),
@@ -1456,7 +1486,10 @@ pub(super) fn realign_scratch_branch_with_reason(
         );
     }
 
-    (inspect_scratch_repo_for_header(work_dir, Some(header)), None)
+    (
+        inspect_scratch_repo_for_header(work_dir, Some(header)),
+        None,
+    )
 }
 
 pub(super) fn matches_resource(repo: &ScratchRepoState, header: &DispatchRepoHeader) -> bool {
@@ -1683,9 +1716,7 @@ fn decode_reply(
                 base_branch: repo.default_branch.clone(),
                 base_sha: reply.base_sha.or_else(|| repo.base_sha.clone()),
                 tree_sha: reply.tree_sha.or_else(|| repo.tree_sha.clone()),
-                commit_sha: reply
-                    .commit_sha
-                    .unwrap_or_else(|| repo.commit_sha.clone()),
+                commit_sha: reply.commit_sha.unwrap_or_else(|| repo.commit_sha.clone()),
                 published_sha: None,
                 branch: repo.branch.clone(),
                 pr_number: reply.pr_number,
@@ -1922,27 +1953,40 @@ fn collect_descendant_pids_and_pgids(root_pid: u32) -> Vec<(u32, u32)> {
 
 #[cfg(unix)]
 fn send_signal_to_tree(root_pid: u32, members: &[(u32, u32)], sig: libc::c_int) {
+    use super::drain::peer_pid;
+
+    // SAFETY: `getpgrp` is a thread-safe POSIX query taking no pointers.
+    #[allow(unsafe_code)]
     let self_pgid = unsafe { libc::getpgrp() };
+    // SAFETY: `getpid` is a thread-safe POSIX query taking no pointers.
+    #[allow(unsafe_code)]
+    let self_pid = unsafe { libc::getpid() };
     let mut pgids = std::collections::BTreeSet::new();
-    if root_pid > 1 {
-        pgids.insert(root_pid as libc::pid_t);
+    if let Some(root) = peer_pid(root_pid) {
+        pgids.insert(root);
     }
     for &(_, pgid) in members {
-        let pg = pgid as libc::pid_t;
-        if pg > 1 && pg != self_pgid {
-            pgids.insert(pg);
+        if let Some(pg) = peer_pid(pgid) {
+            let raw = pg;
+            if raw != self_pgid {
+                pgids.insert(raw);
+            }
         }
     }
     for pg in pgids {
-        unsafe {
-            let _ = libc::kill(-pg, sig);
-        }
+        // SAFETY: `pg` comes from `peer_pid: as_raw()` so `pg >= 2` and `-pg <= -2`,
+        // targeting only that specific descendant process group (never `-1` broadcast).
+        #[allow(unsafe_code)]
+        let _ = unsafe { libc::kill(-pg, sig) };
     }
     for &(pid, _) in members {
-        let p = pid as libc::pid_t;
-        if p > 1 && p != unsafe { libc::getpid() } {
-            unsafe {
-                let _ = libc::kill(p, sig);
+        if let Some(p) = peer_pid(pid) {
+            let raw = p;
+            if raw != self_pid {
+                // SAFETY: `raw` comes from `peer_pid: as_raw()` so `raw >= 2`,
+                // targeting only that single descendant process.
+                #[allow(unsafe_code)]
+                let _ = unsafe { libc::kill(raw, sig) };
             }
         }
     }
@@ -1951,9 +1995,10 @@ fn send_signal_to_tree(root_pid: u32, members: &[(u32, u32)], sig: libc::c_int) 
 async fn terminate_publisher_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(root_pid) = child.id() {
-        let initial = tokio::task::spawn_blocking(move || collect_descendant_pids_and_pgids(root_pid))
-            .await
-            .unwrap_or_default();
+        let initial =
+            tokio::task::spawn_blocking(move || collect_descendant_pids_and_pgids(root_pid))
+                .await
+                .unwrap_or_default();
         send_signal_to_tree(root_pid, &initial, libc::SIGTERM);
         if tokio::time::timeout(Duration::from_millis(500), child.wait())
             .await
@@ -1974,8 +2019,12 @@ async fn terminate_publisher_tree(child: &mut tokio::process::Child) {
                 .unwrap_or_default();
         send_signal_to_tree(root_pid, &leftover, libc::SIGKILL);
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    if let Err(err) = child.kill().await {
+        tracing::debug!(%err, "publisher kill returned error during termination");
+    }
+    if let Err(err) = child.wait().await {
+        tracing::debug!(%err, "publisher wait returned error during termination");
+    }
 }
 
 fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
@@ -2312,10 +2361,16 @@ pub(crate) async fn publish_with_watchdog(
 
     let stdout_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stderr_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut stdout_pipe = child.stdout.take().expect("publisher stdout was piped");
-    let mut stderr_pipe = child.stderr.take().expect("publisher stderr was piped");
+    let (Some(mut stdout_pipe), Some(mut stderr_pipe)) = (child.stdout.take(), child.stderr.take())
+    else {
+        return failed(
+            repo,
+            "publication_spawn_failed",
+            "publisher stdio pipes were unavailable",
+        );
+    };
 
-    let stdout_counter = stdout_bytes.clone();
+    let stdout_counter = std::sync::Arc::clone(&stdout_bytes);
     let stdout_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -2336,7 +2391,7 @@ pub(crate) async fn publish_with_watchdog(
 
     // Drain stderr continuously so the child never blocks on a full pipe and
     // any stderr progress counts toward liveness without retaining stderr data.
-    let stderr_counter = stderr_bytes.clone();
+    let stderr_counter = std::sync::Arc::clone(&stderr_bytes);
     let stderr_task = tokio::spawn(async move {
         let mut chunk = [0u8; 4096];
         while let Ok(n) = stderr_pipe.read(&mut chunk).await {
@@ -2354,9 +2409,13 @@ pub(crate) async fn publish_with_watchdog(
             Ok(Ok(status)) => {
                 stderr_task.abort();
                 match stdout_task.await {
-                    Ok(Ok(Some(stdout))) => {
-                        decode_reply(repo, status.success(), &stdout, credential, device_credential)
-                    }
+                    Ok(Ok(Some(stdout))) => decode_reply(
+                        repo,
+                        status.success(),
+                        &stdout,
+                        credential,
+                        device_credential,
+                    ),
                     Ok(Ok(None)) => failed(
                         repo,
                         "publication_invalid_result",
@@ -2513,8 +2572,29 @@ pub struct RecoverableCommitMeta {
 
 pub(super) fn context_key(header: &DispatchRepoHeader) -> String {
     // A branch can serve multiple bindings or generations, including concurrent retries.
-    let key = serde_json::to_vec(header).expect("work context contains only JSON values");
-    format!("{:x}", Sha256::digest(key))
+    // Serialize field-by-field into a deterministic hasher rather than panicking via `.expect()`.
+    let mut hasher = Sha256::new();
+    match serde_json::to_vec(header) {
+        Ok(key) => hasher.update(&key),
+        Err(_) => {
+            hasher.update(header.binding_id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(header.generation.to_le_bytes());
+            hasher.update(b"\0");
+            hasher.update(header.repo_url.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(header.plan_branch.as_bytes());
+            hasher.update(b"\0");
+            if let Some(base) = header.base_commit.as_deref() {
+                hasher.update(base.as_bytes());
+            }
+            for task_id in &header.task_ids {
+                hasher.update(b"\0");
+                hasher.update(task_id.as_bytes());
+            }
+        }
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 fn recoverable_entry_dir(data_dir: &Path, header: &DispatchRepoHeader) -> PathBuf {
@@ -2719,7 +2799,9 @@ pub(super) fn begin_publication(
     {
         // A first publication can also create recoverable/<context>.
         std::fs::File::open(&dir)?.sync_all()?;
-        std::fs::File::open(dir.parent().expect("recovery root"))?.sync_all()?;
+        if let Some(parent) = dir.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         std::fs::File::open(super::config::managed_dir(data_dir))?.sync_all()?;
     }
     Ok(pending)
@@ -2814,7 +2896,9 @@ pub fn save_recoverable_commit(
             .caused_by(e)
         })?;
     if !out.status.success() {
-        let _ = std::fs::remove_file(&bundle_tmp);
+        if let Err(err) = std::fs::remove_file(&bundle_tmp) {
+            tracing::debug!(path = %bundle_tmp.display(), %err, "failed removing temporary recoverable bundle");
+        }
         return Ok(false);
     }
     #[cfg(unix)]
@@ -2822,7 +2906,9 @@ pub fn save_recoverable_commit(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bundle_tmp, std::fs::Permissions::from_mode(0o600)).map_err(
             |e| {
-                let _ = std::fs::remove_file(&bundle_tmp);
+                if let Err(err) = std::fs::remove_file(&bundle_tmp) {
+    tracing::debug!(path = %bundle_tmp.display(), %err, "failed removing temporary recoverable bundle");
+}
                 crate::error::entry_error(
                     "recoverable_bundle_failed",
                     "Could not restrict bundle file permissions.",
@@ -2832,7 +2918,9 @@ pub fn save_recoverable_commit(
         )?;
     }
     std::fs::rename(&bundle_tmp, &bundle_path).map_err(|e| {
-        let _ = std::fs::remove_file(&bundle_tmp);
+        if let Err(err) = std::fs::remove_file(&bundle_tmp) {
+    tracing::debug!(path = %bundle_tmp.display(), %err, "failed removing temporary recoverable bundle");
+}
         crate::error::entry_error(
             "recoverable_bundle_failed",
             "Could not finalize recoverable bundle.",
@@ -2877,13 +2965,17 @@ pub fn clear_recoverable_commit(data_dir: &Path, header: &DispatchRepoHeader) {
                 return;
             }
             #[cfg(unix)]
-            if std::fs::File::open(entry_dir.parent().expect("recovery root"))
-                .and_then(|dir| dir.sync_all())
-                .is_err()
-            {
-                return;
+            if let Some(parent) = entry_dir.parent() {
+                if std::fs::File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .is_err()
+                {
+                    return;
+                }
             }
-            let _ = std::fs::remove_dir_all(retired);
+            if let Err(err) = std::fs::remove_dir_all(retired) {
+                tracing::debug!(%err, "failed removing retired recovery dir");
+            }
         }
         _ => {}
     }
@@ -3088,13 +3180,17 @@ fn restore_bundle(
         (git(&["rev-parse", "HEAD"])? == meta.commit_sha).then_some(())
     };
     if restore().is_none() {
-        let _ = std::fs::remove_dir_all(&repo_dst);
+        if let Err(err) = std::fs::remove_dir_all(&repo_dst) {
+            tracing::debug!(path = %repo_dst.display(), %err, "failed removing partial scratch repo copy");
+        }
         return None;
     }
     Some(())
 }
 
-#[cfg(all(test, unix, feature = "local-agent-runtime"))]
+#[cfg(test)]
+#[cfg(all(unix, feature = "local-agent-runtime"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::managed::tests::work_context;
@@ -3729,7 +3825,13 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
             "baseSha": base_sha,
             "treeSha": tree_sha,
         });
-        let outcome = decode_reply(&repo, true, &serde_json::to_vec(&reply).unwrap(), None, None);
+        let outcome = decode_reply(
+            &repo,
+            true,
+            &serde_json::to_vec(&reply).unwrap(),
+            None,
+            None,
+        );
         assert_eq!(outcome.status, "published");
         assert_eq!(outcome.commit_sha, commit_sha);
         assert_eq!(outcome.base_sha.as_deref(), Some(base_sha.as_str()));
@@ -3737,10 +3839,18 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
 
         // Old publisher without treeSha/baseSha falls back to local scratch repo metadata.
         let legacy = serde_json::json!({"status": "published", "commitSha": commit_sha});
-        let outcome_legacy =
-            decode_reply(&repo, true, &serde_json::to_vec(&legacy).unwrap(), None, None);
+        let outcome_legacy = decode_reply(
+            &repo,
+            true,
+            &serde_json::to_vec(&legacy).unwrap(),
+            None,
+            None,
+        );
         assert_eq!(outcome_legacy.base_sha.as_deref(), Some(base_sha.as_str()));
-        assert_eq!(outcome_legacy.tree_sha.as_deref(), Some("4".repeat(40).as_str()));
+        assert_eq!(
+            outcome_legacy.tree_sha.as_deref(),
+            Some("4".repeat(40).as_str())
+        );
 
         // Invalid treeSha / baseSha are rejected.
         let bad = serde_json::json!({
@@ -3909,13 +4019,13 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
             .success());
 
         let before = inspect_scratch_repo(tmp.path()).unwrap();
-        let clean_id = ("Real Maintainer".to_owned(), "maintainer@example.org".to_owned());
-        let after = sanitize_unpushed_commits_with_identity(
-            tmp.path(),
-            Some(&header),
-            Some(&clean_id),
-        )
-        .expect("sanitized");
+        let clean_id = (
+            "Real Maintainer".to_owned(),
+            "maintainer@example.org".to_owned(),
+        );
+        let after =
+            sanitize_unpushed_commits_with_identity(tmp.path(), Some(&header), Some(&clean_id))
+                .expect("sanitized");
 
         assert_ne!(after.commit_sha, before.commit_sha);
         assert_eq!(after.tree_sha, before.tree_sha);
@@ -3947,12 +4057,9 @@ printf '{"status":"published","commitSha":"%s","prNumber":77,"prUrl":"https://ex
         assert_eq!(msg2.trim(), "feat: add b");
 
         // Re-running sanitizer on an already clean range is a no-op (exact SHA preserved).
-        let idempotent = sanitize_unpushed_commits_with_identity(
-            tmp.path(),
-            Some(&header),
-            Some(&clean_id),
-        )
-        .unwrap();
+        let idempotent =
+            sanitize_unpushed_commits_with_identity(tmp.path(), Some(&header), Some(&clean_id))
+                .unwrap();
         assert_eq!(idempotent.commit_sha, after.commit_sha);
     }
 
@@ -4079,8 +4186,15 @@ exec sleep 60
 
         // Verify the forked grandchild `sleep 60` was reaped too (zero orphans).
         if let Ok(raw_pid) = fs::read_to_string(&child_pid_file) {
-            if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
+            if let Some(pid) = raw_pid
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .and_then(crate::managed::drain::peer_pid)
+            {
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                // SAFETY: `peer_pid: as_raw()` is guaranteed `>= 2`; signal `0` checks liveness only.
+                #[allow(unsafe_code)]
                 let alive = unsafe { libc::kill(pid, 0) } == 0;
                 assert!(!alive, "wedged publisher grandchild pid {pid} leaked alive");
             }
@@ -4138,7 +4252,11 @@ exec sleep 60
             let plan_base = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
             run_git(
                 &repo,
-                &["update-ref", "refs/remotes/origin/cand/plan_realign_b", &plan_base],
+                &[
+                    "update-ref",
+                    "refs/remotes/origin/cand/plan_realign_b",
+                    &plan_base,
+                ],
             );
 
             input["workContext"]["resource"]["baseCommit"] = json!(plan_base);
@@ -4178,7 +4296,11 @@ exec sleep 60
             let plan_base = git_trim(&repo, &["rev-parse", "HEAD"]).unwrap();
             run_git(
                 &repo,
-                &["update-ref", "refs/remotes/origin/cand/plan_conflict", &plan_base],
+                &[
+                    "update-ref",
+                    "refs/remotes/origin/cand/plan_conflict",
+                    &plan_base,
+                ],
             );
 
             input["workContext"]["resource"]["baseCommit"] = json!(plan_base);
@@ -4251,7 +4373,11 @@ exec sleep 60
         let plan_base = git_trim(&repo2, &["rev-parse", "HEAD"]).unwrap();
         run_git(
             &repo2,
-            &["update-ref", "refs/remotes/origin/cand/plan_reason", &plan_base],
+            &[
+                "update-ref",
+                "refs/remotes/origin/cand/plan_reason",
+                &plan_base,
+            ],
         );
         conflict_input["workContext"]["resource"]["baseCommit"] = json!(plan_base);
         let ch = parse_dispatch_repo_header_from_input(&conflict_input).unwrap();
@@ -4271,7 +4397,8 @@ exec sleep 60
     }
 }
 
-#[cfg(all(test, feature = "local-agent-runtime"))]
+#[cfg(test)]
+#[cfg(feature = "local-agent-runtime")]
 mod work_context_tests {
     use super::parse_dispatch_repo_header_from_input;
     use crate::managed::schema::{agent_input_schema, compile_managed_schema, MAX_SAFE_INTEGER};

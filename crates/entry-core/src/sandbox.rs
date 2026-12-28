@@ -282,11 +282,29 @@ pub const DEFAULT_SANDBOX_GITCONFIG: &str = "\
 \tdetachedHead = false
 ";
 
+/// Resolved OS sandbox backend paired with its mandatory runtime artifacts so
+/// Seatbelt without a profile or Bubblewrap without a tool path cannot exist.
+#[derive(Debug, Clone)]
+enum ResolvedSandboxBackend {
+    MacosSeatbelt { tool_path: PathBuf, profile: String },
+    LinuxBubblewrap { tool_path: PathBuf },
+    WindowsJobRestricted,
+}
+
+impl ResolvedSandboxBackend {
+    const fn kind(&self) -> SandboxBackend {
+        match self {
+            Self::MacosSeatbelt { .. } => SandboxBackend::MacosSeatbelt,
+            Self::LinuxBubblewrap { .. } => SandboxBackend::LinuxBubblewrap,
+            Self::WindowsJobRestricted => SandboxBackend::WindowsJobRestricted,
+        }
+    }
+}
+
 /// Materialized per-task sandbox ready to wrap a command or A4AA `AgentSpec`.
 #[derive(Debug, Clone)]
 pub struct PreparedSandbox {
-    backend: SandboxBackend,
-    tool_path: Option<PathBuf>,
+    backend: ResolvedSandboxBackend,
     mode: SandboxMode,
     managed_root: PathBuf,
     work_dir: PathBuf,
@@ -296,7 +314,6 @@ pub struct PreparedSandbox {
     writable_root: Option<PathBuf>,
     allow_agent_session_dirs: bool,
     shielded_read_paths: Vec<PathBuf>,
-    seatbelt_profile: Option<String>,
 }
 
 impl PreparedSandbox {
@@ -325,7 +342,7 @@ impl PreparedSandbox {
     }
 
     pub fn backend(&self) -> SandboxBackend {
-        self.backend
+        self.backend.kind()
     }
 
     fn extra_rw_dirs(&self) -> Vec<PathBuf> {
@@ -517,34 +534,19 @@ impl PreparedSandbox {
         executable: &str,
         argv: &[String],
     ) -> (String, Vec<String>) {
-        match self.backend {
-            SandboxBackend::MacosSeatbelt => {
-                let tool = self
-                    .tool_path
-                    .as_ref()
-                    .expect("Seatbelt tool path verified")
-                    .to_string_lossy()
-                    .into_owned();
-                let profile = self
-                    .seatbelt_profile
-                    .as_ref()
-                    .expect("Seatbelt profile generated")
-                    .clone();
+        match &self.backend {
+            ResolvedSandboxBackend::MacosSeatbelt { tool_path, profile } => {
+                let tool = tool_path.to_string_lossy().into_owned();
                 let mut out = Vec::with_capacity(4 + argv.len());
                 out.push("-p".to_string());
-                out.push(profile);
+                out.push(profile.clone());
                 out.push("--".to_string());
                 out.push(executable.to_string());
                 out.extend(argv.iter().cloned());
                 (tool, out)
             }
-            SandboxBackend::LinuxBubblewrap => {
-                let tool = self
-                    .tool_path
-                    .as_ref()
-                    .expect("bwrap tool path verified")
-                    .to_string_lossy()
-                    .into_owned();
+            ResolvedSandboxBackend::LinuxBubblewrap { tool_path } => {
+                let tool = tool_path.to_string_lossy().into_owned();
                 let extra_rw = self.extra_rw_dirs();
                 let mut out = build_bwrap_args_with_options(
                     self.mode,
@@ -561,9 +563,7 @@ impl PreparedSandbox {
                 out.extend(argv.iter().cloned());
                 (tool, out)
             }
-            SandboxBackend::WindowsJobRestricted | SandboxBackend::Unavailable => {
-                (executable.to_string(), argv.to_vec())
-            }
+            ResolvedSandboxBackend::WindowsJobRestricted => (executable.to_string(), argv.to_vec()),
         }
     }
 }
@@ -699,22 +699,34 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
         extra_rw_dirs.push(cache_dir.clone());
     }
 
-    let seatbelt_profile = (backend == SandboxBackend::MacosSeatbelt).then(|| {
-        build_seatbelt_profile_with_options(
-            plan.mode,
-            &managed_root,
-            &work_dir,
-            &tmp_dir,
-            writable_root.as_deref(),
-            plan.allow_agent_session_dirs,
-            &shielded_read_paths,
-            &extra_rw_dirs,
-        )
-    });
+    let resolved_backend = match (backend, tool_path) {
+        (SandboxBackend::MacosSeatbelt, Some(tool_path)) => {
+            let profile = build_seatbelt_profile_with_options(
+                plan.mode,
+                &managed_root,
+                &work_dir,
+                &tmp_dir,
+                writable_root.as_deref(),
+                plan.allow_agent_session_dirs,
+                &shielded_read_paths,
+                &extra_rw_dirs,
+            );
+            ResolvedSandboxBackend::MacosSeatbelt { tool_path, profile }
+        }
+        (SandboxBackend::LinuxBubblewrap, Some(tool_path)) => {
+            ResolvedSandboxBackend::LinuxBubblewrap { tool_path }
+        }
+        (SandboxBackend::WindowsJobRestricted, _) => ResolvedSandboxBackend::WindowsJobRestricted,
+        _ => {
+            return Err(entry_error(
+                "managed_sandbox_unavailable",
+                "OS sandbox runtime tool path could not be resolved.",
+            ));
+        }
+    };
 
     Ok(PreparedSandbox {
-        backend,
-        tool_path,
+        backend: resolved_backend,
         mode: plan.mode,
         managed_root,
         work_dir,
@@ -724,7 +736,6 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
         writable_root,
         allow_agent_session_dirs: plan.allow_agent_session_dirs,
         shielded_read_paths: shielded_read_paths.clone(),
-        seatbelt_profile,
     })
 }
 
@@ -1520,7 +1531,7 @@ mod tests {
             build_cache_dir: None,
         })
         .unwrap_err();
-        assert_eq!(err.code, "managed_sandbox_unavailable");
+        assert_eq!(err.code(), "managed_sandbox_unavailable");
     }
 
     #[cfg(feature = "local-agent-runtime")]

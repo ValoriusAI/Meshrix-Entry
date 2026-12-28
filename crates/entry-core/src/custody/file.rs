@@ -8,7 +8,8 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
 use rand::Rng;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::b64::{b64u_decode, b64u_encode};
@@ -50,9 +51,10 @@ impl FileCustodyAdapter {
         })
     }
 
-    fn cipher(&self) -> Aes256Gcm {
-        let key = hkdf_label(&self.wrap_secret, ENTRY_CUSTODY_FILE_LABEL, 32);
-        Aes256Gcm::new_from_slice(&key).expect("32-byte key is valid AES-256")
+    fn cipher(&self) -> Result<Aes256Gcm> {
+        let key = hkdf_label(&self.wrap_secret, ENTRY_CUSTODY_FILE_LABEL, 32)?;
+        Aes256Gcm::new_from_slice(&key)
+            .map_err(|_| entry_error("custody_payload_invalid", "Invalid AES-256 key length."))
     }
 
     /// Serialize the encrypted envelope for one ref — shared by the
@@ -63,7 +65,7 @@ impl FileCustodyAdapter {
         rand::rng().fill(&mut salt);
         rand::rng().fill(&mut iv);
         let ciphertext = self
-            .cipher()
+            .cipher()?
             .encrypt(
                 Nonce::from_slice(&iv),
                 aes_gcm::aead::Payload {
@@ -86,6 +88,25 @@ impl FileCustodyAdapter {
             format!("{}\n", serde_json::to_string(&body)?).into_bytes(),
         ))
     }
+
+    fn write_private_temp(path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path)?;
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            if fs::remove_file(path).is_err() {
+                tracing::warn!("custody temp cleanup failed");
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
 }
 
 impl CustodyAdapter for FileCustodyAdapter {
@@ -97,12 +118,26 @@ impl CustodyAdapter for FileCustodyAdapter {
         if fs::create_dir_all(&self.data_dir).is_err() {
             return false;
         }
+        let Ok(meta) = fs::symlink_metadata(&self.data_dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            tracing::warn!(
+                path = %self.data_dir.display(),
+                "refusing custody directory that is not a real directory"
+            );
+            return false;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700));
+            if let Err(err) = fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!(path = %self.data_dir.display(), %err, "failed to tighten custody dir permissions to 0700");
+                return false;
+            }
         }
-        self.data_dir.is_dir()
+        true
     }
 
     fn store_secret(&self, ref_: &str, secret: &[u8]) -> Result<()> {
@@ -119,17 +154,22 @@ impl CustodyAdapter for FileCustodyAdapter {
         let (nonce_tag, bytes) = self.envelope_for(ref_, secret)?;
         let file = custody_path(&self.data_dir, ref_);
         let tmp = file.with_extension(format!("{}.{}.tmp", std::process::id(), nonce_tag));
-        fs::write(&tmp, &bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        Self::write_private_temp(&tmp, &bytes)?;
+        if let Err(error) = fs::rename(&tmp, &file) {
+            if fs::remove_file(&tmp).is_err() {
+                tracing::warn!("custody temp cleanup failed");
+            }
+            return Err(error.into());
         }
-        fs::rename(&tmp, &file)?;
+        // Temp file was created atomically with mode 0600 before rename; log
+        // any post-commit chmod failure rather than returning a retryable error
+        // for an already-committed credential update.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+            if let Err(err) = fs::set_permissions(&file, fs::Permissions::from_mode(0o600)) {
+                tracing::warn!(path = %file.display(), %err, "post-commit custody file chmod 0600 failed");
+            }
         }
         Ok(())
     }
@@ -168,7 +208,7 @@ impl CustodyAdapter for FileCustodyAdapter {
             ));
         }
         let plaintext = self
-            .cipher()
+            .cipher()?
             .decrypt(
                 Nonce::from_slice(&iv),
                 aes_gcm::aead::Payload {
@@ -212,21 +252,18 @@ impl CustodyAdapter for FileCustodyAdapter {
             ));
         }
         let _lock = super::lock::CustodyMutationLock::acquire(&self.data_dir)?;
-        let (_tag, bytes) = self.envelope_for(ref_, secret)?;
+        let (nonce_tag, bytes) = self.envelope_for(ref_, secret)?;
         let file = custody_path(&self.data_dir, ref_);
-        let tmp = file.with_extension(format!("{}.claim.tmp", std::process::id()));
-        fs::write(&tmp, &bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
+        let tmp = file.with_extension(format!("{}.{}.claim.tmp", std::process::id(), nonce_tag));
+        Self::write_private_temp(&tmp, &bytes)?;
         let claimed = match fs::hard_link(&tmp, &file) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.into()),
         };
-        let _ = fs::remove_file(&tmp);
+        if let Err(err) = fs::remove_file(&tmp) {
+            tracing::debug!(path = %tmp.display(), %err, "failed removing custody claim temp file");
+        }
         claimed
     }
 
@@ -251,7 +288,9 @@ mod tests {
     #[test]
     fn roundtrip_and_tamper() {
         let dir = std::env::temp_dir().join(format!("custody-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        if fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
         let adapter = FileCustodyAdapter::new(
             dir.clone(),
             std::array::from_fn(|i| i as u8 ^ (std::process::id() as u8)),
@@ -274,7 +313,9 @@ mod tests {
         adapter.delete_secret("meshrix.test").unwrap();
         assert!(adapter.load_secret("meshrix.test").unwrap().is_none());
         adapter.delete_secret("meshrix.test").unwrap();
-        let _ = fs::remove_dir_all(&dir);
+        if fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
     }
 
     #[test]

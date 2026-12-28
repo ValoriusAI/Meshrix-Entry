@@ -206,14 +206,16 @@ pub fn gc_git_mirrors(data_dir: &Path, max_mirrors: usize, max_age: Duration) ->
 
     let mut survivors = Vec::new();
     for (key, path, last_used) in candidates {
-        let expired = now
-            .duration_since(last_used)
-            .is_ok_and(|age| age > max_age);
+        let expired = now.duration_since(last_used).is_ok_and(|age| age > max_age);
         if expired {
             match KernelFileLock::try_acquire(&mirrors_dir, &format!("{key}.lock")) {
                 Ok(Some(_lock)) => {
                     if std::fs::remove_dir_all(&path).is_ok() {
-                        let _ = std::fs::remove_file(mirrors_dir.join(format!("{key}.last-used")));
+                        if let Err(err) =
+                            std::fs::remove_file(mirrors_dir.join(format!("{key}.last-used")))
+                        {
+                            tracing::debug!(key, %err, "failed removing expired mirror timestamp");
+                        }
                         report.removed += 1;
                     }
                 }
@@ -235,7 +237,11 @@ pub fn gc_git_mirrors(data_dir: &Path, max_mirrors: usize, max_age: Duration) ->
         match KernelFileLock::try_acquire(&mirrors_dir, &format!("{key}.lock")) {
             Ok(Some(_lock)) => {
                 if std::fs::remove_dir_all(&path).is_ok() {
-                    let _ = std::fs::remove_file(mirrors_dir.join(format!("{key}.last-used")));
+                    if let Err(err) =
+                        std::fs::remove_file(mirrors_dir.join(format!("{key}.last-used")))
+                    {
+                        tracing::debug!(key, %err, "failed removing evicted mirror timestamp");
+                    }
                     report.removed += 1;
                     remaining -= 1;
                 }
@@ -252,11 +258,7 @@ pub fn gc_git_mirrors(data_dir: &Path, max_mirrors: usize, max_age: Duration) ->
 /// Evict stale or excess recoverable commit bundles under
 /// `<managed_dir>/recoverable` by TTL and LRU, skipping any entry with an
 /// active `publication.pending` fence or an active `work-sessions` lock.
-pub fn gc_recoverable_bundles(
-    data_dir: &Path,
-    max_entries: usize,
-    max_age: Duration,
-) -> GcReport {
+pub fn gc_recoverable_bundles(data_dir: &Path, max_entries: usize, max_age: Duration) -> GcReport {
     let mut report = GcReport::default();
     let recoverable_dir = managed_dir(data_dir).join("recoverable");
     let work_sessions_dir = managed_dir(data_dir).join("work-sessions");
@@ -389,7 +391,8 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_terminal_spool_deletes_work_and_tmp_only_after_uploaded_and_keeps_logs_and_journal() {
+    fn cleanup_terminal_spool_deletes_work_and_tmp_only_after_uploaded_and_keeps_logs_and_journal()
+    {
         let dir = tempfile::tempdir().unwrap();
 
         // 1. Launched (in-flight) task must NEVER be cleaned up.

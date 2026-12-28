@@ -42,17 +42,25 @@ impl WakeSignal {
     pub fn new() -> io::Result<Self> {
         let mut fds = [-1 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        #[allow(unsafe_code)]
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         for fd in fds {
             // SAFETY: `fd` is a freshly created open pipe descriptor.
+            #[allow(unsafe_code)]
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             if flags >= 0 {
+                // SAFETY: `fd` is a freshly created open pipe descriptor and `flags` came from `F_GETFD`.
+                #[allow(unsafe_code)]
                 let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
             }
+            // SAFETY: `fd` is a freshly created open pipe descriptor.
+            #[allow(unsafe_code)]
             let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if status >= 0 {
+                // SAFETY: `fd` is a freshly created open pipe descriptor and `status` came from `F_GETFL`.
+                #[allow(unsafe_code)]
                 let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) };
             }
         }
@@ -73,6 +81,7 @@ impl WakeSignal {
     pub fn wake(&self) {
         let byte: u8 = 1;
         // SAFETY: `write_fd` is open for the lifetime of `self` and non-blocking.
+        #[allow(unsafe_code)]
         let _ = unsafe {
             libc::write(
                 self.write_fd,
@@ -90,6 +99,7 @@ impl WakeSignal {
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: `read_fd` is open for the lifetime of `self` and non-blocking.
+            #[allow(unsafe_code)]
             let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
             if n <= 0 {
                 break;
@@ -107,6 +117,7 @@ impl WakeSignal {
 impl Drop for WakeSignal {
     fn drop(&mut self) {
         // SAFETY: `self` owns both descriptors exclusively.
+        #[allow(unsafe_code)]
         unsafe {
             libc::close(self.read_fd);
             libc::close(self.write_fd);
@@ -137,7 +148,9 @@ pub(crate) struct WakeConfig {
 pub(crate) fn build_tls_config(private_ca_pem: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
+        if let Err(err) = roots.add(cert) {
+            tracing::debug!(%err, "skipping invalid native root certificate");
+        }
     }
     if let Some(pem) = private_ca_pem {
         let mut added = false;
@@ -226,7 +239,9 @@ fn connect_addr(host: &str, port: u16, settings: WakeSettings) -> io::Result<Tcp
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
-                let _ = stream.set_nodelay(true);
+                if let Err(err) = stream.set_nodelay(true) {
+                    tracing::debug!(%err, "failed to enable TCP_NODELAY on wake stream");
+                }
                 stream.set_read_timeout(Some(handshake))?;
                 stream.set_write_timeout(Some(handshake))?;
                 return Ok(stream);
@@ -675,30 +690,29 @@ impl BufferedSocket {
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        self.buf.extend_from_slice(&chunk[..n]);
+        if let Some(bytes) = chunk.get(..n) {
+            self.buf.extend_from_slice(bytes);
+        }
         Ok(())
     }
 
     // Parse without blocking so even a slow partial frame returns control
     // to the keepalive deadline check after every socket read.
     fn take_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
-        let available = self.buf.len() - self.pos;
-        if available < 2 {
+        let rest = self.buf.get(self.pos..).unwrap_or(&[]);
+        let Some(&[b0, b1, ..]) = Some(rest).filter(|s| s.len() >= 2) else {
             return Ok(None);
-        }
-        let b0 = self.buf[self.pos];
-        let b1 = self.buf[self.pos + 1];
+        };
         let opcode = b0 & 0x0f;
         let masked = (b1 & 0x80) != 0;
         let mut header_len = 2usize;
-        let mut payload_len = (b1 & 0x7f) as usize;
+        let mut payload_len = usize::from(b1 & 0x7f);
         if payload_len == 126 {
             header_len += 2;
-            if available < header_len {
+            let Some(ext) = rest.get(2..4).and_then(|s| s.first_chunk::<2>()) else {
                 return Ok(None);
-            }
-            payload_len =
-                u16::from_be_bytes([self.buf[self.pos + 2], self.buf[self.pos + 3]]) as usize;
+            };
+            payload_len = usize::from(u16::from_be_bytes(*ext));
         } else if payload_len == 127 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -713,15 +727,22 @@ impl BufferedSocket {
         }
         let mask_len = if masked { 4 } else { 0 };
         let total = header_len + mask_len + payload_len;
-        if available < total {
+        let Some(frame) = rest.get(..total) else {
             return Ok(None);
-        }
-        let start = self.pos + header_len;
-        let mut payload = self.buf[start + mask_len..start + mask_len + payload_len].to_vec();
+        };
+        let payload_slice = frame
+            .get(header_len + mask_len..total)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated frame payload"))?;
+        let mut payload = payload_slice.to_vec();
         if masked {
-            let mask = &self.buf[start..start + 4];
+            let mask = frame
+                .get(header_len..header_len + 4)
+                .and_then(|s| s.first_chunk::<4>())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated mask key"))?;
             for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i & 3];
+                if let Some(m) = mask.get(i & 3) {
+                    *b ^= *m;
+                }
             }
         }
         self.pos += total;
@@ -949,7 +970,9 @@ pub(crate) fn wait_for_wake_with_signal(
 
     loop {
         if stop.load(Ordering::SeqCst) {
-            let _ = write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes());
+            if let Err(err) = write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes()) {
+                tracing::debug!(%err, "failed sending close frame on stop");
+            }
             return Ok(WakeWaitOutcome::Stopped);
         }
 
@@ -983,13 +1006,17 @@ pub(crate) fn wait_for_wake_with_signal(
                         ));
                     }
                     if text.contains("\"wake\"") {
-                        let _ = write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes());
+                        if let Err(err) =
+                            write_masked_frame(&mut *sock.stream, 0x8, &1000u16.to_be_bytes())
+                        {
+                            tracing::debug!(%err, "failed sending close frame on wake");
+                        }
                         return Ok(WakeWaitOutcome::Woken);
                     }
                 }
                 0x8 => {
-                    if payload.len() >= 2 {
-                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                    if let Some(bytes) = payload.first_chunk::<2>() {
+                        let code = u16::from_be_bytes(*bytes);
                         if code == 4003 {
                             return Err(entry_error(
                                 "managed_endpoint_revoked",
@@ -1000,7 +1027,9 @@ pub(crate) fn wait_for_wake_with_signal(
                     return Ok(WakeWaitOutcome::Disconnected);
                 }
                 0x9 if payload.len() <= 125 => {
-                    let _ = write_masked_frame(&mut *sock.stream, 0xA, &payload);
+                    if let Err(err) = write_masked_frame(&mut *sock.stream, 0xA, &payload) {
+                        tracing::debug!(%err, "failed sending websocket pong frame");
+                    }
                 }
                 0xA => {}
                 _ => {}
@@ -1043,6 +1072,7 @@ pub(crate) fn wait_for_wake_with_signal(
                     ];
                     let nfds: libc::nfds_t = if signal.is_some() { 2 } else { 1 };
                     // SAFETY: `fds` holds `nfds` valid `pollfd` entries.
+                    #[allow(unsafe_code)]
                     let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
                     if ready < 0 {
                         if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -1386,7 +1416,7 @@ mod tests {
             WakeSettings::default,
         )
         .unwrap_err();
-        assert_eq!(err.code, "managed_endpoint_revoked");
+        assert_eq!(err.code(), "managed_endpoint_revoked");
 
         let out = wait_for_wake_blocking(
             &test_cfg(format!("http://{addr}")),

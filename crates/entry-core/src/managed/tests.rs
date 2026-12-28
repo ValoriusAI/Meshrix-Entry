@@ -128,7 +128,9 @@ fn managed_child_fixture() {
             std::fs::write(&tmp_pid, descendant.id().to_string()).unwrap();
             std::fs::rename(&tmp_pid, &pid_file).unwrap();
             std::thread::sleep(std::time::Duration::from_secs(300));
-            let _ = descendant.wait();
+            if (descendant.wait()).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         }
         Ok("descendant") => {
             std::thread::sleep(std::time::Duration::from_secs(300));
@@ -477,7 +479,9 @@ impl FakeServer {
                         }
                     }
                     let mut body = vec![0u8; content_length];
-                    let _ = reader.read_exact(&mut body);
+                    if (reader.read_exact(&mut body)).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     requests_c
                         .lock()
@@ -489,8 +493,12 @@ impl FakeServer {
                         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         payload.len()
                     );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&payload);
+                    if (stream.write_all(head.as_bytes())).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
+                    if (stream.write_all(&payload)).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                 });
                 workers_t.lock().unwrap().push(worker);
             }
@@ -520,12 +528,18 @@ impl Drop for FakeServer {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         // Wake the accept loop so the thread exits, then join every owned
         // fixture thread — nothing outlives the test.
-        let _ = std::net::TcpStream::connect(&self.origin[7..]);
+        if (std::net::TcpStream::connect(&self.origin[7..])).is_err() {
+            // Best-effort test harness cleanup or closed-channel send.
+        }
         if let Some(acceptor) = self.acceptor.lock().unwrap().take() {
-            let _ = acceptor.join();
+            if (acceptor.join()).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         }
         for worker in self.workers.lock().unwrap().drain(..) {
-            let _ = worker.join();
+            if (worker.join()).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         }
     }
 }
@@ -916,11 +930,15 @@ async fn managed_reload_keeps_running_work_and_rejects_invalid_snapshots() {
     let beat = heartbeat.clone();
     let server = FakeServer::start(Arc::new(move |path, body| match path {
         "/api/endpoints/worker/catalog" => {
-            let _ = catalog_tx.send(body.clone());
+            if (catalog_tx.send(body.clone())).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             (200, json!({}))
         }
         "/api/endpoints/worker/poll" => {
-            let _ = poll_tx.send(body.clone());
+            if (poll_tx.send(body.clone())).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             let task = if body["batchSize"] == 0 {
                 None
             } else if body["leaseTimeoutMs"] == 90_000 {
@@ -945,7 +963,9 @@ async fn managed_reload_keeps_running_work_and_rejects_invalid_snapshots() {
             event_ok(body)
         }
         "/api/endpoints/worker/complete" => {
-            let _ = done_tx.send(body.clone());
+            if (done_tx.send(body.clone())).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             let cap = if body["taskId"] == first_id {
                 "cap.child"
             } else {
@@ -1082,7 +1102,9 @@ async fn managed_reload_interrupts_idle_wait_without_replacing_the_wake_connecti
     let server = FakeServer::start(Arc::new(move |path, body| match path {
         "/api/endpoints/worker/catalog" => (200, json!({})),
         "/api/endpoints/worker/poll" => {
-            let _ = tx.send(body.clone());
+            if (tx.send(body.clone())).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             (200, poll_body(json!([]), json!([]), json!([])))
         }
         "/api/endpoints/worker/wake" => {
@@ -1176,7 +1198,9 @@ async fn managed_retries_keep_their_origin_across_unrelated_invalid_and_shorteni
                 _ => return (404, json!({})),
             };
             if operation == lane {
-                let _ = tx.send(Instant::now());
+                if (tx.send(Instant::now())).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 return (503, json!({}));
             }
             match operation {
@@ -1255,7 +1279,9 @@ async fn managed_startup_catalog_retries_transient_outage_with_backoff() {
         }
         "/api/endpoints/worker/poll" => {
             if let Some(tx) = signal.lock().unwrap().take() {
-                let _ = tx.send(());
+                if (tx.send(())).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
             }
             (200, poll_body(json!([]), json!([]), json!([])))
         }
@@ -1400,7 +1426,9 @@ async fn managed_e2e_enroll_poll_start_execute_complete() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = handle.await;
+            if (handle.await).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         })
         .await;
 
@@ -1638,7 +1666,9 @@ async fn managed_heartbeat_runs_during_long_work() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = handle.await;
+            if (handle.await).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         })
         .await;
     // Polling and heartbeats stayed live while the child ran.
@@ -1773,7 +1803,9 @@ async fn managed_restart_unknown_uploaded_on_recovery() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = handle.await;
+            if (handle.await).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         })
         .await;
     let outcomes = completed.lock().unwrap();
@@ -1829,17 +1861,24 @@ impl AgentExecutor for FakeAgentExecutor {
                     .unwrap();
             }
             if (handlers.before_prompt)().await.is_err() {
-                let _ = tx.send(Err(crate::error::entry_error(
+                if (tx.send(Err(crate::error::entry_error(
                     "agent_prompt_denied",
                     "The prompt was not authorized.",
-                )));
+                ))))
+                .is_err()
+                {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 return;
             }
             // The prompt marker lands only after authorization — a denied
             // prompt is never observed as delivered.
             *prompt_seen.lock().unwrap() = Some(prompt.to_string());
-            let _ =
-                (handlers.on_progress)(ExecutionProgressKind::Message, "working".to_string()).await;
+            if ((handlers.on_progress)(ExecutionProgressKind::Message, "working".to_string()).await)
+                .is_err()
+            {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             let resolution = (handlers.request_permission)(ExecutionPermissionPrompt {
                 session_id: "s1".to_string(),
                 tool_call: crate::agent::execution::ExecutionPermissionToolCall {
@@ -1865,17 +1904,23 @@ impl AgentExecutor for FakeAgentExecutor {
                 }
                 Ok(ExecutionPermissionResolution::Cancelled) => "agent-cancelled".to_string(),
                 Err(error) => {
-                    let _ = tx.send(Err(error));
+                    if (tx.send(Err(error))).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                     return;
                 }
             };
-            let _ = tx.send(Ok(ExecutionResult {
+            if (tx.send(Ok(ExecutionResult {
                 stop_reason: stop_reason.to_string(),
                 text,
                 cleanup_complete,
                 session_id: None,
                 custody_receipt: None,
-            }));
+            })))
+            .is_err()
+            {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             drop(progress_seen);
             drop(permission_reply);
         });
@@ -1949,7 +1994,9 @@ impl AgentExecutor for ProgressAgent {
                 session_id: None,
                 custody_receipt: None,
             });
-            let _ = tx.send(result);
+            if (tx.send(result)).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         });
         Execution {
             cancel: Rc::new(|| Box::pin(async {})),
@@ -2274,8 +2321,11 @@ async fn managed_progress_never_overwrites_unsent_state_with_preview_and_retries
                     .await?;
                 (handlers.on_progress)(ExecutionProgressKind::Message, "after state".to_string())
                     .await?;
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(2), delivered_notify.notified()).await;
+                if (tokio::time::timeout(Duration::from_secs(2), delivered_notify.notified()).await)
+                    .is_err()
+                {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 Ok(())
             })
         }),
@@ -2351,7 +2401,9 @@ impl AgentExecutor for CountingAgentExecutor {
                     custody_receipt: None,
                 }
             });
-            let _ = tx.send(result);
+            if (tx.send(result)).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         });
         Execution {
             cancel: Rc::new(|| Box::pin(async {})),
@@ -2555,7 +2607,9 @@ async fn managed_start_gate_observes_cancel_during_before_prompt_reply() {
         "/api/endpoints/worker/start" => {
             let count = starts_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if count == 1 {
-                let _ = hit.lock().unwrap().take().unwrap().send(());
+                if (hit.lock().unwrap().take().unwrap().send(())).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 let mut ready = release.0.lock().unwrap();
                 while !*ready {
                     ready = release.1.wait(ready).unwrap();
@@ -2876,7 +2930,9 @@ async fn assert_permission_waiter_cleanup(case: PermissionWaiterCase) {
     let server = FakeServer::start(Arc::new(move |path, body| {
         assert_eq!(path, "/api/endpoints/worker/permission");
         if let Some(entered) = entered.lock().unwrap().take() {
-            let _ = entered.send(());
+            if (entered.send(())).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         }
         let mut ready = release_h.0.lock().unwrap();
         while !*ready {
@@ -3137,7 +3193,9 @@ async fn assert_cancel_control(case: CancelControlCase) {
                 accept(&accept_dir, &accept_task).unwrap();
             }
             if n == 1 && matches!(case, CancelControlCase::HeldPoll) {
-                let _ = entered.lock().unwrap().take().unwrap().send(());
+                if (entered.lock().unwrap().take().unwrap().send(())).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 let mut ready = release_h.0.lock().unwrap();
                 while !*ready {
                     ready = release_h.1.wait(ready).unwrap();
@@ -3455,7 +3513,14 @@ async fn managed_pending_ack_read_failure_pauses_admission_preserving_bytes() {
 fn pid_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        let Some(pid) = super::drain::peer_pid(pid) else {
+            return false;
+        };
+        // SAFETY: checked positive child pid, signal zero only probes existence.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(pid, 0) == 0
+        }
     }
     #[cfg(windows)]
     {
@@ -4368,7 +4433,9 @@ async fn managed_dispatch_work_context_and_resume_use_bound_workspace_with_permi
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = handle.await;
+            if (handle.await).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
         })
         .await;
 
@@ -5411,6 +5478,9 @@ async fn managed_cancel_live_child_kills_descendant() {
             assert_eq!(outcomes.len(), 1);
             assert_eq!(outcomes[0]["state"], json!("cancelled"));
             // The descendant is gone BEFORE the cancelled completion.
+            assert!(pid > 1);
+            // SAFETY: the descendant pid is positive and signal zero sends no signal.
+            #[allow(unsafe_code)]
             let alive = unsafe { libc::kill(pid, 0) } == 0;
             assert!(!alive, "descendant {pid} must be terminated");
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5500,7 +5570,9 @@ async fn managed_cancel_before_spawn_prevents_effect() {
                 .await
                 .unwrap()
                 .unwrap();
-            let _ = gate_tx.send(());
+            if (gate_tx.send(())).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             for _ in 0..800 {
                 if !completed.lock().unwrap().is_empty() {
                     break;
@@ -8058,13 +8130,19 @@ fn repo_executor(
             let (tx, rx) = oneshot::channel();
             tokio::task::spawn_local(async move {
                 if (handlers.before_prompt)().await.is_err() {
-                    let _ = tx.send(Err(crate::error::entry_error(
+                    if (tx.send(Err(crate::error::entry_error(
                         "agent_prompt_denied",
                         "denied",
-                    )));
+                    ))))
+                    .is_err()
+                    {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                     return;
                 }
-                let _ = tx.send(Ok(run(&prompt, &work, resume)));
+                if (tx.send(Ok(run(&prompt, &work, resume)))).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
             });
             Execution {
                 cancel: Rc::new(|| Box::pin(async {})),
@@ -9541,13 +9619,19 @@ mod mailbox_and_pipeline_v2_tests {
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::task::spawn_local(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                let _ = (handlers.before_prompt)().await;
+                if ((handlers.before_prompt)().await).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 if let Some(ref flag) = fail_once {
                     if flag.swap(false, Ordering::SeqCst) {
-                        let _ = tx.send(Err(crate::error::entry_error(
+                        if (tx.send(Err(crate::error::entry_error(
                             "synthetic_disconnect",
                             "Simulated transient verifier interruption before checkpoint.",
-                        )));
+                        ))))
+                        .is_err()
+                        {
+                            // Best-effort test harness cleanup or closed-channel send.
+                        }
                         return;
                     }
                 }
@@ -9569,13 +9653,17 @@ mod mailbox_and_pipeline_v2_tests {
                         .unwrap()
                         .success());
                 }
-                let _ = tx.send(Ok(ExecutionResult {
+                if (tx.send(Ok(ExecutionResult {
                     stop_reason: "end_turn".to_string(),
                     text: "stage ok".to_string(),
                     cleanup_complete: true,
                     session_id: None,
                     custody_receipt: None,
-                }));
+                })))
+                .is_err()
+                {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
             });
             Execution {
                 cancel: Rc::new(|| Box::pin(async {})),
@@ -10264,6 +10352,7 @@ diff --git a/feature.txt b/feature.txt
                     carrier_active: false,
                     forwarding_to_licoup: false,
                     in_flight_stage: None,
+                    reload_on_sighup: Some(false),
                     coordination_revision: 1,
                     last_checkpoint_seq: 0,
                     endpoint_id: None,
@@ -10546,6 +10635,7 @@ diff --git a/feature.txt b/feature.txt
                     carrier_active: !*self.drained_rx.borrow(),
                     forwarding_to_licoup: false,
                     in_flight_stage: None,
+                    reload_on_sighup: Some(false),
                     coordination_revision: 0,
                     last_checkpoint_seq: crate::managed::coordination::latest_checkpoint_seq(
                         &self.data_dir,
@@ -10730,19 +10820,27 @@ diff --git a/feature.txt b/feature.txt
                             .status()
                             .unwrap()
                             .success());
-                        let _ = tx.send(Ok(ExecutionResult {
+                        if (tx.send(Ok(ExecutionResult {
                             stop_reason: "end_turn".to_string(),
                             text: "stage 1 done".to_string(),
                             cleanup_complete: true,
                             session_id: None,
                             custody_receipt: None,
-                        }));
+                        })))
+                        .is_err()
+                        {
+                            // Best-effort test harness cleanup or closed-channel send.
+                        }
                     } else {
                         c2.fetch_add(1, Ordering::SeqCst);
-                        let _ = tx.send(Err(entry_error(
+                        if (tx.send(Err(entry_error(
                             "simulated_disconnect_before_stage2",
                             "pause before stage 2",
-                        )));
+                        ))))
+                        .is_err()
+                        {
+                            // Best-effort test harness cleanup or closed-channel send.
+                        }
                     }
                 });
                 Execution {
@@ -10828,7 +10926,9 @@ diff --git a/feature.txt b/feature.txt
                         // Wait slightly for stage 1 checkpoint to flush, then release runtime drain signal
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         drained_rx_flag.store(true, Ordering::SeqCst);
-                        let _ = drained_tx.send(true);
+                        if (drained_tx.send(true)).is_err() {
+                            // Best-effort test harness cleanup or closed-channel send.
+                        }
                         let ready = handoff_fut.await.unwrap();
                         assert!(ready.drained);
                         assert!(ready.last_checkpoint_seq >= 1);
@@ -10884,13 +10984,17 @@ diff --git a/feature.txt b/feature.txt
                         _handlers: ExecutionHandlers,
                     ) -> Execution {
                         let (tx, rx) = oneshot::channel();
-                        let _ = tx.send(Ok(ExecutionResult {
+                        if (tx.send(Ok(ExecutionResult {
                             stop_reason: "end_turn".to_string(),
                             text: "stage 2 verified".to_string(),
                             cleanup_complete: true,
                             session_id: None,
                             custody_receipt: None,
-                        }));
+                        })))
+                        .is_err()
+                        {
+                            // Best-effort test harness cleanup or closed-channel send.
+                        }
                         Execution {
                             cancel: Rc::new(|| Box::pin(async {})),
                             result: rx,
@@ -10984,7 +11088,9 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };
-            let _ = stream.set_nonblocking(false);
+            if (stream.set_nonblocking(false)).is_err() {
+                // Best-effort test harness cleanup or closed-channel send.
+            }
             let mut buf = [0u8; 8192];
             let Ok(n) = stream.read(&mut buf) else {
                 continue;
@@ -11003,9 +11109,11 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
                 .clone()
                 .any(|l| l.trim().eq_ignore_ascii_case(&secret_header_http));
             if !authed {
-                let _ = stream.write_all(
+                if (stream.write_all(
                     b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
+                )).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
                 continue;
             }
             let rel = path.strip_prefix("/org/private-repo.git/").unwrap_or("");
@@ -11015,13 +11123,21 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(&body);
+                    if (stream.write_all(hdr.as_bytes())).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
+                    if (stream.write_all(&body)).is_err() {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                 }
                 Err(_) => {
-                    let _ = stream.write_all(
+                    if (stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                    ))
+                    .is_err()
+                    {
+                        // Best-effort test harness cleanup or closed-channel send.
+                    }
                 }
             }
         }
@@ -11150,7 +11266,9 @@ async fn end_to_end_prestage_slim_prompt_harvest_and_terminal_spool_gc() {
 
     rt.execute_assignment(&task).await.unwrap();
     git_stop.store(true, Ordering::Relaxed);
-    let _ = git_thread.join();
+    if (git_thread.join()).is_err() {
+        // Best-effort test harness cleanup or closed-channel send.
+    }
 
     assert_eq!(lease_calls.load(Ordering::Relaxed), 1);
     let outcomes = server.hits("/api/endpoints/worker/complete");
@@ -11336,7 +11454,9 @@ async fn managed_drain_restart_once_finishes_in_flight_claims_zero_new_and_exits
         Box::pin(async move {
             (handlers.before_prompt)().await?;
             if let Some(tx) = started_exec.borrow_mut().take() {
-                let _ = tx.send(());
+                if (tx.send(())).is_err() {
+                    // Best-effort test harness cleanup or closed-channel send.
+                }
             }
             release_exec.notified().await;
             Ok(())
@@ -11493,4 +11613,307 @@ async fn managed_drain_pause_and_cancel_resumes_claiming_without_restart() {
             assert_eq!(outcome, super::runtime::ManagedRunOutcome::Stopped);
         })
         .await;
+}
+
+#[cfg(test)]
+mod store_errors {
+    use std::error::Error as _;
+
+    use serde_json::json;
+
+    use super::config_at;
+    use crate::envelope::sign_mldsa87_envelope;
+    use crate::keys::mldsa87_keypair_from_seed;
+    use crate::managed::mailbox::{
+        now_epoch_ms, MailboxItemKind, MailboxItemMetadata, MailboxItemState, MailboxListFilter,
+        MailboxRecord, MailboxStore, MailboxWireItem,
+    };
+    use crate::managed::pipeline::{list_pipeline_ledgers, PipelineLedgerRecord, PipelineRunState};
+    use crate::managed::policy_v2::{
+        compute_endpoint_policy_digest, ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+        ENDPOINT_POLICY_SIGNING_DOMAIN,
+    };
+    use crate::managed::signature::TrustedSigningKey;
+
+    fn make_signed_policy_and_dispatch(
+        key_id: &str,
+        seed: [u8; 32],
+    ) -> (
+        TrustedSigningKey,
+        serde_json::Value,
+        String,
+        serde_json::Value,
+    ) {
+        let kp = mldsa87_keypair_from_seed(&seed).unwrap();
+        let trusted = TrustedSigningKey {
+            key_id: key_id.to_string(),
+            alg: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
+            public_key: kp.public_key_b64(),
+            label: Some("test-root".to_string()),
+        };
+        let now = now_epoch_ms();
+        let policy_core = json!({
+            "v": 2,
+            "cryptoSuite": "pq-mldsa87-v1",
+            "policyId": "pol_r4_01",
+            "organizationId": "org_0000000001",
+            "pipelineId": "pipe_r4_01",
+            "issuedAt": now,
+            "expiresAt": now + 3_600_000,
+            "repositoryScope": {
+                "allowedRepositories": ["valorius/meshrix-entry"],
+                "allowedRefPatterns": ["refs/heads/cand/*"]
+            },
+            "sandboxPosture": {
+                "osIsolation": "preferred",
+                "stripCredentials": true,
+                "verifyRegistrySeal": true,
+                "gitEnvironmentScrub": true
+            },
+            "stages": [
+                {
+                    "stageSeq": 1,
+                    "stageId": "worker",
+                    "kind": "worker",
+                    "roleBinding": "worker.default",
+                    "sandboxMode": "isolated-no-push",
+                    "networkAccess": "none",
+                    "allowGitPush": false
+                }
+            ]
+        });
+        let signed_policy = sign_mldsa87_envelope(
+            ENDPOINT_POLICY_SIGNING_DOMAIN,
+            policy_core.as_object().unwrap().clone(),
+            key_id,
+            &kp,
+        )
+        .unwrap();
+        let policy_digest = compute_endpoint_policy_digest(&signed_policy).unwrap();
+
+        let dispatch_core = json!({
+            "v": 2,
+            "cryptoSuite": "pq-mldsa87-v1",
+            "dispatchId": "disp_r4_01",
+            "taskId": "task_r4_01",
+            "pipelineId": "pipe_r4_01",
+            "policyId": "pol_r4_01",
+            "policyDigest": policy_digest,
+            "organizationId": "org_0000000001",
+            "endpointId": "end_0000000001",
+            "capabilityId": "agent.task.dispatch",
+            "repository": "valorius/meshrix-entry",
+            "baseSha": "1111111111111111111111111111111111111111",
+            "targetCandidateRef": "refs/heads/cand/task_r4_01",
+            "parameters": { "prompt": "Round 4 test." },
+            "issuedAt": now,
+            "expiresAt": now + 3_600_000
+        });
+        let signed_dispatch = sign_mldsa87_envelope(
+            ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+            dispatch_core.as_object().unwrap().clone(),
+            key_id,
+            &kp,
+        )
+        .unwrap();
+
+        (trusted, signed_policy, policy_digest, signed_dispatch)
+    }
+
+    #[test]
+    fn ingest_wire_batch_distinguishes_wire_rejection_from_policy_lookup_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (trusted, signed_policy, _digest, signed_dispatch) =
+            make_signed_policy_and_dispatch("org.signer:r40123456789abcd", [0x41u8; 32]);
+        let mut cfg = config_at(dir.path(), "https://example.test");
+        cfg.security.trusted_keys = vec![trusted];
+
+        let store = MailboxStore::open(dir.path()).unwrap();
+        // Genuine malformed/unknown wire item is still rejected without aborting batch.
+        let bad_wire = MailboxWireItem {
+            item_id: Some("bad.item.01".to_string()),
+            payload: json!({ "unknown": true }),
+        };
+        assert_eq!(store.ingest_wire_batch(&[bad_wire], &cfg).unwrap(), 0);
+
+        // Valid policy ingests cleanly.
+        let policy_wire = MailboxWireItem {
+            item_id: None,
+            payload: signed_policy,
+        };
+        assert_eq!(store.ingest_wire_batch(&[policy_wire], &cfg).unwrap(), 1);
+
+        // Inject a corrupt record into mailbox/items/ so find_policy_by_digest()
+        // fails during local storage enumeration inside parse_dispatch_item().
+        let corrupt_path = dir
+            .path()
+            .join("managed")
+            .join("mailbox")
+            .join("items")
+            .join("corrupt.json");
+        std::fs::write(&corrupt_path, b"{not-valid-json").unwrap();
+
+        let dispatch_wire = MailboxWireItem {
+            item_id: None,
+            payload: signed_dispatch,
+        };
+        let err = store
+            .ingest_wire_batch(&[dispatch_wire], &cfg)
+            .expect_err("local storage failure during policy lookup must return Err, not Ok(0)");
+        assert_eq!(err.code(), "mailbox_corrupt");
+        assert!(err.source().is_some(), "source chain must be preserved");
+    }
+
+    #[test]
+    fn ingest_wire_batch_propagates_corrupt_local_policy_record_during_dispatch_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (trusted, _signed_policy, policy_digest, signed_dispatch) =
+            make_signed_policy_and_dispatch("org.signer:r40223456789abcd", [0x42u8; 32]);
+        let mut cfg = config_at(dir.path(), "https://example.test");
+        cfg.security.trusted_keys = vec![trusted];
+
+        let store = MailboxStore::open(dir.path()).unwrap();
+        // Write a syntactically valid MailboxRecord whose policy payload is invalid on disk.
+        let items_dir = dir.path().join("managed").join("mailbox").join("items");
+        let bad_policy = MailboxRecord {
+            item_id: "policy.corrupt_local".to_string(),
+            kind: MailboxItemKind::Policy,
+            state: MailboxItemState::Pending,
+            content_digest: "sha256:00".to_string(),
+            received_at_ms: now_epoch_ms(),
+            metadata: MailboxItemMetadata {
+                policy_id: Some("pol_r4_01".to_string()),
+                policy_digest: Some(policy_digest),
+                ..Default::default()
+            },
+            claim: None,
+            ack: None,
+            payload: json!({ "policyId": "pol_r4_01", "stages": [] }),
+            decoded_patch_text: None,
+        };
+        let encoded = serde_json::to_vec(&bad_policy).unwrap();
+        let name = format!(
+            "{}.json",
+            crate::b64::b64u_encode(bad_policy.item_id.as_bytes())
+        );
+        std::fs::write(items_dir.join(name), encoded).unwrap();
+
+        let dispatch_wire = MailboxWireItem {
+            item_id: None,
+            payload: signed_dispatch,
+        };
+        let err = store
+            .ingest_wire_batch(&[dispatch_wire], &cfg)
+            .expect_err("corrupt local policy core must abort batch instead of rejecting dispatch");
+        assert_ne!(err.code(), "mailbox_item_kind_unknown");
+    }
+
+    #[test]
+    fn mailbox_list_and_acked_ids_propagate_corrupt_and_unsafe_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MailboxStore::open(dir.path()).unwrap();
+        let items_dir = dir.path().join("managed").join("mailbox").join("items");
+
+        let corrupt_path = items_dir.join("broken.json");
+        std::fs::write(&corrupt_path, b"not json").unwrap();
+        let err = store
+            .list(&MailboxListFilter::default())
+            .expect_err("corrupt mailbox file must fail list()");
+        assert_eq!(err.code(), "mailbox_corrupt");
+        assert!(err.source().is_some());
+
+        let ack_err = store
+            .acked_item_ids(16)
+            .expect_err("acked_item_ids must propagate list() failure");
+        assert_eq!(ack_err.code(), "mailbox_corrupt");
+
+        std::fs::remove_file(&corrupt_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.json");
+            std::fs::write(&target, b"{}").unwrap();
+            let link = items_dir.join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let link_err = store
+                .list(&MailboxListFilter::default())
+                .expect_err("symlink mailbox record must fail list()");
+            assert_eq!(link_err.code(), "mailbox_read_failed");
+            assert!(link_err.source().is_some());
+        }
+    }
+
+    #[test]
+    fn list_pipeline_ledgers_skips_missing_but_propagates_corrupt_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipelines_dir = dir.path().join("managed").join("pipelines");
+        let empty_task = pipelines_dir.join("task_empty");
+        std::fs::create_dir_all(&empty_task).unwrap();
+
+        // Missing ledger.json (NotFound) is cleanly skipped.
+        assert_eq!(
+            list_pipeline_ledgers(dir.path()).unwrap(),
+            Vec::<PipelineLedgerRecord>::new()
+        );
+
+        // Valid ledger loads cleanly.
+        let valid_dir = pipelines_dir.join("task_valid");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        let sample = PipelineLedgerRecord {
+            pipeline_id: "pipe_01".to_string(),
+            task_id: "task_valid".to_string(),
+            dispatch_id: "disp_01".to_string(),
+            policy_id: "pol_01".to_string(),
+            policy_digest: "sha256:00".to_string(),
+            lease_id: "lease_01".to_string(),
+            lease_seq: 1,
+            state: PipelineRunState::Pending,
+            repository: None,
+            target_candidate_ref: "refs/heads/cand/task_valid".to_string(),
+            worktree_dir: "/tmp/wt".to_string(),
+            base_sha: None,
+            current_head_sha: None,
+            current_tree_sha: None,
+            audited_head_sha: None,
+            latest_audit_receipt_digest: None,
+            approved_head_sha: None,
+            latest_approval_receipt_digest: None,
+            published_candidate_ref: None,
+            published_head_sha: None,
+            error_code: None,
+            error_detail: None,
+            stage_history: Vec::new(),
+            applied_patch_ids: Vec::new(),
+            updated_at_ms: 100,
+        };
+        std::fs::write(
+            valid_dir.join("ledger.json"),
+            serde_json::to_vec(&sample).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_pipeline_ledgers(dir.path()).unwrap().len(), 1);
+
+        // Corrupt ledger fails loudly with source chain preserved.
+        let corrupt_dir = pipelines_dir.join("task_corrupt");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_file = corrupt_dir.join("ledger.json");
+        std::fs::write(&corrupt_file, b"{corrupt").unwrap();
+        let err =
+            list_pipeline_ledgers(dir.path()).expect_err("corrupt ledger must fail enumeration");
+        assert_eq!(err.code(), "pipeline_ledger_corrupt");
+        assert!(err.source().is_some());
+
+        std::fs::remove_file(&corrupt_file).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside_ledger.json");
+            std::fs::write(&target, b"{}").unwrap();
+            std::os::unix::fs::symlink(&target, &corrupt_file).unwrap();
+            let link_err = list_pipeline_ledgers(dir.path())
+                .expect_err("symlink ledger must fail enumeration");
+            assert_eq!(link_err.code(), "pipeline_ledger_read_failed");
+            assert!(link_err.source().is_some());
+        }
+    }
 }

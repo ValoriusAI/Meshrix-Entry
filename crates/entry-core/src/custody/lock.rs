@@ -139,6 +139,8 @@ fn unlock_file(file: &File, _locked: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
+        // SAFETY: `file.as_raw_fd()` is a live open descriptor owned by `file`.
+        #[allow(unsafe_code)]
         unsafe {
             let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
         }
@@ -146,6 +148,8 @@ fn unlock_file(file: &File, _locked: bool) {
     #[cfg(windows)]
     if _locked {
         use std::os::windows::io::AsRawHandle;
+        // SAFETY: `file.as_raw_handle()` is a live open handle currently holding this byte-range lock.
+        #[allow(unsafe_code)]
         unsafe {
             let _ = windows::Win32::Storage::FileSystem::UnlockFile(
                 windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
@@ -199,6 +203,8 @@ impl Drop for KernelFileLock {
 #[cfg(unix)]
 fn lock_file(file: &File) -> Result<()> {
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `file.as_raw_fd()` is a live open descriptor owned by `file`.
+    #[allow(unsafe_code)]
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
         return Err(entry_error(
@@ -216,6 +222,8 @@ fn lock_file(file: &File) -> Result<()> {
 fn lock_file(file: &File) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     let mut overlapped = windows::Win32::System::IO::OVERLAPPED::default();
+    // SAFETY: `file.as_raw_handle()` is a live open handle and `overlapped` is valid for the call.
+    #[allow(unsafe_code)]
     unsafe {
         windows::Win32::Storage::FileSystem::LockFileEx(
             windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
@@ -238,6 +246,8 @@ fn lock_file(file: &File) -> Result<()> {
 #[cfg(unix)]
 fn try_lock_file(file: &File) -> Result<bool> {
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `file.as_raw_fd()` is a live open descriptor owned by `file`.
+    #[allow(unsafe_code)]
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         return Ok(true);
@@ -256,6 +266,8 @@ fn try_lock_file(file: &File) -> Result<bool> {
 fn try_lock_file(file: &File) -> Result<bool> {
     use std::os::windows::io::AsRawHandle;
     let mut overlapped = windows::Win32::System::IO::OVERLAPPED::default();
+    // SAFETY: `file.as_raw_handle()` is a live open handle and `overlapped` is valid for the call.
+    #[allow(unsafe_code)]
     let result = unsafe {
         windows::Win32::Storage::FileSystem::LockFileEx(
             windows::Win32::Foundation::HANDLE(file.as_raw_handle()),

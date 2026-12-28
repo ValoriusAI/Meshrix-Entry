@@ -278,12 +278,16 @@ mod coordination_ops {
                 )
                 .await?;
                 // Also notify standalone peer if CLI is invoking externally while GUI/daemon runs.
-                let _ = meshrix_entry_core::managed::coordination::notify_coordination_changed(
-                    data_dir,
-                    CoordinationPeerKind::Standalone,
-                    updated.revision,
-                )
-                .await;
+                if let Err(err) =
+                    meshrix_entry_core::managed::coordination::notify_coordination_changed(
+                        data_dir,
+                        CoordinationPeerKind::Standalone,
+                        updated.revision,
+                    )
+                    .await
+                {
+                    tracing::debug!(code = %err.code(), "standalone peer coordination notification skipped");
+                }
                 println!("{}", serde_json::to_string_pretty(&updated)?);
                 Ok(())
             }
@@ -868,11 +872,13 @@ mod managed_ops {
                                     control.reload_config();
                                 }
                                 Some(_) = usr1.recv() => {
-                                    let _ = write_drain_state(
+                                    if let Err(err) = write_drain_state(
                                         &dd_usr1,
                                         DrainMode::RestartOnce,
                                         Some("SIGUSR1".to_string()),
-                                    );
+                                    ) {
+                                        tracing::warn!(code = %err.code(), "failed writing drain.json on SIGUSR1");
+                                    }
                                     control.reload_config();
                                 }
                                 else => break,
@@ -907,12 +913,16 @@ mod managed_ops {
                 .ok();
                 let control_for_ctrl_c = runtime.control_handle();
                 let ctrl_c_task = tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
+                    if let Err(err) = tokio::signal::ctrl_c().await {
+                        tracing::warn!(%err, "ctrl_c signal listener failed; initiating graceful stop");
+                    }
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
                     control_for_ctrl_c.reload_config();
                 });
                 let result = runtime.run_with_outcome().await;
-                let _ = handoff_done_tx.send(true);
+                if handoff_done_tx.send(true).is_err() {
+                    tracing::trace!("handoff completion waiter already dropped");
+                }
                 ctrl_c_task.abort();
                 #[cfg(unix)]
                 reload.abort();
@@ -971,6 +981,7 @@ mod managed_ops {
                 carrier_active: !*self.drained_rx.borrow(),
                 forwarding_to_licoup: forwarding,
                 in_flight_stage: None,
+                reload_on_sighup: Some(cfg!(unix)),
                 coordination_revision: coord.revision,
                 last_checkpoint_seq:
                     meshrix_entry_core::managed::coordination::latest_checkpoint_seq(&self.data_dir),
@@ -1027,7 +1038,9 @@ mod managed_cli_tests {
     fn managed_init_refuses_held_runtime_lock() {
         let dir =
             std::env::temp_dir().join(format!("meshrix-cli-lock-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
         std::fs::create_dir_all(&dir).unwrap();
         let lock_dir = managed_dir(&dir);
         let _owner = KernelFileLock::try_acquire(&lock_dir, "runtime.owner.lock")
@@ -1051,7 +1064,9 @@ mod managed_cli_tests {
             .unwrap_err()
             .to_string()
             .contains("managed_runtime_busy"));
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
     }
 
     #[test]
@@ -1073,7 +1088,9 @@ mod managed_cli_tests {
 
         let dir =
             std::env::temp_dir().join(format!("meshrix-cli-mailbox-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
         std::fs::create_dir_all(&dir).unwrap();
 
         let store = MailboxStore::open(&dir).unwrap();
@@ -1155,7 +1172,9 @@ mod managed_cli_tests {
         .unwrap();
         assert_eq!(acked["item"]["state"], "acked");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
     }
 
     #[test]
@@ -1205,7 +1224,9 @@ mod managed_cli_tests {
 
         let dir =
             std::env::temp_dir().join(format!("meshrix-cli-coord-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
         std::fs::create_dir_all(&dir).unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1224,7 +1245,9 @@ mod managed_cli_tests {
         assert_eq!(coord.revision, 1);
         assert!(coord.auto_takeover_by_licoup);
         assert!(coord.auto_forward_to_licoup);
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
     }
 
     #[cfg(unix)]
@@ -1258,7 +1281,9 @@ mod managed_cli_tests {
         // Bare argv[0] resolves through PATH without consulting /proc/self/exe.
         let dir =
             std::env::temp_dir().join(format!("meshrix-cli-reexec-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
         std::fs::create_dir_all(&dir).unwrap();
         let fake_bin = dir.join("meshrix-entry-fixture");
         std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
@@ -1275,6 +1300,8 @@ mod managed_cli_tests {
             super::managed_ops::resolve_reexec_executable(Some(OsStr::new("")), None, None),
             None
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // Best-effort test directory cleanup.
+        }
     }
 }
