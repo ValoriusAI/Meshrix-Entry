@@ -26,6 +26,10 @@ use crate::keys::sha256_hex;
 pub const ENDPOINT_POLICY_PROTOCOL: &str = "meshrix.endpoint-policy/2";
 pub const ENDPOINT_POLICY_SIGNING_DOMAIN: &str = "meshrix.policy.v2\0";
 pub const ENDPOINT_DISPATCH_SIGNING_DOMAIN: &str = "meshrix.dispatch.v2\0";
+pub const WORKFLOW_STEP_READY_SIGNING_DOMAIN: &str = "meshrix.workflow.step.ready.v2\0";
+pub const WORKFLOW_VERDICT_SIGNING_DOMAIN: &str = "meshrix.workflow.verdict.v2\0";
+pub const WORKFLOW_PATCH_SIGNING_DOMAIN: &str = "meshrix.workflow.patch.v2\0";
+pub const ENDPOINT_DISPATCH_MAX_LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 
 pub const ENDPOINT_POLICY_MAX_BYTES: usize = 64 * 1024;
 pub const ENDPOINT_DISPATCH_MAX_BYTES: usize = 64 * 1024;
@@ -946,13 +950,17 @@ pub fn check_dispatch_against_policy(
         ));
     }
     if let Some(scope) = &policy.repository_scope {
-        if let Some(repo) = &dispatch.repository {
-            if !scope.allowed_repositories.iter().any(|r| r == repo) {
-                return Err(entry_error(
-                    "endpoint_repository_disallowed",
-                    format!("Repository {repo} is outside policy repositoryScope."),
-                ));
-            }
+        let Some(repo) = &dispatch.repository else {
+            return Err(entry_error(
+                "endpoint_repository_disallowed",
+                "Policy defines repositoryScope, so dispatch must bind an explicit repository.",
+            ));
+        };
+        if !scope.allowed_repositories.iter().any(|r| r == repo) {
+            return Err(entry_error(
+                "endpoint_repository_disallowed",
+                format!("Repository {repo} is outside policy repositoryScope."),
+            ));
         }
         if let Some(cand_ref) = &dispatch.target_candidate_ref {
             if !scope

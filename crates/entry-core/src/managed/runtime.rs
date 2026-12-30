@@ -30,9 +30,7 @@ use crate::b64::b64u_encode;
 use crate::error::{entry_error, EntryError, Result};
 use crate::sandbox::{SandboxMode, SandboxPlan};
 
-use super::config::{
-    ApprovalMode, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig, ManagedSecuritySettings,
-};
+use super::config::{ApprovalMode, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig};
 use super::defense::{self, CommandDefensePolicy};
 use super::journal::{self, ManagedJournalRecord};
 use super::publication::{self, PreparedRecovery, RecoveryRequest};
@@ -255,12 +253,32 @@ pub(super) fn workspace_dir(
         })
 }
 
-fn shielded_read_paths(security: &ManagedSecuritySettings) -> Vec<PathBuf> {
-    security
+fn shielded_read_paths_for_task(
+    config: &ManagedConfig,
+    active_workspace: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = config
+        .security
         .shielded_read_paths
         .iter()
         .map(PathBuf::from)
-        .collect()
+        .collect();
+    if let Some(ref va_home) = config.virtual_agent_home {
+        paths.push(PathBuf::from(va_home));
+    }
+    let active_canon =
+        active_workspace.map(|ws| std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf()));
+    for ws in &config.workspaces {
+        let ws_path = PathBuf::from(&ws.path);
+        let ws_canon = std::fs::canonicalize(&ws_path).unwrap_or_else(|_| ws_path.clone());
+        let overlaps_active = active_canon
+            .as_ref()
+            .is_some_and(|active| ws_canon == *active || active.starts_with(&ws_canon));
+        if !overlaps_active {
+            paths.push(ws_path);
+        }
+    }
+    paths
 }
 
 enum CapabilityTarget {
@@ -1482,7 +1500,8 @@ impl Lane {
         let policy_state = self
             .blocking(move || signature::load_signature_policy_state(&policy_dir))
             .await?;
-        match signature::verify_assignment_signature(
+        match signature::verify_assignment_signature_with_data_dir(
+            Some(&self.data_dir),
             assignment,
             &policy_state,
             &self.config.security,
@@ -1856,14 +1875,16 @@ impl Lane {
                     let mgd = std::fs::canonicalize(&managed).unwrap_or(managed);
                     !cand.starts_with(&mgd)
                 });
+        let shielded = shielded_read_paths_for_task(&self.config, writable_root.as_deref());
         let sandbox_plan = SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             mode: cap_policy.sandbox_mode,
             data_dir: self.data_dir.clone(),
             spool_dir: spool_dir.clone(),
             writable_root,
             allow_agent_session_dirs: false,
-            shielded_read_paths: shielded_read_paths(&self.config.security),
+            shielded_read_paths: shielded,
             build_cache_dir: None,
         };
         let (prepared_sandbox, shims) = self
@@ -2445,6 +2466,7 @@ impl Lane {
         };
         let sandbox_plan = SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             mode: if evaluator {
                 SandboxMode::ReadOnly
             } else {
@@ -2454,7 +2476,7 @@ impl Lane {
             spool_dir: agent_spool.clone(),
             writable_root: workspace.clone(),
             allow_agent_session_dirs: true,
-            shielded_read_paths: shielded_read_paths(&self.config.security),
+            shielded_read_paths: shielded_read_paths_for_task(&self.config, workspace.as_deref()),
             build_cache_dir: build_slot_lease
                 .as_ref()
                 .map(|lease| lease.slot_dir().to_path_buf()),

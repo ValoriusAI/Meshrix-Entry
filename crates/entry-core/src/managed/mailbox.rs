@@ -30,7 +30,9 @@ use super::policy_v2::{
     check_dispatch_against_policy, compute_endpoint_policy_digest, valid_candidate_branch_ref,
     valid_git_object_sha, valid_policy_id, validate_policy_core_v2, validate_workflow_step_ready,
     validate_workflow_step_submission, verify_signed_dispatch_v2, verify_signed_policy_v2,
-    WorkflowStepSubmission,
+    WorkflowStepSubmission, WORKFLOW_MAILBOX_OUTER_JSON_MAX_BYTES, WORKFLOW_PATCH_SIGNING_DOMAIN,
+    WORKFLOW_STEP_READY_MAX_BYTES, WORKFLOW_STEP_READY_SIGNING_DOMAIN,
+    WORKFLOW_STEP_VERDICT_MAX_BYTES, WORKFLOW_VERDICT_SIGNING_DOMAIN,
 };
 use super::signature::{resolve_pinned_key_from_slice, TrustedSigningKey};
 
@@ -416,17 +418,57 @@ impl MailboxStore {
         wire: &MailboxWireItem,
         config: &ManagedConfig,
     ) -> Result<MailboxRecord> {
-        self.ingest_raw(
+        let mut effective_keys = config.security.trusted_keys.clone();
+        if config.security.accept_advisory_org_policy {
+            if let Ok(Some(Value::Object(org_pol))) =
+                super::signature::load_signature_policy(&self.data_dir)
+            {
+                if let Some(Value::Array(items)) =
+                    org_pol.get("trustedKeys").or_else(|| org_pol.get("keys"))
+                {
+                    for item in items {
+                        let alg = item
+                            .get("alg")
+                            .and_then(Value::as_str)
+                            .unwrap_or(crate::envelope::SIGNATURE_ALG_ML_DSA_87);
+                        if alg != crate::envelope::SIGNATURE_ALG_ML_DSA_87 {
+                            continue;
+                        }
+                        if let (Some(kid), Some(pk)) = (
+                            item.get("keyId").and_then(Value::as_str),
+                            item.get("publicKey").and_then(Value::as_str),
+                        ) {
+                            if !effective_keys.iter().any(|k| k.key_id == kid)
+                                && super::signature::parse_verifying_key(pk).is_ok()
+                            {
+                                effective_keys.push(TrustedSigningKey {
+                                    key_id: kid.to_string(),
+                                    alg: alg.to_string(),
+                                    public_key: pk.to_string(),
+                                    label: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let require_workflow_signatures = !config.security.allow_unsigned_without_policy
+            || config.security.require_signature
+            || !effective_keys.is_empty();
+        self.ingest_raw_checked(
             wire.item_id.as_deref(),
             &wire.payload,
-            &config.security.trusted_keys,
+            &effective_keys,
             Some(&config.approval_gate),
             Some(now_epoch_ms()),
+            require_workflow_signatures,
         )
     }
 
     /// Validate, cryptographically verify (for signed policy/dispatch/approval
-    /// items), and durably persist an inbound Mailbox payload.
+    /// items, and for workflow items whenever `trusted_policy_keys` are supplied
+    /// or `signatures` are present), and durably persist an inbound Mailbox payload.
     pub fn ingest_raw(
         &self,
         explicit_item_id: Option<&str>,
@@ -434,6 +476,25 @@ impl MailboxStore {
         trusted_policy_keys: &[TrustedSigningKey],
         approval_settings: Option<&ApprovalGateSettings>,
         verify_at_ms: Option<i64>,
+    ) -> Result<MailboxRecord> {
+        self.ingest_raw_checked(
+            explicit_item_id,
+            payload,
+            trusted_policy_keys,
+            approval_settings,
+            verify_at_ms,
+            !trusted_policy_keys.is_empty(),
+        )
+    }
+
+    pub fn ingest_raw_checked(
+        &self,
+        explicit_item_id: Option<&str>,
+        payload: &Value,
+        trusted_policy_keys: &[TrustedSigningKey],
+        approval_settings: Option<&ApprovalGateSettings>,
+        verify_at_ms: Option<i64>,
+        require_workflow_signatures: bool,
     ) -> Result<MailboxRecord> {
         let obj = payload.as_object().ok_or_else(|| {
             entry_error(
@@ -444,6 +505,34 @@ impl MailboxStore {
 
         let outer_jcs = jcs_canonicalize(payload)?;
         let content_digest = format!("sha256:{}", sha256_hex(outer_jcs.as_bytes()));
+
+        let verify_workflow_envelope = |domain: &str,
+                                        max_bytes: usize|
+         -> Result<(Value, Vec<String>)> {
+            if obj.contains_key("signatures") {
+                let mut opts = VerifyEnvelopeOptions::new(domain, |alg, kid| {
+                    resolve_pinned_key_from_slice(trusted_policy_keys, alg, kid)
+                });
+                opts.max_serialized_bytes = max_bytes;
+                let verified = verify_envelope(payload, &opts)?;
+                let mut stripped = verified.core;
+                stripped.remove("v");
+                stripped.remove("cryptoSuite");
+                let key_ids = verified
+                    .verified_signatures
+                    .iter()
+                    .map(|m| m.key_id.clone())
+                    .collect();
+                Ok((Value::Object(stripped), key_ids))
+            } else if require_workflow_signatures {
+                Err(entry_error(
+                    "mailbox_signature_required",
+                    "Signature-enforced endpoints require a verified ML-DSA-87 envelope on inbound workflow mailbox items.",
+                ))
+            } else {
+                Ok((payload.clone(), Vec::new()))
+            }
+        };
 
         let (derived_id, kind, metadata, decoded_patch_text) = if obj.contains_key("stages")
             && obj.contains_key("policyId")
@@ -510,7 +599,11 @@ impl MailboxStore {
             };
             (id, MailboxItemKind::Dispatch, meta, None)
         } else if obj.get("kind").and_then(Value::as_str) == Some("workflow.step.ready") {
-            let ev = validate_workflow_step_ready(payload)?;
+            let (core_payload, verified_key_ids) = verify_workflow_envelope(
+                WORKFLOW_STEP_READY_SIGNING_DOMAIN,
+                ENVELOPE_MAX_SERIALIZED_BYTES.max(WORKFLOW_STEP_READY_MAX_BYTES),
+            )?;
+            let ev = validate_workflow_step_ready(&core_payload)?;
             let id = format!("ready.{}.{}", ev.workflow_id, ev.step_id);
             let meta = MailboxItemMetadata {
                 workflow_id: Some(ev.workflow_id),
@@ -520,6 +613,7 @@ impl MailboxStore {
                 base_sha: Some(ev.base_sha),
                 head_sha: Some(ev.head_sha),
                 tree_sha: Some(ev.tree_sha),
+                verified_key_ids,
                 ..Default::default()
             };
             (id, MailboxItemKind::StepReady, meta, None)
@@ -527,7 +621,19 @@ impl MailboxStore {
             obj.get("kind").and_then(Value::as_str),
             Some("verdict" | "patch")
         ) {
-            let (submission, validated_patch) = validate_workflow_step_submission(payload)?;
+            let is_patch = obj.get("kind").and_then(Value::as_str) == Some("patch");
+            let (core_payload, verified_key_ids) = if is_patch {
+                verify_workflow_envelope(
+                    WORKFLOW_PATCH_SIGNING_DOMAIN,
+                    WORKFLOW_MAILBOX_OUTER_JSON_MAX_BYTES,
+                )?
+            } else {
+                verify_workflow_envelope(
+                    WORKFLOW_VERDICT_SIGNING_DOMAIN,
+                    ENVELOPE_MAX_SERIALIZED_BYTES.max(WORKFLOW_STEP_VERDICT_MAX_BYTES),
+                )?
+            };
+            let (submission, validated_patch) = validate_workflow_step_submission(&core_payload)?;
             match submission {
                 WorkflowStepSubmission::Verdict(v) => {
                     let verdict_label = match v.verdict {
@@ -544,6 +650,7 @@ impl MailboxStore {
                         head_sha: Some(v.head_sha),
                         verdict: Some(verdict_label.to_string()),
                         summary: Some(v.summary),
+                        verified_key_ids,
                         ..Default::default()
                     };
                     (id, MailboxItemKind::Verdict, meta, None)
@@ -564,6 +671,7 @@ impl MailboxStore {
                         summary: p.summary,
                         touched_paths: vp.touched_paths,
                         uncompressed_patch_bytes: Some(vp.uncompressed_bytes),
+                        verified_key_ids,
                         ..Default::default()
                     };
                     (

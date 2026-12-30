@@ -100,10 +100,101 @@ pub const SHIELDED_HOME_SUBPATHS: &[&str] = &[
     ".azure",
     ".config/gh",
     ".config/gcloud",
+    ".agent-memory",
+    ".virtual-agent",
+    ".gemini",
+    "Obsidian",
+    "Obsidian-Memory",
+    "Library/Mobile Documents/iCloud~md~obsidian",
 ];
+
+/// Broad `$HOME`-relative workspace and document containers shielded from
+/// ambient read and write by default; only the active task's explicitly bound
+/// workspace / read-only LayerFS backing root (and literal `current_exe()`) is
+/// re-opened inside them.
+pub const SHIELDED_HOME_WORKSPACE_CONTAINERS: &[&str] =
+    &["DevSpace", ".valorius", "Documents", "Desktop", "Downloads"];
 
 /// Sensitive `$HOME`-relative credential files shielded from read and write.
 pub const SHIELDED_HOME_LITERALS: &[&str] = &[".netrc", ".npmrc", ".pypirc"];
+
+/// Supported host CLI Agent families for per-family credential and session isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentHomeFamily {
+    Codex,
+    Claude,
+    Opencode,
+    Devin,
+    Dsh,
+    Factory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentSessionPolicy {
+    /// Non-Agent command tasks: deny both read and write on all host Agent
+    /// configs, credentials, skills, hooks, and session transcripts.
+    Disabled,
+    /// Unspecialized Agent profile (before `wrap_a4aa_spec` binds a concrete
+    /// runtime): allow session writes while write-locking configs/credentials
+    /// and read+write-shielding global `~/.agents/skills`.
+    AllFamilies,
+    /// Specialized A4AA Agent runtime: isolate read/write access strictly to
+    /// the single active Agent family and deny read+write on every other
+    /// family's credentials, configs, and session stores.
+    SingleFamily(Option<AgentHomeFamily>),
+}
+
+fn family_for_home_agent_relpath(rel: &str) -> Option<AgentHomeFamily> {
+    if rel.starts_with(".codex/") || rel == ".codex" {
+        Some(AgentHomeFamily::Codex)
+    } else if rel.starts_with(".claude/") || rel == ".claude" {
+        Some(AgentHomeFamily::Claude)
+    } else if rel.contains("opencode") {
+        Some(AgentHomeFamily::Opencode)
+    } else if rel.contains("devin") {
+        Some(AgentHomeFamily::Devin)
+    } else if rel.starts_with(".dsh/") || rel == ".dsh" {
+        Some(AgentHomeFamily::Dsh)
+    } else if rel.starts_with(".factory/") || rel == ".factory" {
+        Some(AgentHomeFamily::Factory)
+    } else {
+        None
+    }
+}
+
+fn detect_agent_home_family(agent_id: &str, program: &str) -> Option<AgentHomeFamily> {
+    let prog_name = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let id_lower = agent_id.trim().to_ascii_lowercase();
+    for candidate in [prog_name.as_str(), id_lower.as_str()] {
+        if candidate == "codex" || candidate.starts_with("codex-") {
+            return Some(AgentHomeFamily::Codex);
+        }
+        if candidate == "claude" || candidate.starts_with("claude-") {
+            return Some(AgentHomeFamily::Claude);
+        }
+        if candidate == "opencode" || candidate.starts_with("opencode-") {
+            return Some(AgentHomeFamily::Opencode);
+        }
+        if candidate == "devin" || candidate.starts_with("devin-") {
+            return Some(AgentHomeFamily::Devin);
+        }
+        if candidate == "dsh" || candidate.starts_with("dsh-") {
+            return Some(AgentHomeFamily::Dsh);
+        }
+        if candidate == "droid"
+            || candidate == "factory"
+            || candidate.starts_with("factory-")
+            || candidate.starts_with("droid-")
+        {
+            return Some(AgentHomeFamily::Factory);
+        }
+    }
+    None
+}
 
 /// Agent configuration/hook/skill paths under `$HOME` that must never be
 /// modified by a child process even when Agent session logs are permitted.
@@ -181,6 +272,7 @@ pub fn probe_sandbox_posture() -> SandboxPostureReport {
     protected.sort();
     let mut shielded: Vec<String> = SHIELDED_HOME_SUBPATHS
         .iter()
+        .chain(SHIELDED_HOME_WORKSPACE_CONTAINERS.iter())
         .chain(SHIELDED_HOME_LITERALS.iter())
         .map(|s| format!("~/{s}"))
         .collect();
@@ -261,6 +353,10 @@ pub struct SandboxPlan {
     pub data_dir: PathBuf,
     pub spool_dir: PathBuf,
     pub overlay_work_dir: Option<PathBuf>,
+    /// Read-only backing directories (such as a LayerFS base workspace and any
+    /// linked-worktree Git alternate object directories) kept readable after
+    /// `provision()` clears `writable_root`.
+    pub bound_read_roots: Vec<PathBuf>,
     /// Bound workspace or configured command working directory, if any.
     pub writable_root: Option<PathBuf>,
     pub mode: SandboxMode,
@@ -273,6 +369,31 @@ pub struct SandboxPlan {
     /// `<managed_dir>/cache/build-slots/slot-<N>` granted read-write access
     /// and exported via `CARGO_TARGET_DIR=<slot>/cargo-target`.
     pub build_cache_dir: Option<PathBuf>,
+}
+
+fn collect_git_alternate_dirs(work_dir: &Path) -> Vec<PathBuf> {
+    let alternates_file = work_dir.join(".git/objects/info/alternates");
+    let Ok(raw) = std::fs::read_to_string(&alternates_file) else {
+        return Vec::new();
+    };
+    let objects_dir = work_dir.join(".git/objects");
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let candidate = Path::new(trimmed);
+        let resolved = if candidate.is_absolute() {
+            canonical_or_lexical(candidate)
+        } else {
+            canonical_or_lexical(&objects_dir.join(candidate))
+        };
+        if resolved.is_dir() && !out.iter().any(|existing| existing == &resolved) {
+            out.push(resolved);
+        }
+    }
+    out
 }
 
 impl SandboxPlan {
@@ -300,7 +421,20 @@ impl SandboxPlan {
             // Existing sessions must keep their original cwd, including pre-LayerFS sessions.
             if work.try_exists()? {
                 crate::private_fs::ensure_owned_dir(&self.data_dir, &work)?;
+                if let Some(ref root) = self.writable_root {
+                    if let Ok(canon) = root.canonicalize() {
+                        if !self.bound_read_roots.iter().any(|p| p == &canon) {
+                            self.bound_read_roots.push(canon);
+                        }
+                    }
+                }
+                for alt in collect_git_alternate_dirs(&work) {
+                    if !self.bound_read_roots.iter().any(|p| p == &alt) {
+                        self.bound_read_roots.push(alt);
+                    }
+                }
                 self.overlay_work_dir = Some(work);
+                self.writable_root = None;
             } else if !self.spool_dir.join("work").is_dir() {
                 return Err(entry_error(
                     "managed_workspace_unavailable",
@@ -397,6 +531,14 @@ impl SandboxPlan {
                 "Overlay Git metadata unavailable",
             ));
         }
+        if self.writable_root.is_some() && !self.bound_read_roots.iter().any(|p| p == &source) {
+            self.bound_read_roots.push(source);
+        }
+        for alt in collect_git_alternate_dirs(&work) {
+            if !self.bound_read_roots.iter().any(|p| p == &alt) {
+                self.bound_read_roots.push(alt);
+            }
+        }
         self.overlay_work_dir = Some(work);
         self.writable_root = None;
         Ok(())
@@ -446,6 +588,7 @@ pub struct PreparedSandbox {
     tmp_dir: PathBuf,
     home_dir: PathBuf,
     build_cache_dir: Option<PathBuf>,
+    bound_read_roots: Vec<PathBuf>,
     writable_root: Option<PathBuf>,
     allow_agent_session_dirs: bool,
     shielded_read_paths: Vec<PathBuf>,
@@ -586,8 +729,14 @@ impl PreparedSandbox {
     #[cfg(feature = "local-agent-runtime")]
     pub fn wrap_a4aa_spec(&self, spec: &mut a4aa::AgentSpec) {
         let orig_program = spec.command.program.clone();
+        let active_family = detect_agent_home_family(&spec.id, &orig_program);
+        let agent_policy = if self.allow_agent_session_dirs {
+            AgentSessionPolicy::SingleFamily(active_family)
+        } else {
+            AgentSessionPolicy::Disabled
+        };
         let (wrapped_program, wrapped_args) =
-            self.wrap_program_and_args(&orig_program, &spec.command.args);
+            self.wrap_program_and_args_with_policy(&orig_program, &spec.command.args, agent_policy);
         let wrapper_prefix_len = wrapped_args.len().saturating_sub(spec.command.args.len());
         let wrapper_prefix: Vec<String> = wrapped_args[..wrapper_prefix_len].to_vec();
 
@@ -669,12 +818,43 @@ impl PreparedSandbox {
         executable: &str,
         argv: &[String],
     ) -> (String, Vec<String>) {
+        let policy = if self.allow_agent_session_dirs {
+            AgentSessionPolicy::AllFamilies
+        } else {
+            AgentSessionPolicy::Disabled
+        };
+        self.wrap_program_and_args_with_policy(executable, argv, policy)
+    }
+
+    fn wrap_program_and_args_with_policy(
+        &self,
+        executable: &str,
+        argv: &[String],
+        agent_policy: AgentSessionPolicy,
+    ) -> (String, Vec<String>) {
         match &self.backend {
             ResolvedSandboxBackend::MacosSeatbelt { tool_path, profile } => {
                 let tool = tool_path.to_string_lossy().into_owned();
+                let effective_profile =
+                    if matches!(agent_policy, AgentSessionPolicy::SingleFamily(_)) {
+                        let extra_rw = self.extra_rw_dirs();
+                        build_seatbelt_profile_internal(
+                            self.mode,
+                            &self.managed_root,
+                            &self.work_dir,
+                            &self.tmp_dir,
+                            self.writable_root.as_deref(),
+                            &self.bound_read_roots,
+                            agent_policy,
+                            &self.shielded_read_paths,
+                            &extra_rw,
+                        )
+                    } else {
+                        profile.clone()
+                    };
                 let mut out = Vec::with_capacity(4 + argv.len());
                 out.push("-p".to_string());
-                out.push(profile.clone());
+                out.push(effective_profile);
                 out.push("--".to_string());
                 out.push(executable.to_string());
                 out.extend(argv.iter().cloned());
@@ -683,13 +863,14 @@ impl PreparedSandbox {
             ResolvedSandboxBackend::LinuxBubblewrap { tool_path } => {
                 let tool = tool_path.to_string_lossy().into_owned();
                 let extra_rw = self.extra_rw_dirs();
-                let mut out = build_bwrap_args_with_options(
+                let mut out = build_bwrap_args_internal(
                     self.mode,
                     &self.managed_root,
                     &self.work_dir,
                     &self.tmp_dir,
                     self.writable_root.as_deref(),
-                    self.allow_agent_session_dirs,
+                    &self.bound_read_roots,
+                    agent_policy,
                     &self.shielded_read_paths,
                     &extra_rw,
                 );
@@ -818,6 +999,35 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
         None => None,
     };
 
+    let mut bound_read_roots = Vec::new();
+    for raw in &plan.bound_read_roots {
+        if !raw.is_absolute() || !raw.is_dir() {
+            return Err(entry_error(
+                "managed_workspace_unavailable",
+                "The sandbox read-only backing directory does not exist or is not absolute.",
+            ));
+        }
+        let canonical = std::fs::canonicalize(raw).map_err(|e| {
+            entry_error(
+                "managed_workspace_unavailable",
+                "The sandbox read-only backing directory could not be canonicalized.",
+            )
+            .caused_by(e)
+        })?;
+        if canonical.starts_with(&managed_root) {
+            return Err(entry_error(
+                "managed_workspace_unsafe",
+                "The read-only backing directory cannot reside inside the managed state directory.",
+            ));
+        }
+        if !bound_read_roots
+            .iter()
+            .any(|existing| existing == &canonical)
+        {
+            bound_read_roots.push(canonical);
+        }
+    }
+
     let mut shielded_read_paths = Vec::new();
     for raw in &plan.shielded_read_paths {
         if !raw.is_absolute() {
@@ -834,15 +1044,22 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
         extra_rw_dirs.push(cache_dir.clone());
     }
 
+    let initial_agent_policy = if plan.allow_agent_session_dirs {
+        AgentSessionPolicy::AllFamilies
+    } else {
+        AgentSessionPolicy::Disabled
+    };
+
     let resolved_backend = match (backend, tool_path) {
         (SandboxBackend::MacosSeatbelt, Some(tool_path)) => {
-            let profile = build_seatbelt_profile_with_options(
+            let profile = build_seatbelt_profile_internal(
                 plan.mode,
                 &managed_root,
                 &work_dir,
                 &tmp_dir,
                 writable_root.as_deref(),
-                plan.allow_agent_session_dirs,
+                &bound_read_roots,
+                initial_agent_policy,
                 &shielded_read_paths,
                 &extra_rw_dirs,
             );
@@ -868,6 +1085,7 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
         tmp_dir,
         home_dir,
         build_cache_dir,
+        bound_read_roots,
         writable_root,
         allow_agent_session_dirs: plan.allow_agent_session_dirs,
         shielded_read_paths: shielded_read_paths.clone(),
@@ -988,7 +1206,47 @@ pub fn build_seatbelt_profile_with_options(
     shielded_read_paths: &[PathBuf],
     extra_rw_dirs: &[PathBuf],
 ) -> String {
-    let mut lines = Vec::with_capacity(48);
+    let policy = if allow_agent_session_dirs {
+        AgentSessionPolicy::AllFamilies
+    } else {
+        AgentSessionPolicy::Disabled
+    };
+    build_seatbelt_profile_internal(
+        mode,
+        managed_root,
+        work_dir,
+        tmp_dir,
+        writable_root,
+        &[],
+        policy,
+        shielded_read_paths,
+        extra_rw_dirs,
+    )
+}
+
+fn family_allowed_by_policy(rel: &str, policy: AgentSessionPolicy) -> bool {
+    match policy {
+        AgentSessionPolicy::Disabled | AgentSessionPolicy::SingleFamily(None) => false,
+        AgentSessionPolicy::AllFamilies => family_for_home_agent_relpath(rel).is_some(),
+        AgentSessionPolicy::SingleFamily(Some(active)) => {
+            family_for_home_agent_relpath(rel) == Some(active)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_seatbelt_profile_internal(
+    mode: SandboxMode,
+    managed_root: &Path,
+    work_dir: &Path,
+    tmp_dir: &Path,
+    writable_root: Option<&Path>,
+    bound_read_roots: &[PathBuf],
+    agent_policy: AgentSessionPolicy,
+    shielded_read_paths: &[PathBuf],
+    extra_rw_dirs: &[PathBuf],
+) -> String {
+    let mut lines = Vec::with_capacity(96);
     lines.push("(version 1)".to_string());
     lines.push("(allow default)".to_string());
     lines.push("(deny file-write*)".to_string());
@@ -997,17 +1255,12 @@ pub fn build_seatbelt_profile_with_options(
             .to_string(),
     );
 
-    if mode == SandboxMode::WorkspaceWrite {
-        if let Some(root) = writable_root {
-            lines.push(format!(
-                "(allow file-write* (subpath \"{}\"))",
-                sbpl_escape(root)
-            ));
-        }
-    }
-
-    if let Some(home) = home_dir() {
-        for rel in SHIELDED_HOME_SUBPATHS {
+    let resolved_home = home_dir();
+    if let Some(ref home) = resolved_home {
+        for rel in SHIELDED_HOME_SUBPATHS
+            .iter()
+            .chain(SHIELDED_HOME_WORKSPACE_CONTAINERS.iter())
+        {
             let target = canonical_or_lexical(&home.join(rel));
             lines.push(format!(
                 "(deny file-read* file-write* (subpath \"{}\"))",
@@ -1021,33 +1274,57 @@ pub fn build_seatbelt_profile_with_options(
                 sbpl_escape(&target)
             ));
         }
-        if allow_agent_session_dirs {
-            for rel in AGENT_SESSION_HOME_SUBPATHS {
-                let target = canonical_or_lexical(&home.join(rel));
-                lines.push(format!(
-                    "(allow file-write* (subpath \"{}\"))",
-                    sbpl_escape(&target)
-                ));
-            }
+        if !matches!(
+            agent_policy,
+            AgentSessionPolicy::Disabled | AgentSessionPolicy::SingleFamily(None)
+        ) {
             let mac_caches = canonical_or_lexical(&home.join("Library/Caches"));
             lines.push(format!(
                 "(allow file-write* (subpath \"{}\"))",
                 sbpl_escape(&mac_caches)
             ));
         }
+        for rel in AGENT_SESSION_HOME_SUBPATHS {
+            let target = canonical_or_lexical(&home.join(rel));
+            if family_allowed_by_policy(rel, agent_policy) {
+                lines.push(format!(
+                    "(allow file-write* (subpath \"{}\"))",
+                    sbpl_escape(&target)
+                ));
+            } else {
+                lines.push(format!(
+                    "(deny file-read* file-write* (subpath \"{}\"))",
+                    sbpl_escape(&target)
+                ));
+            }
+        }
         for rel in PROTECTED_HOME_AGENT_SUBPATHS {
             let target = canonical_or_lexical(&home.join(rel));
-            lines.push(format!(
-                "(deny file-write* (subpath \"{}\"))",
-                sbpl_escape(&target)
-            ));
+            if family_allowed_by_policy(rel, agent_policy) {
+                lines.push(format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    sbpl_escape(&target)
+                ));
+            } else {
+                lines.push(format!(
+                    "(deny file-read* file-write* (subpath \"{}\"))",
+                    sbpl_escape(&target)
+                ));
+            }
         }
         for rel in PROTECTED_HOME_AGENT_LITERALS {
             let target = canonical_or_lexical(&home.join(rel));
-            lines.push(format!(
-                "(deny file-write* (literal \"{}\"))",
-                sbpl_escape(&target)
-            ));
+            if family_allowed_by_policy(rel, agent_policy) {
+                lines.push(format!(
+                    "(deny file-write* (literal \"{}\"))",
+                    sbpl_escape(&target)
+                ));
+            } else {
+                lines.push(format!(
+                    "(deny file-read* file-write* (literal \"{}\"))",
+                    sbpl_escape(&target)
+                ));
+            }
         }
     }
 
@@ -1058,27 +1335,38 @@ pub fn build_seatbelt_profile_with_options(
         sbpl_escape(managed_root)
     ));
 
+    let current_exe_canon = std::env::current_exe()
+        .ok()
+        .map(|p| canonical_or_lexical(&p))
+        .filter(|p| p.is_file());
+
     // Allow `lstat`/`realpath` metadata traversal (`file-read-metadata` only —
     // never `file-read-data`, directory listing, or child file access) on the
-    // exact literal ancestor directories from `managed_root` down to this
-    // task's scratch dirs so `git clone`, `git init`, `cargo`, and `realpath`
-    // can resolve `cwd` inside `<spool>/work` while `managed/` remains
-    // completely unreadable and unlistable.
+    // exact literal ancestor directories from `managed_root` and shielded
+    // `$HOME` containers down to this task's scratch dirs, bound workspace,
+    // read-only LayerFS backing roots, and `current_exe()` (`defense-shim`).
     let mut traversal_ancestors: Vec<PathBuf> = Vec::new();
-    for leaf in [work_dir, tmp_dir]
-        .into_iter()
-        .chain(extra_rw_dirs.iter().map(PathBuf::as_path))
-    {
+    let mut leaves: Vec<&Path> = vec![work_dir, tmp_dir];
+    leaves.extend(extra_rw_dirs.iter().map(PathBuf::as_path));
+    if let Some(root) = writable_root {
+        leaves.push(root);
+    }
+    leaves.extend(bound_read_roots.iter().map(PathBuf::as_path));
+    if let Some(ref exe) = current_exe_canon {
+        leaves.push(exe.as_path());
+    }
+    for leaf in leaves {
         let mut cur = leaf.parent();
         while let Some(dir) = cur {
-            if dir.starts_with(managed_root) {
+            let under_managed = dir.starts_with(managed_root);
+            let under_home = resolved_home
+                .as_ref()
+                .is_some_and(|h| dir.starts_with(h) && dir != h);
+            if under_managed || under_home {
                 if !traversal_ancestors.iter().any(|existing| existing == dir) {
                     traversal_ancestors.push(dir.to_path_buf());
                 }
             } else {
-                break;
-            }
-            if dir == managed_root {
                 break;
             }
             cur = dir.parent();
@@ -1089,6 +1377,34 @@ pub fn build_seatbelt_profile_with_options(
             "(allow file-read-metadata (literal \"{}\"))",
             sbpl_escape(&ancestor)
         ));
+    }
+
+    if let Some(ref exe) = current_exe_canon {
+        lines.push(format!(
+            "(allow file-read* process-exec (literal \"{}\"))",
+            sbpl_escape(exe)
+        ));
+    }
+
+    for ro_root in bound_read_roots {
+        lines.push(format!(
+            "(allow file-read* (subpath \"{}\"))",
+            sbpl_escape(ro_root)
+        ));
+    }
+
+    if let Some(root) = writable_root {
+        if mode == SandboxMode::WorkspaceWrite {
+            lines.push(format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                sbpl_escape(root)
+            ));
+        } else {
+            lines.push(format!(
+                "(allow file-read* (subpath \"{}\"))",
+                sbpl_escape(root)
+            ));
+        }
     }
 
     // Re-open only this task's private scratch, temp, isolated home, and
@@ -1177,10 +1493,17 @@ pub fn build_seatbelt_profile_with_options(
     }
 
     for path in shielded_read_paths {
-        lines.push(format!(
-            "(deny file-read* (subpath \"{}\"))",
-            sbpl_escape(path)
-        ));
+        if path.is_file() {
+            lines.push(format!(
+                "(deny file-read* file-write* (literal \"{}\"))",
+                sbpl_escape(path)
+            ));
+        } else {
+            lines.push(format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                sbpl_escape(path)
+            ));
+        }
     }
 
     lines.join("\n")
@@ -1239,6 +1562,36 @@ pub fn build_bwrap_args_with_options(
     shielded_read_paths: &[PathBuf],
     extra_rw_dirs: &[PathBuf],
 ) -> Vec<String> {
+    let policy = if allow_agent_session_dirs {
+        AgentSessionPolicy::AllFamilies
+    } else {
+        AgentSessionPolicy::Disabled
+    };
+    build_bwrap_args_internal(
+        mode,
+        managed_root,
+        work_dir,
+        tmp_dir,
+        writable_root,
+        &[],
+        policy,
+        shielded_read_paths,
+        extra_rw_dirs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bwrap_args_internal(
+    mode: SandboxMode,
+    managed_root: &Path,
+    work_dir: &Path,
+    tmp_dir: &Path,
+    writable_root: Option<&Path>,
+    bound_read_roots: &[PathBuf],
+    agent_policy: AgentSessionPolicy,
+    shielded_read_paths: &[PathBuf],
+    extra_rw_dirs: &[PathBuf],
+) -> Vec<String> {
     let mut args = vec![
         "--ro-bind".to_string(),
         "/".to_string(),
@@ -1250,17 +1603,15 @@ pub fn build_bwrap_args_with_options(
         "--die-with-parent".to_string(),
     ];
 
-    if mode == SandboxMode::WorkspaceWrite {
-        if let Some(root) = writable_root {
-            let s = root.to_string_lossy().into_owned();
-            args.extend(["--bind".to_string(), s.clone(), s]);
-        }
-    }
-
+    let mut masked_roots: Vec<PathBuf> = vec![managed_root.to_path_buf()];
     if let Some(home) = home_dir() {
-        for rel in SHIELDED_HOME_SUBPATHS {
+        for rel in SHIELDED_HOME_SUBPATHS
+            .iter()
+            .chain(SHIELDED_HOME_WORKSPACE_CONTAINERS.iter())
+        {
             let target = home.join(rel);
             if target.is_dir() {
+                masked_roots.push(target.clone());
                 args.extend(["--tmpfs".to_string(), target.to_string_lossy().into_owned()]);
             }
         }
@@ -1274,12 +1625,15 @@ pub fn build_bwrap_args_with_options(
                 ]);
             }
         }
-        if allow_agent_session_dirs {
-            for rel in AGENT_SESSION_HOME_SUBPATHS {
-                let target = home.join(rel);
-                if target.is_dir() {
-                    let s = target.to_string_lossy().into_owned();
+        for rel in AGENT_SESSION_HOME_SUBPATHS {
+            let target = home.join(rel);
+            if target.is_dir() {
+                let s = target.to_string_lossy().into_owned();
+                if family_allowed_by_policy(rel, agent_policy) {
                     args.extend(["--bind".to_string(), s.clone(), s]);
+                } else {
+                    masked_roots.push(target);
+                    args.extend(["--tmpfs".to_string(), s]);
                 }
             }
         }
@@ -1287,22 +1641,60 @@ pub fn build_bwrap_args_with_options(
             let target = home.join(rel);
             if target.exists() {
                 let s = target.to_string_lossy().into_owned();
-                args.extend(["--ro-bind".to_string(), s.clone(), s]);
+                if family_allowed_by_policy(rel, agent_policy) {
+                    args.extend(["--ro-bind".to_string(), s.clone(), s]);
+                } else if target.is_dir() {
+                    masked_roots.push(target);
+                    args.extend(["--tmpfs".to_string(), s]);
+                } else {
+                    args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), s]);
+                }
             }
         }
         for rel in PROTECTED_HOME_AGENT_LITERALS {
             let target = home.join(rel);
             if target.exists() {
                 let s = target.to_string_lossy().into_owned();
-                args.extend(["--ro-bind".to_string(), s.clone(), s]);
+                if family_allowed_by_policy(rel, agent_policy) {
+                    args.extend(["--ro-bind".to_string(), s.clone(), s]);
+                } else {
+                    args.extend(["--ro-bind".to_string(), "/dev/null".to_string(), s]);
+                }
             }
         }
     }
 
     // Mask Meshrix's own `managed/` state directory with an empty tmpfs, then
-    // mount only this task's scratch and temp directories inside it.
+    // mount only this task's bound workspace, read-only backing roots, and
+    // scratch/temp directories.
     let managed_s = managed_root.to_string_lossy().into_owned();
     args.extend(["--tmpfs".to_string(), managed_s]);
+
+    for ro_root in bound_read_roots {
+        let s = ro_root.to_string_lossy().into_owned();
+        args.extend(["--ro-bind".to_string(), s.clone(), s]);
+    }
+
+    if let Some(root) = writable_root {
+        let s = root.to_string_lossy().into_owned();
+        if mode == SandboxMode::WorkspaceWrite {
+            args.extend(["--bind".to_string(), s.clone(), s]);
+        } else {
+            args.extend(["--ro-bind".to_string(), s.clone(), s]);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = canonical_or_lexical(&exe);
+        let under_masked = masked_roots.iter().any(|m| exe.starts_with(m));
+        let already_exposed = writable_root.is_some_and(|r| exe.starts_with(r))
+            || bound_read_roots.iter().any(|r| exe.starts_with(r))
+            || exe.starts_with(work_dir);
+        if exe.is_file() && under_masked && !already_exposed {
+            let s = exe.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".to_string(), s.clone(), s]);
+        }
+    }
 
     let work_s = work_dir.to_string_lossy().into_owned();
     let tmp_s = tmp_dir.to_string_lossy().into_owned();
@@ -1701,6 +2093,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = prepare_sandbox(&SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             data_dir: dir.path().to_path_buf(),
             spool_dir: dir.path().join("managed/spool/t1"),
             writable_root: None,
@@ -1719,6 +2112,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plan = SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             data_dir: dir.path().to_path_buf(),
             spool_dir: dir.path().join("managed/spool/t1"),
             writable_root: None,
@@ -1857,6 +2251,7 @@ mod tests {
 
         let sandbox = prepare_sandbox(&SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             data_dir: data.path().to_path_buf(),
             spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task1"),
             writable_root: Some(ws.path().to_path_buf()),
@@ -1949,6 +2344,7 @@ mod tests {
 
         let scratch_sandbox = prepare_sandbox(&SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             data_dir: data.path().to_path_buf(),
             spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task_git"),
             writable_root: None,
@@ -1986,6 +2382,7 @@ mod tests {
         // 5. ReadOnly mode blocks writing even inside the bound workspace.
         let ro_sandbox = prepare_sandbox(&SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             data_dir: data.path().to_path_buf(),
             spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task2"),
             writable_root: Some(ws.path().to_path_buf()),
@@ -2020,7 +2417,8 @@ mod tests {
             false,
             std::slice::from_ref(&shielded),
         );
-        assert!(profile.contains("(deny file-read* (subpath \"/tmp/meshrix-shielded-sibling\"))"));
+        assert!(profile
+            .contains("(deny file-read* file-write* (subpath \"/tmp/meshrix-shielded-sibling\"))"));
 
         let args = build_bwrap_args_with_shielded(
             SandboxMode::WorkspaceWrite,
@@ -2097,6 +2495,7 @@ mod tests {
 
         let sandbox = prepare_sandbox(&SandboxPlan {
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             data_dir: data.path().to_path_buf(),
             spool_dir,
             writable_root: None,
@@ -2240,5 +2639,317 @@ mod tests {
                 Some(&a4aa::EnvValue::Literal("1".to_string()))
             );
         }
+    }
+
+    #[test]
+    fn seatbelt_and_bwrap_deny_reads_on_agent_credentials_and_specialize_per_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("managed");
+        let work = managed.join("spool/t_iso/work");
+        let tmp = managed.join("spool/t_iso/tmp");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Non-agent command tasks (`allow_agent_session_dirs == false`) deny file-read*
+        // on all host agent credentials, sessions, and workspace containers.
+        let cmd_profile = build_seatbelt_profile(
+            SandboxMode::WorkspaceWrite,
+            &canonical_or_lexical(&managed),
+            &canonical_or_lexical(&work),
+            &canonical_or_lexical(&tmp),
+            None,
+            false,
+        );
+        if let Some(home) = home_dir() {
+            for blocked_subpath in [
+                ".agent-memory",
+                ".virtual-agent",
+                ".gemini",
+                "DevSpace",
+                ".valorius",
+                "Obsidian",
+                "Obsidian-Memory",
+                ".codex/sessions",
+                ".claude/projects",
+                ".agents/skills",
+            ] {
+                let target = canonical_or_lexical(&home.join(blocked_subpath));
+                assert!(
+                    cmd_profile.contains(&format!(
+                        "(deny file-read* file-write* (subpath \"{}\"))",
+                        sbpl_escape(&target)
+                    )),
+                    "command profile must read+write shield ~/{blocked_subpath}"
+                );
+            }
+            for blocked_lit in [
+                ".codex/auth.json",
+                ".dsh/.credentials.yaml",
+                ".local/share/devin/credentials.toml",
+                ".claude/settings.json",
+            ] {
+                let target = canonical_or_lexical(&home.join(blocked_lit));
+                assert!(
+                    cmd_profile.contains(&format!(
+                        "(deny file-read* file-write* (literal \"{}\"))",
+                        sbpl_escape(&target)
+                    )),
+                    "command profile must read+write shield ~/{blocked_lit}"
+                );
+            }
+        }
+
+        // 2. Specialized A4AA runtime (`codex`) keeps Codex auth read-only and Codex
+        // sessions writable while denying file-read* on every other agent family.
+        #[cfg(all(target_os = "macos", feature = "local-agent-runtime"))]
+        if let Some(home) = home_dir() {
+            let prepared = prepare_sandbox(&SandboxPlan {
+                overlay_work_dir: None,
+                bound_read_roots: Vec::new(),
+                data_dir: dir.path().to_path_buf(),
+                spool_dir: managed.join("spool/t_codex"),
+                writable_root: None,
+                mode: SandboxMode::WorkspaceWrite,
+                allow_agent_session_dirs: true,
+                shielded_read_paths: Vec::new(),
+                build_cache_dir: None,
+            })
+            .unwrap();
+            let mut spec = a4aa::AgentSpec {
+                id: "codex".to_string(),
+                client_name: None,
+                lane: a4aa::LaneSpec::Cli(Box::default()),
+                command: a4aa::CommandSpec {
+                    program: "/usr/local/bin/codex".to_string(),
+                    args: vec!["exec".to_string()],
+                    cwd: None,
+                    env: a4aa::EnvPolicy::InheritAll {
+                        set: BTreeMap::new(),
+                    },
+                },
+                max_output_bytes: None,
+                seatbelted_permission: None,
+            };
+            prepared.wrap_a4aa_spec(&mut spec);
+            assert_eq!(spec.command.program, "/usr/bin/sandbox-exec");
+            let specialized_profile = &spec.command.args[1];
+
+            let codex_sessions = canonical_or_lexical(&home.join(".codex/sessions"));
+            let codex_auth = canonical_or_lexical(&home.join(".codex/auth.json"));
+            assert!(specialized_profile.contains(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                sbpl_escape(&codex_sessions)
+            )));
+            assert!(specialized_profile.contains(&format!(
+                "(deny file-write* (literal \"{}\"))",
+                sbpl_escape(&codex_auth)
+            )));
+            assert!(!specialized_profile.contains(&format!(
+                "(deny file-read* file-write* (literal \"{}\"))",
+                sbpl_escape(&codex_auth)
+            )));
+
+            for other_lit in [
+                ".claude/settings.json",
+                ".dsh/.credentials.yaml",
+                ".local/share/devin/credentials.toml",
+                ".factory/settings.json",
+            ] {
+                let target = canonical_or_lexical(&home.join(other_lit));
+                assert!(
+                    specialized_profile.contains(&format!(
+                        "(deny file-read* file-write* (literal \"{}\"))",
+                        sbpl_escape(&target)
+                    )),
+                    "codex sandbox must deny file-read* on sibling agent credential ~/{other_lit}"
+                );
+            }
+            for other_sub in [".claude/projects", ".dsh/sessions", ".agents/skills"] {
+                let target = canonical_or_lexical(&home.join(other_sub));
+                assert!(
+                    specialized_profile.contains(&format!(
+                        "(deny file-read* file-write* (subpath \"{}\"))",
+                        sbpl_escape(&target)
+                    )),
+                    "codex sandbox must deny file-read* on ~/{other_sub}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_blocks_sibling_workspaces_and_preserves_layerfs_read_backing() {
+        let data = tempfile::tempdir().unwrap();
+        let ws_active = tempfile::tempdir().unwrap();
+        let ws_sibling = tempfile::tempdir().unwrap();
+        crate::managed::config::ensure_managed_root(data.path()).unwrap();
+
+        // Initialize a real Git repo + linked worktree in ws_active, and a secret file in ws_sibling.
+        let origin_repo = ws_active.path().join("origin");
+        std::fs::create_dir_all(&origin_repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Sandbox Test"][..],
+            &["config", "user.email", "sandbox@meshrix.local"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin_repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(origin_repo.join("public.txt"), "allowed-active-data\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&origin_repo)
+            .args(["add", "public.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&origin_repo)
+            .args(["commit", "-qm", "seed active repo"])
+            .status()
+            .unwrap()
+            .success());
+        let linked_ws = ws_active.path().join("linked");
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&origin_repo)
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&linked_ws)
+            .arg("HEAD")
+            .status()
+            .unwrap()
+            .success());
+
+        let sibling_secret = ws_sibling.path().join("private_org_secret.txt");
+        std::fs::write(&sibling_secret, "TOP_SECRET_SIBLING_WORKSPACE").unwrap();
+
+        // 1. Direct workspace sandbox: active workspace readable, sibling workspace & ~/DevSpace unreadable.
+        let direct_sandbox = prepare_sandbox(&SandboxPlan {
+            overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
+            data_dir: data.path().to_path_buf(),
+            spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task_iso_1"),
+            writable_root: Some(linked_ws.clone()),
+            mode: SandboxMode::WorkspaceWrite,
+            allow_agent_session_dirs: false,
+            shielded_read_paths: vec![ws_sibling.path().to_path_buf()],
+            build_cache_dir: None,
+        })
+        .unwrap();
+
+        let mut read_active = direct_sandbox.build_tokio_command(
+            "/bin/cat",
+            &[linked_ws.join("public.txt").display().to_string()],
+            direct_sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        let active_out = read_active.output().await.unwrap();
+        assert!(active_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&active_out.stdout),
+            "allowed-active-data\n"
+        );
+
+        let mut read_sibling = direct_sandbox.build_tokio_command(
+            "/bin/cat",
+            &[sibling_secret.display().to_string()],
+            direct_sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        assert!(
+            !read_sibling.status().await.unwrap().success(),
+            "Seatbelt must block reading sibling configured workspace files"
+        );
+
+        let mut list_sibling = direct_sandbox.build_tokio_command(
+            "/bin/ls",
+            &[ws_sibling.path().display().to_string()],
+            direct_sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        assert!(
+            !list_sibling.status().await.unwrap().success(),
+            "Seatbelt must block listing sibling configured workspace directory"
+        );
+
+        if let Some(home) = home_dir() {
+            for container in ["DevSpace", ".valorius", ".agent-memory", ".gemini"] {
+                let candidate = home.join(container);
+                if candidate.is_dir() {
+                    let mut list_container = direct_sandbox.build_tokio_command(
+                        "/bin/ls",
+                        &[candidate.display().to_string()],
+                        direct_sandbox.effective_cwd(),
+                        &BTreeMap::new(),
+                    );
+                    assert!(
+                        !list_container.status().await.unwrap().success(),
+                        "Seatbelt must block listing host container ~/{container}"
+                    );
+                }
+            }
+        }
+
+        // 2. LayerFS-provisioned linked worktree keeps read-only backing + Git alternates
+        // readable for `git log`/`git status` while blocking direct writes to `linked_ws`
+        // and reads from `ws_sibling`.
+        let mut overlay_plan = SandboxPlan {
+            overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
+            data_dir: data.path().to_path_buf(),
+            spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task_iso_2"),
+            writable_root: Some(linked_ws.clone()),
+            mode: SandboxMode::WorkspaceWrite,
+            allow_agent_session_dirs: false,
+            shielded_read_paths: vec![ws_sibling.path().to_path_buf()],
+            build_cache_dir: None,
+        };
+        let runner = overlay_plan.runner(PathBuf::new()).unwrap();
+        overlay_plan.provision(&runner, false).unwrap();
+        assert!(overlay_plan.writable_root.is_none());
+        assert!(!overlay_plan.bound_read_roots.is_empty());
+
+        let overlay_sandbox = prepare_sandbox(&overlay_plan).unwrap();
+        let mut git_check = overlay_sandbox.build_tokio_command(
+            "/usr/bin/git",
+            &["log".to_string(), "-1".to_string(), "--oneline".to_string()],
+            overlay_sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        let git_out = git_check.output().await.unwrap();
+        assert!(
+            git_out.status.success(),
+            "git log inside LayerFS linked-worktree overlay failed: stderr={}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+
+        let mut mutate_live_backing = overlay_sandbox.build_tokio_command(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!(
+                    "printf 'tamper' > '{}'",
+                    linked_ws.join("public.txt").display()
+                ),
+            ],
+            overlay_sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        assert!(
+            !mutate_live_backing.status().await.unwrap().success(),
+            "LayerFS bound_read_roots must remain strictly read-only"
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked_ws.join("public.txt")).unwrap(),
+            "allowed-active-data\n"
+        );
     }
 }

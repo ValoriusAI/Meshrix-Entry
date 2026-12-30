@@ -424,9 +424,42 @@ pub fn apply_mailbox_patch_in_worktree(
         ));
     }
 
+    if let Ok(Some(cfg)) = super::config::load_managed_config(data_dir) {
+        let enforces_signatures = !cfg.security.allow_unsigned_without_policy
+            || cfg.security.require_signature
+            || !cfg.security.trusted_keys.is_empty();
+        if enforces_signatures && record.metadata.verified_key_ids.is_empty() {
+            return Err(entry_error(
+                "mailbox_patch_signature_required",
+                "Refusing to apply an unsigned mailbox patch on a signature-enforced endpoint.",
+            ));
+        }
+    }
+
     // Re-validate the stored submission byte-for-byte before touching the worktree.
+    let mut core_payload = record.payload.clone();
+    if let Some(map) = core_payload.as_object_mut() {
+        if map.contains_key("signatures") {
+            if let Ok(Some(cfg)) = super::config::load_managed_config(data_dir) {
+                if !cfg.security.trusted_keys.is_empty() {
+                    let mut opts = VerifyEnvelopeOptions::new(
+                        super::policy_v2::WORKFLOW_PATCH_SIGNING_DOMAIN,
+                        |alg, kid| {
+                            resolve_pinned_key_from_slice(&cfg.security.trusted_keys, alg, kid)
+                        },
+                    );
+                    opts.max_serialized_bytes =
+                        super::policy_v2::WORKFLOW_MAILBOX_OUTER_JSON_MAX_BYTES;
+                    let _verified = verify_envelope(&record.payload, &opts)?;
+                }
+            }
+            map.remove("signatures");
+            map.remove("v");
+            map.remove("cryptoSuite");
+        }
+    }
     let (submission, validated_opt) =
-        super::policy_v2::validate_workflow_step_submission(&record.payload)?;
+        super::policy_v2::validate_workflow_step_submission(&core_payload)?;
     let WorkflowStepSubmission::Patch(patch_sub) = submission else {
         return Err(entry_error(
             "mailbox_item_not_patch",
@@ -940,15 +973,28 @@ async fn run_agent_stage(
     } else {
         SandboxMode::WorkspaceWrite
     };
-    let shielded: Vec<PathBuf> = params
+    let mut shielded: Vec<PathBuf> = params
         .config
         .security
         .shielded_read_paths
         .iter()
         .map(PathBuf::from)
         .collect();
+    if let Some(ref va_home) = params.config.virtual_agent_home {
+        shielded.push(PathBuf::from(va_home));
+    }
+    let active_ws_canon = std::fs::canonicalize(params.worktree_dir)
+        .unwrap_or_else(|_| params.worktree_dir.to_path_buf());
+    for ws in &params.config.workspaces {
+        let ws_path = PathBuf::from(&ws.path);
+        let ws_canon = std::fs::canonicalize(&ws_path).unwrap_or_else(|_| ws_path.clone());
+        if ws_canon != active_ws_canon && !active_ws_canon.starts_with(&ws_canon) {
+            shielded.push(ws_path);
+        }
+    }
     let mut sandbox_plan = SandboxPlan {
         overlay_work_dir: None,
+        bound_read_roots: Vec::new(),
         data_dir: params.data_dir.to_path_buf(),
         spool_dir: stage_spool.clone(),
         writable_root: Some(params.worktree_dir.to_path_buf()),

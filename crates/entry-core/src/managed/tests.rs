@@ -9568,6 +9568,7 @@ mod mailbox_and_pipeline_v2_tests {
             spool_dir: dir.path().join("managed/spool/linked"),
             writable_root: Some(linked.clone()),
             overlay_work_dir: None,
+            bound_read_roots: Vec::new(),
             mode: SandboxMode::WorkspaceWrite,
             allow_agent_session_dirs: true,
             shielded_read_paths: vec![],
@@ -11239,4 +11240,440 @@ mod store_errors {
             assert!(link_err.source().is_some());
         }
     }
+
+    #[test]
+    fn mailbox_rejects_unsigned_patch_verdict_step_ready_when_signatures_enforced_and_accepts_signed(
+    ) {
+        use crate::managed::pipeline::apply_mailbox_patch_in_worktree;
+        use crate::managed::policy_v2::{
+            WORKFLOW_PATCH_SIGNING_DOMAIN, WORKFLOW_STEP_READY_SIGNING_DOMAIN,
+            WORKFLOW_VERDICT_SIGNING_DOMAIN,
+        };
+        use crate::managed::publication::local_git;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_id = "org.workflow.signer:0123456789abcdef";
+        let kp = mldsa87_keypair_from_seed(&[0x77u8; 32]).unwrap();
+        let trusted = TrustedSigningKey {
+            key_id: key_id.to_string(),
+            alg: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
+            public_key: kp.public_key_b64(),
+            label: Some("workflow-signer".to_string()),
+        };
+
+        // Initialize a clean Git worktree to test unified patch application.
+        let wt = dir.path().join("repo");
+        std::fs::create_dir_all(&wt).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Patch Test"][..],
+            &["config", "user.email", "patch@meshrix.local"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            assert!(local_git()
+                .arg("-C")
+                .arg(&wt)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(wt.join("hello.txt"), "hello\n").unwrap();
+        assert!(local_git()
+            .arg("-C")
+            .arg(&wt)
+            .args(["add", "hello.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(local_git()
+            .arg("-C")
+            .arg(&wt)
+            .args(["commit", "-qm", "base"])
+            .status()
+            .unwrap()
+            .success());
+        let base_out = local_git()
+            .arg("-C")
+            .arg(&wt)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base_sha = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
+
+        let tree_out = local_git()
+            .arg("-C")
+            .arg(&wt)
+            .args(["rev-parse", "HEAD^{tree}"])
+            .output()
+            .unwrap();
+        let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+        let now = now_epoch_ms();
+
+        // Enrolled default posture: `allow_unsigned_without_policy == false`.
+        let mut enforced_cfg = config_at(dir.path(), "https://example.test");
+        enforced_cfg.security.allow_unsigned_without_policy = false;
+        enforced_cfg.security.trusted_keys = vec![trusted];
+        crate::managed::config::save_managed_config(dir.path(), &enforced_cfg).unwrap();
+
+        let step_ready_core = json!({
+            "kind": "workflow.step.ready",
+            "workflowId": "wf_01",
+            "stepId": "step_01",
+            "repository": "valorius/meshrix-entry",
+            "candidateRef": "refs/heads/cand/task_wf_01",
+            "baseSha": base_sha,
+            "headSha": base_sha,
+            "treeSha": tree_sha,
+            "issuedAt": now
+        });
+        let verdict_core = json!({
+            "kind": "verdict",
+            "workflowId": "wf_01",
+            "stepId": "step_verify",
+            "baseSha": base_sha,
+            "headSha": base_sha,
+            "verdict": "pass",
+            "summary": "All checks green.",
+            "submittedAt": now
+        });
+        let diff_text = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello signed\n";
+        let patch_core = json!({
+            "kind": "patch",
+            "workflowId": "wf_01",
+            "stepId": "step_patch",
+            "baseSha": base_sha,
+            "encoding": "utf8",
+            "patch": diff_text,
+            "summary": "Apply signed update.",
+            "submittedAt": now
+        });
+
+        let store = MailboxStore::open(dir.path()).unwrap();
+
+        // 1. Unsigned StepReady, Verdict, and Patch wire items are rejected.
+        for (idx, unsigned) in [&step_ready_core, &verdict_core, &patch_core]
+            .into_iter()
+            .enumerate()
+        {
+            let err = store
+                .ingest_raw_checked(
+                    Some(&format!("unsigned.item.{idx}")),
+                    unsigned,
+                    &enforced_cfg.security.trusted_keys,
+                    Some(&enforced_cfg.approval_gate),
+                    None,
+                    true,
+                )
+                .expect_err("signature-enforced endpoint must reject unsigned workflow items");
+            assert_eq!(err.code(), "mailbox_signature_required");
+        }
+        assert_eq!(
+            store
+                .ingest_wire_batch(
+                    &[
+                        MailboxWireItem {
+                            item_id: Some("u1".to_string()),
+                            payload: step_ready_core.clone(),
+                        },
+                        MailboxWireItem {
+                            item_id: Some("u2".to_string()),
+                            payload: verdict_core.clone(),
+                        },
+                        MailboxWireItem {
+                            item_id: Some("u3".to_string()),
+                            payload: patch_core.clone(),
+                        },
+                    ],
+                    &enforced_cfg,
+                )
+                .unwrap(),
+            0
+        );
+
+        // 2. An unsigned patch persisted earlier under dev settings is still refused by
+        // `apply_mailbox_patch_in_worktree` once signature enforcement is active.
+        let mut dev_cfg = enforced_cfg.clone();
+        dev_cfg.security.allow_unsigned_without_policy = true;
+        let unsigned_patch_rec = store
+            .ingest_raw_checked(
+                Some("patch.unsigned.legacy"),
+                &patch_core,
+                &dev_cfg.security.trusted_keys,
+                Some(&dev_cfg.approval_gate),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(unsigned_patch_rec.metadata.verified_key_ids.is_empty());
+        let apply_unsigned_err =
+            apply_mailbox_patch_in_worktree(dir.path(), &store, "patch.unsigned.legacy", &wt, None)
+                .expect_err("unsigned patch must not apply when endpoint enforces signatures");
+        assert_eq!(
+            apply_unsigned_err.code(),
+            "mailbox_patch_signature_required"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("hello.txt")).unwrap(),
+            "hello\n"
+        );
+
+        // 3. ML-DSA-87-signed StepReady, Verdict, and Patch envelopes ingest and apply cleanly.
+        let sign_item = |domain: &str, core: &serde_json::Value| {
+            let mut map = core.as_object().unwrap().clone();
+            map.insert("v".to_string(), json!(2));
+            map.insert("cryptoSuite".to_string(), json!("pq-mldsa87-v1"));
+            sign_mldsa87_envelope(domain, map, key_id, &kp).unwrap()
+        };
+        let signed_step_ready = sign_item(WORKFLOW_STEP_READY_SIGNING_DOMAIN, &step_ready_core);
+        let signed_verdict = sign_item(WORKFLOW_VERDICT_SIGNING_DOMAIN, &verdict_core);
+        let signed_patch = sign_item(WORKFLOW_PATCH_SIGNING_DOMAIN, &patch_core);
+
+        assert_eq!(
+            store
+                .ingest_wire_batch(
+                    &[
+                        MailboxWireItem {
+                            item_id: Some("signed.step_ready".to_string()),
+                            payload: signed_step_ready,
+                        },
+                        MailboxWireItem {
+                            item_id: Some("signed.verdict".to_string()),
+                            payload: signed_verdict,
+                        },
+                        MailboxWireItem {
+                            item_id: Some("signed.patch".to_string()),
+                            payload: signed_patch,
+                        },
+                    ],
+                    &enforced_cfg,
+                )
+                .unwrap(),
+            3
+        );
+        for id in ["signed.step_ready", "signed.verdict", "signed.patch"] {
+            let rec = store.read(id).unwrap().unwrap();
+            assert_eq!(rec.metadata.verified_key_ids, vec![key_id.to_string()]);
+        }
+
+        let after =
+            apply_mailbox_patch_in_worktree(dir.path(), &store, "signed.patch", &wt, None).unwrap();
+        assert_ne!(after.head_sha, base_sha);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("hello.txt")).unwrap(),
+            "hello signed\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn runtime_poll_enforces_default_signature_and_auto_shields_sibling_workspaces() {
+    use crate::envelope::sign_mldsa87_envelope;
+    use crate::keys::mldsa87_keypair_from_seed;
+    use crate::managed::mailbox::now_epoch_ms;
+    use crate::managed::policy_v2::{
+        compute_endpoint_policy_digest, ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+        ENDPOINT_POLICY_SIGNING_DOMAIN,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws_alpha = tempfile::tempdir().unwrap();
+    let ws_beta = tempfile::tempdir().unwrap();
+    std::fs::write(ws_alpha.path().join("alpha.txt"), "ALPHA_OK").unwrap();
+    let beta_secret = ws_beta.path().join("beta_secret.txt");
+    std::fs::write(&beta_secret, "BETA_FORBIDDEN").unwrap();
+
+    let key_id = "org.runtime.v2:0123456789abcdef";
+    let signer = mldsa87_keypair_from_seed(&[0x91u8; 32]).unwrap();
+    let trusted = super::signature::TrustedSigningKey {
+        key_id: key_id.to_string(),
+        alg: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
+        public_key: signer.public_key_b64(),
+        label: None,
+    };
+
+    let now = now_epoch_ms();
+    let policy_core = json!({
+        "v": 2,
+        "cryptoSuite": "pq-mldsa87-v1",
+        "policyId": "pol_rt_01",
+        "organizationId": "org_0000000001",
+        "pipelineId": "pipe_rt_01",
+        "issuedAt": now - 1_000,
+        "expiresAt": now + 3_600_000,
+        "sandboxPosture": {
+            "osIsolation": "required",
+            "stripCredentials": true,
+            "verifyRegistrySeal": true,
+            "gitEnvironmentScrub": true
+        },
+        "stages": [
+            {
+                "stageSeq": 1,
+                "stageId": "worker",
+                "kind": "worker",
+                "roleBinding": "worker.default",
+                "sandboxMode": "isolated-no-push",
+                "networkAccess": "none",
+                "allowGitPush": false
+            }
+        ]
+    });
+    let signed_policy = sign_mldsa87_envelope(
+        ENDPOINT_POLICY_SIGNING_DOMAIN,
+        policy_core.as_object().unwrap().clone(),
+        key_id,
+        &signer,
+    )
+    .unwrap();
+    let policy_digest = compute_endpoint_policy_digest(&signed_policy).unwrap();
+
+    // Task 1: unsigned custom command -> must fail closed with `managed_signature_required`.
+    let mut unsigned_cmd = assignment(json!({"step": 1}));
+    unsigned_cmd.task_id = "task_rt_unsigned_01".to_string();
+    unsigned_cmd.capability_id = "cap.probe".to_string();
+    unsigned_cmd.workspace_id = Some("ws.alpha".to_string());
+
+    // Task 2: v2-signed command bound to `ws.alpha` that checks `alpha.txt` is readable
+    // AND verifies sibling configured workspace `ws.beta` is unreadable.
+    let mut signed_cmd = assignment(json!({"step": 2}));
+    signed_cmd.task_id = "task_rt_v2_signed_02".to_string();
+    signed_cmd.capability_id = "cap.probe".to_string();
+    signed_cmd.workspace_id = Some("ws.alpha".to_string());
+    let v2_payload = json!({
+        "v": 2,
+        "cryptoSuite": "pq-mldsa87-v1",
+        "dispatchId": "disp_rt_02",
+        "taskId": signed_cmd.task_id,
+        "pipelineId": "pipe_rt_01",
+        "policyId": "pol_rt_01",
+        "policyDigest": policy_digest,
+        "organizationId": signed_cmd.organization_id,
+        "endpointId": signed_cmd.endpoint_id,
+        "capabilityId": signed_cmd.capability_id,
+        "workspaceId": signed_cmd.workspace_id,
+        "parameters": signed_cmd.input,
+        "issuedAt": now - 500,
+        "expiresAt": now + 600_000
+    });
+    let canonical = super::signature::canonical_json_bytes(&v2_payload);
+    let mut domain_input =
+        Vec::with_capacity(ENDPOINT_DISPATCH_SIGNING_DOMAIN.len() + canonical.len());
+    domain_input.extend_from_slice(ENDPOINT_DISPATCH_SIGNING_DOMAIN.as_bytes());
+    domain_input.extend_from_slice(&canonical);
+    signed_cmd.signature = Some(ManagedSignature {
+        algorithm: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
+        key_id: key_id.to_string(),
+        payload: v2_payload,
+        signature: crate::b64::b64_std_encode(&signer.sign(&domain_input)),
+    });
+
+    let t1_val = serde_json::to_value(&unsigned_cmd).unwrap();
+    let t2_val = serde_json::to_value(&signed_cmd).unwrap();
+    let policy_item = json!([{ "payload": signed_policy }]);
+    let poll_seq = Arc::new(AtomicUsize::new(0));
+    let poll_seq_h = poll_seq.clone();
+
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let bs = body["batchSize"].as_u64().unwrap_or(0);
+            if bs > 0 && poll_seq_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut resp = poll_body(json!([t1_val, t2_val]), json!([]), json!([]));
+                resp["mailboxItems"] = policy_item.clone();
+                (200, resp)
+            } else {
+                (200, poll_body(json!([]), json!([]), json!([])))
+            }
+        }
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/event" => event_ok(body),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.probe")),
+        _ => (404, json!({})),
+    }));
+
+    let mut config = config_at(dir.path(), &server.origin);
+    // Use real production default security settings (`allow_unsigned_without_policy == false`).
+    config.security = super::config::ManagedSecuritySettings {
+        trusted_keys: vec![trusted],
+        ..Default::default()
+    };
+    config.workspaces = vec![
+        ManagedWorkspaceSpec {
+            workspace_id: "ws.alpha".to_string(),
+            label: "Alpha".to_string(),
+            path: ws_alpha.path().display().to_string(),
+            hint: None,
+        },
+        ManagedWorkspaceSpec {
+            workspace_id: "ws.beta".to_string(),
+            label: "Beta".to_string(),
+            path: ws_beta.path().display().to_string(),
+            hint: None,
+        },
+    ];
+    #[cfg(unix)]
+    let probe_cmd = ManagedCommandSpec {
+        capability_id: "cap.probe".to_string(),
+        label: "Probe".to_string(),
+        executable: "/bin/sh".to_string(),
+        argv: vec![
+            "-c".to_string(),
+            format!(
+                "cat alpha.txt && if cat '{}' >/dev/null 2>&1; then exit 99; fi",
+                beta_secret.display()
+            ),
+        ],
+        working_dir: None,
+        env: BTreeMap::new(),
+        input_schema: json!({ "type": "object" }),
+        revision: 1,
+        enabled: true,
+    };
+    #[cfg(not(unix))]
+    let probe_cmd = {
+        let mut c = command_spec("cat");
+        c.capability_id = "cap.probe".to_string();
+        c
+    };
+    config.commands = vec![probe_cmd];
+
+    let rt = runtime(dir.path(), &config);
+    let stop = rt.stop_handle();
+    let local = tokio::task::LocalSet::new();
+    let completions = local
+        .run_until(async move {
+            let run_handle = tokio::task::spawn_local(async move { rt.run().await });
+            for _ in 0..150 {
+                if server.hits("/api/endpoints/worker/complete").len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop.store(true, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), run_handle)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            server.hits("/api/endpoints/worker/complete")
+        })
+        .await;
+    assert_eq!(completions.len(), 2);
+    let unsigned_done = completions
+        .iter()
+        .find(|c| c["taskId"] == "task_rt_unsigned_01")
+        .expect("unsigned task completion");
+    assert_eq!(unsigned_done["state"], "failed");
+    assert_eq!(unsigned_done["errorCode"], "managed_signature_required");
+
+    let signed_done = completions
+        .iter()
+        .find(|c| c["taskId"] == "task_rt_v2_signed_02")
+        .expect("v2 signed task completion");
+    assert_eq!(
+        signed_done["state"], "succeeded",
+        "expected v2 signed task to succeed while sibling ws.beta is unreadable: {signed_done}"
+    );
 }
