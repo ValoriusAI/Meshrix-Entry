@@ -83,13 +83,13 @@ dbg_macro = "deny"
 
 # Temporary until the coordinated releases are published.
 [patch.crates-io]
-ahe = { path = "../../../Silverboom/Hook-Engine/crates/ahe" }
-aor-defense-core = { path = "../../../Silverboom/AgentOps-Runtime/crates/aor-defense-core" }
-orditela-core = { path = "../../../Orditela/crates/orditela-core" }
-orditela-defense = { path = "../../../Orditela/crates/orditela-defense" }
-orditela-evolution = { path = "../../../Orditela/crates/orditela-evolution" }
-orditela-policy-eval = { path = "../../../Orditela/crates/orditela-policy-eval" }
-orditela-policy-ir = { path = "../../../Orditela/crates/orditela-policy-ir" }
-orditela-sandbox = { path = "../../../Orditela/crates/orditela-sandbox" }
-orditela-sdk = { path = "../../../Orditela/crates/orditela-sdk" }
-orditela-shell = { path = "../../../Orditela/crates/orditela-shell" }
+ahe = { path = "../../Silverboom/Hook-Engine/crates/ahe" }
+aor-defense-core = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-defense-core" }
+orditela-core = { path = "../../Orditela/crates/orditela-core" }
+orditela-defense = { path = "../../Orditela/crates/orditela-defense" }
+orditela-evolution = { path = "../../Orditela/crates/orditela-evolution" }
+orditela-policy-eval = { path = "../../Orditela/crates/orditela-policy-eval" }
+orditela-policy-ir = { path = "../../Orditela/crates/orditela-policy-ir" }
+orditela-sandbox = { path = "../../Orditela/crates/orditela-sandbox" }
+orditela-sdk = { path = "../../Orditela/crates/orditela-sdk" }
+orditela-shell = { path = "../../Orditela/crates/orditela-shell" }
