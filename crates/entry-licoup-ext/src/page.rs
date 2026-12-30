@@ -25,11 +25,13 @@ pub enum Policy {
 pub struct Settings {
     pub wakeup_policy: Policy,
     pub project_id: Option<String>,
+    pub role_profile: Option<String>,
+    pub agent_id: Option<String>,
     pub workspaces: BTreeMap<String, PathBuf>,
 }
 
 // Only display fields belong on disk. Confirmation always uses a fresh cloud node.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Card {
     pub repo_slug: String,
@@ -136,6 +138,8 @@ pub fn page(
             "fields":[
                 {"id":"wakeupPolicy","label":"唤醒策略 (notify_only / project_and_confirm / auto_dispatch)","type":"text","value":settings.wakeup_policy},
                 {"id":"projectId","label":"自定义项目 ID（可选）","type":"text","value":settings.project_id.as_deref().unwrap_or("")},
+                {"id":"agentId","label":"本地 Agent ID（可选）","type":"text","value":settings.agent_id.as_deref().unwrap_or("")},
+                {"id":"roleProfile","label":"Agent Profile（可选）","type":"text","value":settings.role_profile.as_deref().unwrap_or("")},
                 {"id":"workspaces","label":"仓库与本地绝对路径绑定（JSON 对象）","type":"text","value":json!(settings.workspaces).to_string()}
             ]}
         ]

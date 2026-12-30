@@ -51,7 +51,7 @@ fn main() -> anyhow::Result<()> {
     let opts = GuiOptions::parse_from(launch_args(std::env::args_os()));
 
     if let Some(command) = opts.defense {
-        std::process::exit(command.run())
+        std::process::exit(command.run(Some(&opts.bootstrap.data_dir()?)))
     }
     if let Err(err) = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

@@ -266,7 +266,13 @@ async fn websocket(stream: TcpStream) {
     ws.close(None).await.unwrap();
 }
 
-async fn http(mut socket: TcpStream, calls: &mut Vec<String>, fail_ack: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    None,
+    Sync,
+    Agent,
+}
+async fn http(mut socket: TcpStream, calls: &mut Vec<String>, fail_ack: bool, failure: Failure) {
     let mut reader = BufReader::new(&mut socket);
     let mut len = 0;
     loop {
@@ -300,7 +306,22 @@ async fn http(mut socket: TcpStream, calls: &mut Vec<String>, fail_ack: bool) {
             assert_eq!(args["localPlanId"], "plan-a");
             data["claimToken"] = json!("lease");
         }
+        "sync" if failure == Failure::Sync => {
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            return;
+        }
         "sync" => assert_eq!(args["claimToken"], "lease"),
+        "complete" if failure != Failure::None => {
+            assert_eq!(args["claimToken"], "lease");
+            assert_eq!(args["status"], "failed");
+            assert!(args.get("commitSha").is_none());
+            data["status"] = json!("failed");
+        }
         "complete" => {
             assert_eq!(
                 *args,
@@ -330,6 +351,9 @@ async fn http(mut socket: TcpStream, calls: &mut Vec<String>, fail_ack: bool) {
 
 // Exercise the real stdio codec, HTTP transport, WS reconnect and restart from the same root.
 async fn scenario(policy: &str, bound: bool, remove_cache: bool) {
+    run_scenario(policy, bound, remove_cache, Failure::None).await;
+}
+async fn run_scenario(policy: &str, bound: bool, remove_cache: bool, failure: Failure) {
     let confirm = policy == "project_and_confirm";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -381,11 +405,7 @@ async fn scenario(policy: &str, bound: bool, remove_cache: bool) {
                     if frame["id"]==99{break}
                     if frame["id"]==20 {
                         let rows = frame["result"]["sections"][0]["rows"].as_array().unwrap();
-                        if remove_cache {
-                            assert!(rows.is_empty());
-                        } else {
-                            assert_eq!(rows[0]["actions"][0]["targetId"],target);
-                        }
+                        assert_eq!(rows[0]["actions"][0]["targetId"],target);
                         send(&mut input,json!({"jsonrpc":"2.0","id":21,"method":"ui.action","params":{"actionId":"node.confirm","targetId":target}})).await;
                         confirmed=true;
                     }
@@ -418,9 +438,13 @@ async fn scenario(policy: &str, bound: bool, remove_cache: bool) {
                             }
                             json!({})
                         }
+                        "host.agent.execute" if failure==Failure::Agent=>{
+                            send(&mut input,json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32003,"message":"refused"}})).await;
+                            continue;
+                        }
                         "host.agent.execute"=>{
                             assert!(auto || confirmed);
-                            assert_eq!(p,&json!({"workspacePath":workspace,"prompt":"Do work","roleProfile":"developer","sandboxMode":"workspace-write"}));
+                            assert_eq!(p,&json!({"workspacePath":workspace,"prompt":"Do work","sandboxMode":"workspace-write"}));
                             assert_eq!(root.join("dispatch").read_dir().unwrap().count(),1);
                             json!({"exitCode":0,"headSha":"abc","outputSummary":"done","sessionId":"s"})
                         }
@@ -449,7 +473,7 @@ async fn scenario(policy: &str, bound: bool, remove_cache: bool) {
                     }else{
                         assert!(req.starts_with("post /mcp "));
                         assert!(req.contains("accept: application/json, text/event-stream"));
-                        http(stream,&mut calls,auto && round==0).await;
+                        http(stream,&mut calls,auto && round==0,failure).await;
                     }
                 }
             }
@@ -503,7 +527,10 @@ async fn scenario(policy: &str, bound: bool, remove_cache: bool) {
             .filter(|s| s.as_str() == name)
             .count()
     };
-    assert_eq!(count("host.agent.execute"), usize::from(auto || confirm));
+    assert_eq!(
+        count("host.agent.execute"),
+        usize::from((auto || confirm) && failure != Failure::Sync)
+    );
     assert_eq!(count("claim"), usize::from(auto || confirm));
     assert_eq!(
         count("complete"),
@@ -627,4 +654,133 @@ async fn write_root_hardens_existing_directories_and_refuses_symlinks() {
     for path in &folders {
         assert_eq!(mode(path), 0o700)
     }
+}
+
+#[tokio::test]
+async fn refresh_preserves_confidential_client_and_normalizes_origin() {
+    use crate::cloud::Auth;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut auth=Auth::parse(&serde_json::to_vec(&json!({
+        "origin":origin,"access_token":"oat_stale","refresh_token":"a&b","token_endpoint":format!("{origin}/token"),
+        "client_id":"client","client_secret":"s+1","resource":"https://example.test","scope":"read write","expires_at_unix_ms":1
+    })).unwrap()).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut size = 0;
+        let mut form = false;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            form |= line.contains("application/x-www-form-urlencoded");
+            if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") {
+                size = n.trim().parse().unwrap();
+            }
+        }
+        let mut data = vec![0; size];
+        reader.read_exact(&mut data).await.unwrap();
+        let body = String::from_utf8(data).unwrap();
+        assert!(
+            form && body.contains("refresh_token=a%26b")
+                && body.contains("client_secret=s%2B1")
+                && body.contains("scope=read+write")
+                && body.contains("resource=https%3A%2F%2Fexample.test")
+        );
+        let tokens = r#"{"access_token":"oat_fresh","refresh_token":"rotated","expires_in":3600}"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{tokens}",
+                    tokens.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    auth.refresh().await.unwrap();
+    server.await.unwrap();
+    let value = serde_json::to_value(auth).unwrap();
+    assert_eq!(value["origin"], format!("{origin}/mcp"));
+    assert_eq!(value["refreshToken"], "rotated");
+    assert_eq!(value["clientSecret"], "s+1");
+    assert_eq!(value["scope"], "read write");
+}
+
+#[tokio::test]
+async fn failed_sync_or_agent_releases_claim_without_reexecution() {
+    for failure in [Failure::Sync, Failure::Agent] {
+        timeout(
+            Duration::from_secs(10),
+            run_scenario("project_and_confirm", true, false, failure),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn repeated_wake_denial_reads_custody_once_then_parks() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (mut input, reader) = tokio::io::duplex(65536);
+    let (writer, output) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(output).lines();
+    let task = tokio::spawn(crate::bridge::serve(
+        Some(dir.path().into()),
+        BufReader::new(reader),
+        writer,
+    ));
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","method":"extension.initialize","id":10}),
+    )
+    .await;
+    assert_eq!(receive(&mut lines).await["id"], 10);
+    assert_eq!(receive(&mut lines).await["method"], "extension.ready");
+    for (token, status) in [("oat_first", 401), ("oat_second", 403)] {
+        let request = timeout(Duration::from_secs(5), receive(&mut lines))
+            .await
+            .unwrap();
+        assert_eq!(request["method"], "host.custody.get");
+        let secret =
+            URL_SAFE_NO_PAD.encode(json!({"origin":origin,"accessToken":token}).to_string());
+        send(&mut input,json!({"jsonrpc":"2.0","id":request["id"],"result":{"found":true,"secretBase64":secret}})).await;
+        let (mut socket, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut req = String::new();
+        while !req.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut req).await.unwrap() > 0);
+        }
+        assert!(req.starts_with("GET /mcp/wake ") && req.contains(token));
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status} Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::select! {
+        _=listener.accept()=>panic!("wake reconnected with rejected credentials"),
+        _=lines.next_line()=>panic!("unexpected third login request"),
+        ()=tokio::time::sleep(Duration::from_millis(1700))=>{}
+    }
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","method":"extension.shutdown","id":11}),
+    )
+    .await;
+    assert_eq!(receive(&mut lines).await["id"], 11);
+    task.await.unwrap().unwrap();
 }

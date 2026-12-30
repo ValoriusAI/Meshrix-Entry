@@ -901,9 +901,24 @@ impl AgentExecutor for VirtualSelectorExecutor {
                 ).map_err(runner_error)?;
                 let exe = std::env::current_exe()?;
                 runner.install_path_shims(&exe, "defense-shim").map_err(runner_error)?;
+                let runner_dir = plan.spool_dir.join("runner");
+                crate::private_fs::ensure_owned_dir(&plan.data_dir, &runner_dir)?;
+                let policy_file = runner_dir.join("defense-policy.json");
+                let policy_bytes = serde_json::to_vec(&security.defense).map_err(|e| {
+                    entry_error("managed_defense_failed", "Cannot serialize defense policy")
+                        .caused_by(e)
+                })?;
+                crate::private_fs::private_write_atomic(&policy_file, &policy_bytes)?;
                 let work = plan.scratch_work_dir();
+                let spool_home = plan.spool_dir.join("home");
                 crate::private_fs::ensure_owned_dir(&plan.data_dir, &work)?;
-                let hooks = defense::mount_hooks(&work, &exe)?;
+                crate::private_fs::ensure_owned_dir(&plan.data_dir, &spool_home)?;
+                let hooks = defense::mount_all_defense_hooks(
+                    &work,
+                    Some(&spool_home),
+                    &exe,
+                    Some(&policy_file),
+                )?;
                 let prepared = crate::sandbox::prepare_sandbox(plan)?;
                 let root = prepared.effective_cwd();
                 let store = virtual_agent::Store::open_if_present(&va_home)
@@ -1067,12 +1082,7 @@ impl AgentExecutor for VirtualSelectorExecutor {
                 let close_result = session.close().await;
                 drop(agent);
                 // The isolated Git tree must contain only the agent's output.
-                for (path, original) in hooks {
-                    match original {
-                        Some(bytes) => crate::private_fs::private_write_atomic(&path, &bytes)?,
-                        None => std::fs::remove_file(path)?,
-                    }
-                }
+                hooks.restore()?;
                 let cleanup_complete = close_result.is_ok();
 
                 if let Some(verdict) = rejections.lock().unwrap_or_else(|p| p.into_inner()).take() {

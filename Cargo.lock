@@ -464,9 +464,7 @@ dependencies = [
 
 [[package]]
 name = "ahe"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "307a348c1c7f0c2c3daf20a9120ca417a307fdf2448aa75703a56b350332a779"
+version = "0.3.1"
 dependencies = [
  "a4aa",
  "aor-defense-core",
@@ -575,9 +573,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "aor-defense-core"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40fb5850bf02ea213df1c3c12500c458a968deeec8d3fa59863a62d48b0297cb"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4189,6 +4185,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "futures-util",
+ "rand 0.9.5",
  "reqwest",
  "rustls",
  "serde",
@@ -4984,15 +4981,11 @@ dependencies = [
 
 [[package]]
 name = "orditela-core"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc43e0dabc948b063f959179a5e471df4ed4074ca5cb0edd6599df40c8e9c4c0"
+version = "0.1.1"
 
 [[package]]
 name = "orditela-defense"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "156b433b9e6a69775d2c758cc344517a6b41028a39feffa76e3dfbf6e2bc1422"
+version = "0.1.1"
 dependencies = [
  "aor-defense-core",
  "serde",
@@ -5002,9 +4995,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-evolution"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f9f2170ef524ed0f704ae5342f07c59e23872a10cc56773426e89d1a8580a9b"
+version = "0.1.1"
 dependencies = [
  "orditela-policy-eval",
  "orditela-policy-ir",
@@ -5015,9 +5006,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-policy-eval"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "102ead8b5a6c2206b07af3fd10f5f8f89fd75059e75bac5672c20559d50d26d6"
+version = "0.1.1"
 dependencies = [
  "orditela-policy-ir",
  "serde",
@@ -5027,9 +5016,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-policy-ir"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b25492d579df0808a15537ae18cb81d09b8943b5b65015373e4d50313f5e998f"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5037,18 +5024,14 @@ dependencies = [
 
 [[package]]
 name = "orditela-sandbox"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86be3f81801df31856406ba874fe6ea9771f1c350e28db360b246e438a6a7985"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "orditela-sdk"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a25c98e316f8b209558a0d6106163753121b46b24d72800286412d8118cbe777"
+version = "0.1.1"
 dependencies = [
  "a4aa",
  "a4aa-dialects",
@@ -5075,9 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "orditela-shell"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf6229aef5aab93fda3d8dc7553b091204365ea2a00e709720b39e126cd3ac22"
+version = "0.1.1"
 dependencies = [
  "orditela-core",
  "orditela-sandbox",

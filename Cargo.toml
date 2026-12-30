@@ -15,12 +15,12 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 meshrix-entry-core = { path = "crates/entry-core" }
-orditela-sdk = { version = "0.1.0", default-features = false, features = ["core-runner"] }
+orditela-sdk = { version = "0.1.1", default-features = false, features = ["core-runner"] }
 a4aa = "=0.6.0"
 a4aa-dialects = "=0.6.0"
 agents-with-profiles = { version = "=0.3.0", default-features = false, features = ["dialects", "presets"] }
 virtual-agent = "=0.2.0"
-ahe = "=0.3.0"
+ahe = "=0.3.1"
 
 async-trait = "0.1"
 
@@ -80,3 +80,16 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
+
+# Temporary until the coordinated releases are published.
+[patch.crates-io]
+ahe = { path = "../../../Silverboom/Hook-Engine/crates/ahe" }
+aor-defense-core = { path = "../../../Silverboom/AgentOps-Runtime/crates/aor-defense-core" }
+orditela-core = { path = "../../../Orditela/crates/orditela-core" }
+orditela-defense = { path = "../../../Orditela/crates/orditela-defense" }
+orditela-evolution = { path = "../../../Orditela/crates/orditela-evolution" }
+orditela-policy-eval = { path = "../../../Orditela/crates/orditela-policy-eval" }
+orditela-policy-ir = { path = "../../../Orditela/crates/orditela-policy-ir" }
+orditela-sandbox = { path = "../../../Orditela/crates/orditela-sandbox" }
+orditela-sdk = { path = "../../../Orditela/crates/orditela-sdk" }
+orditela-shell = { path = "../../../Orditela/crates/orditela-shell" }

@@ -1136,12 +1136,43 @@ fn assert_safe_diff_path(raw_target: &str, code: &str) -> Result<String> {
         ));
     }
     for segment in relative.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." || segment == ".git" {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.eq_ignore_ascii_case(".git")
+            || segment.eq_ignore_ascii_case(".gitmodules")
+        {
             return Err(entry_error(
                 code,
                 "Unified git patch must not traverse parent directories or target .git metadata.",
             ));
         }
+        let lower = segment.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".claude"
+                | ".codex"
+                | ".gemini"
+                | ".ahe"
+                | ".opencode"
+                | ".cursor"
+                | ".husky"
+                | ".mcp.json"
+        ) {
+            return Err(entry_error(
+                code,
+                "Unified git patch must not target protected agent hook, MCP, or defense configuration paths.",
+            ));
+        }
+    }
+    if orditela_sdk::defense::SelfTamperPolicy::new()
+        .check_path(relative)
+        .is_some()
+    {
+        return Err(entry_error(
+            code,
+            "Unified git patch must not target protected agent hook, MCP, or defense configuration paths.",
+        ));
     }
     Ok(relative.to_string())
 }
@@ -1762,11 +1793,22 @@ index 1111111..2222222 100644
         })
         .is_err());
 
-        // Parent traversal `../` and `.git/` target MUST fail closed!
+        // Parent traversal `../`, `.git/` target, and SelfTamperPolicy protected hook/MCP paths MUST fail closed!
         for unsafe_path in [
             "../secret.txt",
             "sub/../../escape.rs",
             ".git/hooks/pre-commit",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude/CLAUDE.md",
+            ".codex/hooks.json",
+            ".gemini/settings.json",
+            ".ahe/bundles/ahe-defense.json",
+            ".opencode/plugins/ahe-defense.js",
+            ".cursor/hooks.json",
+            ".mcp.json",
+            "packages/app/.mcp.json",
+            "packages/app/.claude/hooks/run.sh",
         ] {
             let bad = format!(
                 "diff --git a/{unsafe_path} b/{unsafe_path}\n--- a/{unsafe_path}\n+++ b/{unsafe_path}\n@@ -0,0 +1 @@\n+x\n"

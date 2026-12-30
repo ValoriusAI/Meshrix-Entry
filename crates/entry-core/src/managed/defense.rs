@@ -6,6 +6,10 @@ pub use orditela_sdk::defense::{
 };
 use std::path::{Path, PathBuf};
 
+/// Environment variable pointing `defense-hook` at a read-only serialized
+/// [`CommandDefensePolicy`] or `managed.config.json` file.
+pub const DEFENSE_POLICY_PATH_ENV: &str = "ORDITELA_DEFENSE_POLICY_PATH";
+
 pub(crate) fn enforce(verdict: DefenseVerdict) -> Result<()> {
     if verdict.is_blocked() {
         return Err(entry_error(
@@ -26,6 +30,38 @@ pub(crate) fn check_launch(
     enforce(defense::evaluate_process_spawn(policy, program, args))
 }
 
+fn load_configured_hook_policy(
+    explicit: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<CommandDefensePolicy> {
+    let env = std::env::var_os(DEFENSE_POLICY_PATH_ENV)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let file = explicit.or(env.as_deref());
+    let path = match file.or(data_dir) {
+        Some(path) if file.is_some() && !path.is_dir() => path.to_path_buf(),
+        Some(root) => super::config::managed_dir(root).join("managed.config.json"),
+        None => return Ok(CommandDefensePolicy::default()),
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if file.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CommandDefensePolicy::default())
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let invalid =
+        |e| entry_error("managed_defense_failed", "Invalid hook configuration").caused_by(e);
+    let mut doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    if doc.get("security").is_some() || file.is_none() {
+        let Some(sub) = doc.pointer_mut("/security/commandDefense") else {
+            return Ok(CommandDefensePolicy::default());
+        };
+        doc = sub.take();
+    }
+    serde_json::from_value(doc).map_err(invalid)
+}
+
 #[cfg(feature = "local-agent-runtime")]
 #[derive(clap::Subcommand)]
 pub enum DefenseCommand {
@@ -35,6 +71,8 @@ pub enum DefenseCommand {
         harness: Option<String>,
         #[arg(long)]
         workspace_root: Option<PathBuf>,
+        #[arg(long)]
+        policy_file: Option<PathBuf>,
     },
     /// Inspect an invocation and delegate to the original executable.
     DefenseShim {
@@ -46,12 +84,25 @@ pub enum DefenseCommand {
 
 #[cfg(feature = "local-agent-runtime")]
 impl DefenseCommand {
-    pub fn run(&self) -> i32 {
+    pub fn run(&self, data_dir: Option<&Path>) -> i32 {
         use std::io::Read;
-        let policy = CommandDefensePolicy::default();
         match self {
             Self::DefenseShim { tool, args } => {
-                match defense::execute_defense_shim(&policy, tool, args) {
+                // Line 4 (`PATH` defense shim) enforces binary-immutable high-risk
+                // rules ONLY (`enabled: false` for low-risk `require_trash_for_deletes`,
+                // matching standalone `orditela-defense`) so `requireTrashForDeletes: false`
+                // and build-tool scratch cleanups work while catastrophic wipes,
+                // reverse tunnels, credential exfiltration, and self-tamper stay blocked.
+                let shim_policy = CommandDefensePolicy {
+                    enabled: false,
+                    ..CommandDefensePolicy::default()
+                };
+                let tool_args = if args.first().is_some_and(|a| a == "--") {
+                    &args[1..]
+                } else {
+                    args.as_slice()
+                };
+                match defense::execute_defense_shim(&shim_policy, tool, tool_args) {
                     Ok(status) => status,
                     Err(defense::DefenseError::Blocked { code, .. }) => {
                         eprintln!("{code}");
@@ -66,11 +117,29 @@ impl DefenseCommand {
             Self::DefenseHook {
                 harness,
                 workspace_root,
+                policy_file,
             } => {
+                let policy = match load_configured_hook_policy(policy_file.as_deref(), data_dir) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let outcome = defense::render_hook_outcome(
+                            harness.as_deref(),
+                            Some("Invalid defense policy"),
+                        );
+                        println!("{}", outcome.stdout_json);
+                        return outcome.exit_code;
+                    }
+                };
                 let mut input = Vec::new();
                 let harness = harness.as_deref();
                 let outcome = match std::io::stdin().lock().read_to_end(&mut input) {
-                    Ok(_) => hook(harness, workspace_root.as_deref(), &policy, &input),
+                    Ok(_) => hook(
+                        harness,
+                        workspace_root.as_deref(),
+                        policy_file.as_deref(),
+                        &policy,
+                        &input,
+                    ),
                     Err(_) => {
                         defense::render_hook_outcome(harness, Some("Unreadable hook payload"))
                     }
@@ -89,14 +158,42 @@ impl DefenseCommand {
 fn hook(
     harness: Option<&str>,
     root: Option<&Path>,
+    policy_file: Option<&Path>,
     policy: &CommandDefensePolicy,
     input: &[u8],
 ) -> defense::HookWireOutcome {
     let mut tamper = ahe::defense::SelfTamperPolicy::from_env()
         .with_path_resolver(ahe::defense::resolve_existing_ancestors);
+    if let Some(pf) = policy_file {
+        tamper = tamper.with_protected_path(pf);
+    }
+    for env_key in [DEFENSE_POLICY_PATH_ENV, "ENTRY_DEFENSE_POLICY_PATH"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            if !val.is_empty() {
+                tamper = tamper.with_protected_path(PathBuf::from(val));
+            }
+        }
+    }
     if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(input) {
-        if let Some(root) = root.or_else(|| payload["cwd"].as_str().map(Path::new)) {
-            tamper = tamper.with_workspace_root(root);
+        let effective_root = root.or_else(|| payload["cwd"].as_str().map(Path::new));
+        if let Some(r) = effective_root {
+            tamper = tamper.with_workspace_root(r);
+            let sub_repo = r.join("repo");
+            if sub_repo.is_dir() {
+                for rel in [
+                    ".claude",
+                    ".codex",
+                    ".gemini",
+                    ".opencode",
+                    ".cursor",
+                    ".ahe",
+                    ".git/hooks",
+                    ".git/config",
+                    ".mcp.json",
+                ] {
+                    tamper = tamper.with_protected_path(sub_repo.join(rel));
+                }
+            }
         }
         if !tamper.check_hook_payload(&payload).is_empty() {
             return defense::render_hook_outcome(
@@ -118,45 +215,213 @@ pub(crate) fn runner_error(e: orditela_sdk::runner::RunnerError) -> crate::Entry
     entry_error(code, "Orditela runner failed").caused_by(e)
 }
 
+/// Home-scoped harness targets mounted into the isolated `<spool>/home` overlay.
 #[cfg(feature = "local-agent-runtime")]
-pub(crate) fn mount_hooks(
-    root: &Path,
-    exe: &Path,
-) -> Result<std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>> {
-    use ahe::defense::{apply_defense_plan, DefenseHookConfig, WORKSPACE_DEFENSE_TARGETS};
-    let config = DefenseHookConfig::for_binary("ahe-defense", exe, &["defense-hook"])
-        .with_targets(WORKSPACE_DEFENSE_TARGETS.iter().copied());
-    let mut originals = std::collections::BTreeMap::new();
-    let plan = ahe::defense::plan_defense_hooks(&config).map_err(|_| {
-        entry_error(
-            "managed_defense_failed",
-            "Invalid workspace hook configuration",
-        )
-    })?;
-    for artifact in plan.artifacts {
-        let path = root.join(artifact.path);
-        let original = match std::fs::symlink_metadata(&path) {
-            Ok(meta)
-                if meta.is_file() && path.canonicalize()?.starts_with(root.canonicalize()?) =>
-            {
-                Some(std::fs::read(&path)?)
-            }
-            Ok(_) => return Err(entry_error("managed_defense_failed", "Unsafe hook target")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+pub const HOME_DEFENSE_TARGETS: &[&str] = &[
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "kilocode",
+    "cursor",
+    "antigravity",
+    "devin",
+    "commandcode",
+    "grok",
+    "copilot",
+];
+
+/// Restorable snapshot of mounted `AHE` defense hook files and newly created
+/// parent directories so git worktrees return to their exact pre-turn state.
+#[cfg(feature = "local-agent-runtime")]
+#[derive(Default)]
+pub(crate) struct MountedDefenseHooks {
+    files: std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+    created_dirs: Vec<PathBuf>,
+}
+
+#[cfg(feature = "local-agent-runtime")]
+impl MountedDefenseHooks {
+    pub(crate) fn mount_targets(
+        &mut self,
+        root: &Path,
+        exe: &Path,
+        policy_file: Option<&Path>,
+        targets: &[&str],
+    ) -> Result<()> {
+        use ahe::defense::{apply_defense_plan, DefenseHookConfig};
+        let policy_str;
+        let sub_args: Vec<&str> = if let Some(pf) = policy_file {
+            policy_str = pf.to_string_lossy().into_owned();
+            vec!["defense-hook", "--policy-file", policy_str.as_str()]
+        } else {
+            vec!["defense-hook"]
         };
-        originals.insert(path, original);
+        let config = DefenseHookConfig::for_binary("ahe-defense", exe, &sub_args)
+            .with_targets(targets.iter().copied());
+        let plan = ahe::defense::plan_defense_hooks(&config).map_err(|_| {
+            entry_error(
+                "managed_defense_failed",
+                "Invalid workspace hook configuration",
+            )
+        })?;
+        if !root.symlink_metadata()?.is_dir() {
+            return Err(entry_error("managed_defense_failed", "Unsafe hook root"));
+        }
+        let canon_root = root.canonicalize()?;
+        for artifact in &plan.artifacts {
+            let path = root.join(&artifact.path);
+            // Record any missing parent directories under `root` in creation order
+            // so `restore()` can remove empty hook directories cleanly before git harvest.
+            let mut missing = Vec::new();
+            let mut cur = path.parent();
+            while let Some(dir) = cur {
+                if dir == root {
+                    break;
+                }
+                match std::fs::symlink_metadata(dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(entry_error(
+                            "managed_defense_failed",
+                            "Unsafe hook parent target",
+                        ))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing.push(dir.to_path_buf());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                cur = dir.parent();
+            }
+            for dir in missing.into_iter().rev() {
+                if !self.created_dirs.contains(&dir) {
+                    self.created_dirs.push(dir);
+                }
+            }
+
+            let original = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && path.canonicalize()?.starts_with(&canon_root) => {
+                    Some(std::fs::read(&path)?)
+                }
+                Ok(_) => return Err(entry_error("managed_defense_failed", "Unsafe hook target")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            self.files.entry(path).or_insert(original);
+        }
+        apply_defense_plan(root, &config).map_err(|e| {
+            entry_error("managed_defense_failed", "Cannot mount workspace hooks").caused_by(e)
+        })?;
+        Ok(())
     }
-    apply_defense_plan(root, &config).map_err(|e| {
-        entry_error("managed_defense_failed", "Cannot mount workspace hooks").caused_by(e)
-    })?;
-    Ok(originals)
+
+    pub(crate) fn restore(mut self) -> Result<()> {
+        self.restore_files()
+    }
+    fn restore_files(&mut self) -> Result<()> {
+        for (path, original) in std::mem::take(&mut self.files) {
+            match original {
+                Some(bytes) => crate::private_fs::private_write_atomic(&path, &bytes)?,
+                None => match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                },
+            }
+        }
+        // Remove newly created hook directories deepest-first if still empty.
+        for dir in self.created_dirs.drain(..).rev() {
+            match std::fs::remove_dir(&dir) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "local-agent-runtime")]
+impl Drop for MountedDefenseHooks {
+    fn drop(&mut self) {
+        if let Err(e) = self.restore_files() {
+            tracing::error!(%e,"hook restoration incomplete");
+        }
+    }
+}
+
+/// Mount `WORKSPACE_DEFENSE_TARGETS` into `work` (and into `work/repo` whenever a
+/// pre-staged Git checkout exists there), plus `HOME_DEFENSE_TARGETS` into `spool_home`.
+#[cfg(feature = "local-agent-runtime")]
+pub(crate) fn mount_all_defense_hooks(
+    work: &Path,
+    spool_home: Option<&Path>,
+    exe: &Path,
+    policy_file: Option<&Path>,
+) -> Result<MountedDefenseHooks> {
+    use ahe::defense::WORKSPACE_DEFENSE_TARGETS;
+    let mut mounted = MountedDefenseHooks::default();
+    mounted.mount_targets(work, exe, policy_file, WORKSPACE_DEFENSE_TARGETS)?;
+    let repo_dir = work.join("repo");
+    match repo_dir.symlink_metadata() {
+        Ok(_) => mounted.mount_targets(&repo_dir, exe, policy_file, WORKSPACE_DEFENSE_TARGETS)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(home) = spool_home {
+        mounted.mount_targets(home, exe, policy_file, HOME_DEFENSE_TARGETS)?;
+    }
+    Ok(mounted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn managed_trash_policy_and_nested_mount_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cfg = root.join("managed/managed.config.json");
+        std::fs::create_dir(root.join("managed")).unwrap();
+        std::fs::write(
+            &cfg,
+            br#"{"security":{"commandDefense":{"requireTrashForDeletes":false}}}"#,
+        )
+        .unwrap();
+        let policy = load_configured_hook_policy(Some(&cfg), None).unwrap();
+        assert!(policy.evaluate_runtime("rm file").is_allowed());
+        assert!(policy.evaluate_runtime("rm -rf /").is_high_risk());
+        #[cfg(feature = "local-agent-runtime")]
+        {
+            let repo = root.join("repo");
+            std::fs::create_dir_all(repo.join(".claude")).unwrap();
+            std::fs::create_dir(root.join("home")).unwrap();
+            let original = repo.join(".claude/settings.json");
+            std::fs::write(&original, b"{}").unwrap();
+            let hooks = mount_all_defense_hooks(
+                root,
+                Some(&root.join("home")),
+                &std::env::current_exe().unwrap(),
+                Some(&cfg),
+            )
+            .unwrap();
+            for base in [root, repo.as_path()] {
+                assert!(std::fs::read_to_string(base.join(".claude/settings.json"))
+                    .unwrap()
+                    .contains("defense-hook"));
+                assert!(base.join(".codex/hooks.json").is_file());
+            }
+            hooks.restore().unwrap();
+            assert_eq!(std::fs::read(original).unwrap(), b"{}");
+            assert!(!repo.join(".codex").exists());
+        }
+    }
     #[test]
     fn direct_delete_ignores_command_fragments_in_prose() {
         let policy = CommandDefensePolicy::default();

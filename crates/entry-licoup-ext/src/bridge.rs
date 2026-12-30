@@ -61,6 +61,17 @@ impl<W: AsyncWrite + Unpin> Host<W> {
             tokio::time::timeout(Duration::from_secs(120), wait).await?
         }
     }
+    async fn store_auth(&mut self, auth: &Auth) -> Result<()> {
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(auth)?);
+        let result = self
+            .call(
+                "host.custody.set",
+                json!({"ref":"mcp.auth","secretBase64":encoded}),
+            )
+            .await?;
+        ensure!(result["ok"] == true, "custody write rejected");
+        Ok(())
+    }
     async fn auth(&mut self) -> Result<Option<Auth>> {
         let data = self
             .call("host.custody.get", json!({"ref":"mcp.auth"}))
@@ -135,6 +146,8 @@ struct Session<W> {
     watcher: Option<JoinHandle<()>>,
     signal: Arc<Notify>,
     retry_ack: bool,
+    recovery_attempted: bool,
+    cold: bool,
 }
 impl<W> Drop for Session<W> {
     fn drop(&mut self) {
@@ -200,7 +213,12 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         self.cloud = None;
         self.retry_ack = false;
         self.signal = Arc::new(Notify::new());
-        if let Some(auth) = auth {
+        self.cold = true;
+        if let Some(mut auth) = auth {
+            if auth.expired() {
+                auth.refresh().await?;
+                self.host.store_auth(&auth).await?;
+            }
             let cloud = Arc::new(Cloud::new(auth)?);
             if self.restore_inbox(&cloud).is_err() {
                 tracing::warn!("inbox cache unavailable, requesting fresh nodes");
@@ -212,6 +230,48 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         }
         Ok(())
     }
+    async fn recover(&mut self) -> Result<()> {
+        let Some(old) = self.cloud.clone().filter(|c| c.rejected()) else {
+            return Ok(());
+        };
+        self.connect(None).await?;
+        if self.recovery_attempted {
+            bail!("login rejected");
+        }
+        self.recovery_attempted = true;
+        let mut auth = self.host.auth().await?.context("login required")?;
+        if auth == old.auth {
+            ensure!(auth.refreshable(), "login required");
+            auth.refresh().await?;
+            self.host.store_auth(&auth).await?;
+        }
+        self.connect(Some(auth)).await?;
+        Ok(())
+    }
+    async fn nodes(&mut self, cold: bool) -> Result<Vec<Node>> {
+        self.recover().await?;
+        let cloud = self.cloud.as_ref().context("login required")?;
+        let first = if cold {
+            tokio::time::timeout(Duration::from_secs(5), cloud.list()).await?
+        } else {
+            cloud.list().await
+        };
+        let nodes = if first.is_err() && cloud.rejected() {
+            self.recover().await?;
+            let cloud = self.cloud.as_ref().context("login required")?;
+            if cold {
+                tokio::time::timeout(Duration::from_secs(5), cloud.list()).await??
+            } else {
+                cloud.list().await?
+            }
+        } else {
+            first?
+        };
+        self.recovery_attempted = false;
+        self.cold = false;
+        Ok(nodes)
+    }
+
     async fn flush_pending(&mut self) -> Result<()> {
         let cloud = self.cloud.as_ref().context("login required")?;
         self.retry_ack = true;
@@ -231,7 +291,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                     continue;
                 }
                 let key = path.file_stem().context("missing dispatch key")?;
-                save(&self.root.join("dispatch").join(key), &"completed", false)?;
+                save(&self.root.join("dispatch").join(key), &ack.status, false)?;
                 fs::remove_file(path)?;
             }
         }
@@ -283,14 +343,6 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 return Err(err);
             }
         };
-        cloud.sync(n, plan, &token).await?;
-        ensure!(
-            self.settings.workspace(&n.repo_slug) == Some(path),
-            "binding changed"
-        );
-        let result=self.host.call("host.agent.execute",json!({
-            "workspacePath":path,"prompt":n.prompt,"roleProfile":"developer","sandboxMode":"workspace-write"
-        })).await?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Execution {
@@ -298,7 +350,38 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             head_sha: Option<String>,
             output_summary: String,
         }
-        let execution: Execution = serde_json::from_value(result)?;
+        let attempt: Result<Execution> = async {
+            cloud.sync(n, plan, &token).await?;
+            ensure!(
+                self.settings.workspace(&n.repo_slug) == Some(path),
+                "binding changed"
+            );
+            let mut params =
+                json!({"workspacePath":path,"prompt":n.prompt,"sandboxMode":"workspace-write"});
+            if let Some(role) = self
+                .settings
+                .role_profile
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                params["roleProfile"] = json!(role);
+            } else if let Some(agent) = self
+                .settings
+                .agent_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                params["agentId"] = json!(agent);
+            }
+            let result = self.host.call("host.agent.execute", params).await?;
+            Ok(serde_json::from_value(result)?)
+        }
+        .await;
+        let execution = attempt.unwrap_or_else(|_| Execution {
+            exit_code: 1,
+            head_sha: None,
+            output_summary: "Dispatch failed during sync or host execution".into(),
+        });
         let ack = Completion {
             organization_id: n.organization_id.clone(),
             plan_id: n.plan_id.clone(),
@@ -315,23 +398,23 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         };
         let pending = self.root.join("pending").join(format!("{key}.json"));
         save(&pending, &(cloud.origin(), &ack), false)?;
-        if cloud.complete(&ack).await.is_err() {
-            self.retry_ack = true;
+        let completion = cloud.complete(&ack).await;
+        self.retry_ack |= completion.is_err();
+        if self.inbox.remove(key).is_some() {
+            self.persist_inbox(&self.inbox)?;
+        }
+        if completion.is_err() {
             tracing::warn!("completion pending");
             return Ok(());
         }
-        save(&intent, &"completed", false)?;
+        save(&intent, &ack.status, false)?;
         fs::remove_file(pending)?;
         Ok(())
     }
 
-    async fn refresh(&mut self) -> Result<()> {
-        let nodes = self
-            .cloud
-            .as_ref()
-            .context("login required")?
-            .list()
-            .await?;
+    async fn refresh(&mut self, cold: bool) -> Result<()> {
+        let nodes = self.nodes(cold).await?;
+        let mut changed = false;
         let mut next = BTreeMap::new();
         for node in nodes {
             let key = node.key();
@@ -357,25 +440,38 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 } else {
                     node.repo_slug.clone()
                 };
-                self.host
-                    .call(
-                        "host.notify.post",
-                        json!({"pluginId":PLUGIN_ID,"title":node.title,"body":body}),
-                    )
-                    .await?;
+                let sent = self.root.join("notified").join(format!(
+                    "{}-{key}",
+                    self.cloud.as_ref().context("login required")?.inbox_scope()
+                ));
+                if !sent.try_exists()? {
+                    self.host
+                        .call(
+                            "host.notify.post",
+                            json!({"pluginId":PLUGIN_ID,"title":node.title,"body":body}),
+                        )
+                        .await?;
+                    save(&sent, &true, false)?;
+                }
             }
-            next.insert(
-                key,
-                Card {
-                    repo_slug: node.repo_slug,
-                    title: node.title,
-                    status: node.status,
-                },
-            );
+            let card = Card {
+                repo_slug: node.repo_slug,
+                title: node.title,
+                status: node.status,
+            };
+            if self.inbox.get(&key) != Some(&card) {
+                self.inbox.insert(key.clone(), card.clone());
+                self.persist_inbox(&self.inbox)?;
+                changed = true;
+            }
+            next.insert(key, card);
         }
         if self.inbox != next {
             self.persist_inbox(&next)?;
             self.inbox = next;
+            changed = true;
+        }
+        if changed {
             self.publish().await?;
         }
         Ok(())
@@ -391,21 +487,15 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             .or_else(|| params["action"].as_str())
         {
             Some("auth.reload") => {
+                self.recovery_attempted = false;
                 self.connect(None).await?;
                 let auth = self.host.auth().await?;
                 self.connect(auth).await?;
             }
             Some("auth.set") => {
                 let auth = Auth::parse(&serde_json::to_vec(values)?)?;
-                let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&auth)?);
-                let result = self
-                    .host
-                    .call(
-                        "host.custody.set",
-                        json!({"ref":"mcp.auth","secretBase64":encoded}),
-                    )
-                    .await?;
-                ensure!(result["ok"] == true, "custody write rejected");
+                self.host.store_auth(&auth).await?;
+                self.recovery_attempted = false;
                 self.connect(Some(auth)).await?;
             }
             Some("auth.delete") => {
@@ -437,12 +527,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 let key = params["targetId"].as_str().context("target required")?;
                 // A card can outlive the plugin process. The session serializes this
                 // list with wake refreshes, and only the matching state root can run.
-                let nodes = self
-                    .cloud
-                    .as_ref()
-                    .context("login required")?
-                    .list()
-                    .await?;
+                let nodes = self.nodes(false).await?;
                 let n = nodes
                     .iter()
                     .find(|n| n.key() == key)
@@ -517,6 +602,7 @@ pub async fn serve<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             .context("plugin write root required")?;
         private_dir(&root)?;
         private_dir(&root.join("dispatch"))?;
+        private_dir(&root.join("notified"))?;
         private_dir(&root.join("pending"))?;
         let settings = match fs::read(root.join("settings.json")) {
             Ok(bytes) => {
@@ -545,6 +631,8 @@ pub async fn serve<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             watcher: None,
             signal: Arc::new(Notify::new()),
             retry_ack: false,
+            recovery_attempted: false,
+            cold: true,
         };
         let profiles = ["host-bridge", "declarative-ui"];
         session.host.write(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocol":{"major":1,"minimumMinor":0},
@@ -575,7 +663,13 @@ pub async fn serve<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                     let result=match method {
                         Some("extension.shutdown")=>Some(json!({"outcome":"stopped"})),
                         Some("extension.ready")=>Some(json!({"ready":true})),
-                        Some("ui.describe")=>Some(session.page()),
+                        Some("ui.describe")=>{
+                            if session.cold && session.cloud.is_some() && session.inbox.is_empty(){
+                                session.cold=false;
+                                if session.refresh(true).await.is_err(){tracing::warn!("cold inbox unavailable");}
+                            }
+                            Some(session.page())
+                        },
                         Some("ui.action")=>match session.action(&frame["params"]).await{
                             Ok(())=>Some(session.page()),
                             Err(_)=>None
@@ -592,15 +686,20 @@ pub async fn serve<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                     if method==Some("extension.shutdown"){break}
                 }
                 ()=session.signal.notified(),if session.cloud.is_some()=>{
-                    if session.refresh().await.is_err(){tracing::warn!("cloud node refresh incomplete")}
+                    if session.cloud.as_ref().is_some_and(|c|!c.rejected()) && session.refresh(false).await.is_err(){tracing::warn!("cloud node refresh incomplete")}
                 }
                 ()=&mut retry,if session.retry_ack=>{
                     if session.flush_pending().await.is_err(){
                         tracing::warn!("completion pending");
                         backoff=(backoff*2).min(60);
                     }else{backoff=1}
-                    retry.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(backoff));
+                    retry.as_mut().reset(tokio::time::Instant::now()+Duration::from_millis(backoff*1000+rand::random_range(0..=backoff*500)));
                 }
+            }
+            if session.cloud.as_ref().is_some_and(|c| c.rejected())
+                && session.recover().await.is_err()
+            {
+                tracing::warn!("wake paused until credentials change");
             }
         }
         Ok(())

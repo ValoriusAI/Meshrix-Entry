@@ -1309,14 +1309,12 @@ mod tests {
             stream.read_exact(&mut close_frame).unwrap();
             assert_eq!(close_frame[0], 0x88);
         });
+        // Loading platform root certificates is unrelated to the self-pipe wake latency.
+        let config = test_cfg(format!("http://{addr}"));
         let started = Instant::now();
-        let outcome = wait_for_wake_with_signal(
-            &test_cfg(format!("http://{addr}")),
-            &stop,
-            Some(&signal),
-            WakeSettings::default,
-        )
-        .unwrap();
+        let outcome =
+            wait_for_wake_with_signal(&config, &stop, Some(&signal), WakeSettings::default)
+                .unwrap();
         assert_eq!(outcome, WakeWaitOutcome::Stopped);
         assert!(
             started.elapsed() < Duration::from_secs(1),

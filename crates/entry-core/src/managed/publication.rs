@@ -363,12 +363,35 @@ fn is_protected_harvest_path(rel: &str) -> bool {
         .any(|part| part == ".git" || part == ".gitmodules" || part == "..")
 }
 
+fn is_injected_defense_hook_artifact(rel: &str, full_path: &Path) -> bool {
+    let norm = rel.trim_start_matches("./").replace('\\', "/");
+    if norm == ".opencode/plugins/ahe-defense.js" {
+        return std::fs::read_to_string(full_path).is_ok_and(|text| {
+            text.contains("@ahe-defense-managed") && text.contains("defense-hook")
+        });
+    }
+    if matches!(
+        norm.as_str(),
+        ".claude/settings.json"
+            | ".claude/settings.local.json"
+            | ".codex/hooks.json"
+            | ".gemini/settings.json"
+            | ".gemini/config/hooks.json"
+            | ".cursor/hooks.json"
+    ) {
+        if let Ok(text) = std::fs::read_to_string(full_path) {
+            return text.contains("defense-hook") && text.contains("--policy-file");
+        }
+    }
+    false
+}
+
 fn is_ignorable_untracked_junk(rel: &str, full_path: &Path) -> bool {
     let file_name = Path::new(rel)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if file_name == ".DS_Store" {
+    if file_name == ".DS_Store" || is_injected_defense_hook_artifact(rel, full_path) {
         return true;
     }
     #[cfg(unix)]

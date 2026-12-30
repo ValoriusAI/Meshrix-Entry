@@ -475,6 +475,33 @@ pub fn apply_mailbox_patch_in_worktree(
         })?,
     };
 
+    let tamper_policy = orditela_sdk::defense::SelfTamperPolicy::from_env()
+        .with_workspace_root(worktree_dir)
+        .with_path_resolver(|path| {
+            let mut cursor = path;
+            let mut tail = Vec::new();
+            loop {
+                if let Ok(canon) = std::fs::canonicalize(cursor) {
+                    let mut full = canon;
+                    for seg in tail.into_iter().rev() {
+                        full.push(seg);
+                    }
+                    return Some(full);
+                }
+                let name = cursor.file_name()?;
+                tail.push(name.to_os_string());
+                cursor = cursor.parent()?;
+            }
+        });
+    for rel in &validated.touched_paths {
+        if tamper_policy.check_path(rel).is_some() {
+            return Err(entry_error(
+                "mailbox_patch_invalid",
+                "Mailbox patch targets a protected hook, MCP, or defense configuration path.",
+            ));
+        }
+    }
+
     let before = inspect_worktree_git(worktree_dir)?;
     if !before.clean {
         return Err(entry_error(

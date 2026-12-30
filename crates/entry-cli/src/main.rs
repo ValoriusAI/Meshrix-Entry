@@ -187,7 +187,7 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     match &cli.command {
-        Command::Defense(cmd) => std::process::exit(cmd.run()),
+        Command::Defense(cmd) => std::process::exit(cmd.run(Some(&cli.bootstrap.data_dir()?))),
         Command::Managed { command } => tokio::runtime::Runtime::new()?.block_on(managed_ops::run(
             &cli.bootstrap.data_dir()?,
             cli.bootstrap.wrap_secret()?,

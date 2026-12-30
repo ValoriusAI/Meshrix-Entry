@@ -77,9 +77,24 @@ const OVERLAY_PROTECTED_PATHS: &[&str] = &[
     ".cursor",
     ".opencode",
     ".ahe",
+    ".mcp.json",
     ".git/config",
     ".git/objects/info",
     ".git/hooks",
+];
+
+const HOME_OVERLAY_PROTECTED_PATHS: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cursor",
+    ".config/opencode/plugins",
+    ".config/kilo/plugin",
+    ".config/devin",
+    ".commandcode",
+    ".copilot",
+    ".grok",
+    ".ahe",
 ];
 
 /// Workspace-relative literal files locked read-only inside writable roots.
@@ -777,6 +792,22 @@ impl PreparedSandbox {
             "XDG_CACHE_HOME".to_string(),
             a4aa::EnvValue::Literal(self.home_dir.join(".cache").to_string_lossy().into_owned()),
         );
+        if let Some(spool) = self.tmp_dir.parent() {
+            let policy_path = spool.join("runner/defense-policy.json");
+            if policy_path.is_file() {
+                set.insert(
+                    crate::managed::defense::DEFENSE_POLICY_PATH_ENV.to_string(),
+                    a4aa::EnvValue::Literal(policy_path.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        let gemini_sys_settings = self.home_dir.join(".gemini/settings.json");
+        if gemini_sys_settings.is_file() {
+            set.entry("GEMINI_CLI_SYSTEM_SETTINGS_PATH".to_string())
+                .or_insert_with(|| {
+                    a4aa::EnvValue::Literal(gemini_sys_settings.to_string_lossy().into_owned())
+                });
+        }
         set.insert(
             "MESHRIX_MANAGED_TASK".to_string(),
             a4aa::EnvValue::Literal("1".to_string()),
@@ -1433,12 +1464,16 @@ fn build_seatbelt_profile_internal(
     }
 
     if let Some(spool) = tmp_dir.parent() {
-        let shims = spool.join("runner/defense-shims");
-        if shims.is_dir() {
+        let runner_dir = spool.join("runner");
+        let shims = runner_dir.join("defense-shims");
+        let policy_file = runner_dir.join("defense-policy.json");
+        if shims.is_dir() || policy_file.is_file() {
             lines.push(format!(
                 "(allow file-read-metadata (literal \"{}\"))",
-                sbpl_escape(&spool.join("runner"))
+                sbpl_escape(&runner_dir)
             ));
+        }
+        if shims.is_dir() {
             lines.push(format!(
                 "(allow file-read* (subpath \"{}\"))",
                 sbpl_escape(&shims)
@@ -1448,14 +1483,43 @@ fn build_seatbelt_profile_internal(
                 sbpl_escape(&shims)
             ));
         }
-    }
-    for rel in OVERLAY_PROTECTED_PATHS {
-        let target = work_dir.join(rel);
-        if target.exists() {
+        if policy_file.is_file() {
             lines.push(format!(
-                "(deny file-write* (subpath \"{}\"))",
-                sbpl_escape(&target)
+                "(allow file-read* (literal \"{}\"))",
+                sbpl_escape(&policy_file)
             ));
+            lines.push(format!(
+                "(deny file-write* (literal \"{}\"))",
+                sbpl_escape(&policy_file)
+            ));
+        }
+        let spool_home = spool.join("home");
+        if spool_home.is_dir() {
+            for rel in HOME_OVERLAY_PROTECTED_PATHS {
+                let target = spool_home.join(rel);
+                if target.exists() {
+                    let canon = canonical_or_lexical(&target);
+                    lines.push(format!(
+                        "(deny file-write* (subpath \"{}\"))",
+                        sbpl_escape(&canon)
+                    ));
+                }
+            }
+        }
+    }
+    for overlay_root in [work_dir.to_path_buf(), work_dir.join("repo")] {
+        if !overlay_root.is_dir() {
+            continue;
+        }
+        for rel in OVERLAY_PROTECTED_PATHS {
+            let target = overlay_root.join(rel);
+            if target.exists() {
+                let canon = canonical_or_lexical(&target);
+                lines.push(format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    sbpl_escape(&canon)
+                ));
+            }
         }
     }
     // Highest-precedence self-escalation lock:
@@ -1715,15 +1779,60 @@ fn build_bwrap_args_internal(
             let s = shims.to_string_lossy().into_owned();
             args.extend(["--ro-bind".into(), s.clone(), s]);
         }
-    }
-    for rel in OVERLAY_PROTECTED_PATHS {
-        let target = work_dir.join(rel);
-        if target
-            .symlink_metadata()
-            .is_ok_and(|meta| !meta.is_symlink())
-        {
-            let s = target.to_string_lossy().into_owned();
+        let policy_file = spool.join("runner/defense-policy.json");
+        if policy_file.is_file() {
+            let s = policy_file.to_string_lossy().into_owned();
             args.extend(["--ro-bind".into(), s.clone(), s]);
+        }
+        let spool_home = spool.join("home");
+        if spool_home.is_dir() {
+            for rel in HOME_OVERLAY_PROTECTED_PATHS {
+                let target = spool_home.join(rel);
+                if target
+                    .symlink_metadata()
+                    .is_ok_and(|meta| !meta.is_symlink())
+                {
+                    let s = target.to_string_lossy().into_owned();
+                    args.extend(["--ro-bind".into(), s.clone(), s]);
+                }
+            }
+            if let Some(real_home) = home_dir() {
+                for rel in [
+                    ".codex/hooks.json",
+                    ".claude/settings.json",
+                    ".config/opencode/plugins/ahe-defense.js",
+                    ".config/kilo/plugin/ahe-defense.js",
+                    ".cursor/hooks.json",
+                ] {
+                    let src = spool_home.join(rel);
+                    let dst = real_home.join(rel);
+                    if src.is_file()
+                        && family_allowed_by_policy(rel, agent_policy)
+                        && dst.parent().is_some_and(Path::is_dir)
+                    {
+                        args.extend([
+                            "--ro-bind".into(),
+                            src.to_string_lossy().into_owned(),
+                            dst.to_string_lossy().into_owned(),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+    for overlay_root in [work_dir.to_path_buf(), work_dir.join("repo")] {
+        if !overlay_root.is_dir() {
+            continue;
+        }
+        for rel in OVERLAY_PROTECTED_PATHS {
+            let target = overlay_root.join(rel);
+            if target
+                .symlink_metadata()
+                .is_ok_and(|meta| !meta.is_symlink())
+            {
+                let s = target.to_string_lossy().into_owned();
+                args.extend(["--ro-bind".into(), s.clone(), s]);
+            }
         }
     }
     // Lock self-escalation paths: full lock inside bound host workspaces
