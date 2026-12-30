@@ -6,7 +6,7 @@ pub use orditela_sdk::defense::{
 };
 use std::path::{Path, PathBuf};
 
-/// Environment variable pointing `defense-hook` at a read-only serialized
+/// Environment variable pointing hooks and shims at a read-only serialized
 /// [`CommandDefensePolicy`] or `managed.config.json` file.
 pub const DEFENSE_POLICY_PATH_ENV: &str = "ORDITELA_DEFENSE_POLICY_PATH";
 
@@ -30,36 +30,81 @@ pub(crate) fn check_launch(
     enforce(defense::evaluate_process_spawn(policy, program, args))
 }
 
-fn load_configured_hook_policy(
+/// Resolve the policy once so the hook protects the same file it read.
+#[derive(Default)]
+pub(super) struct LocalDefense {
+    pub policy: CommandDefensePolicy,
+    path: Option<PathBuf>,
+}
+
+pub(super) fn load_configured_policy(
     explicit: Option<&Path>,
     data_dir: Option<&Path>,
-) -> Result<CommandDefensePolicy> {
+) -> Result<LocalDefense> {
     let env = std::env::var_os(DEFENSE_POLICY_PATH_ENV)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
     let file = explicit.or(env.as_deref());
-    let path = match file.or(data_dir) {
-        Some(path) if file.is_some() && !path.is_dir() => path.to_path_buf(),
-        Some(root) => super::config::managed_dir(root).join("managed.config.json"),
-        None => return Ok(CommandDefensePolicy::default()),
+    let path = match file {
+        Some(path) if !path.is_dir() => path.to_owned(),
+        Some(root) => super::config::config_path(root),
+        None => match data_dir {
+            Some(root) => super::config::config_path(root),
+            None => return Ok(LocalDefense::default()),
+        },
     };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let source = match crate::private_fs::open_owned_file(&path) {
+        Ok(source) => source,
         Err(e) if file.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CommandDefensePolicy::default())
+            return Ok(LocalDefense::default())
         }
         Err(e) => return Err(e.into()),
     };
-    let invalid =
-        |e| entry_error("managed_defense_failed", "Invalid hook configuration").caused_by(e);
-    let mut doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
-    if doc.get("security").is_some() || file.is_none() {
-        let Some(sub) = doc.pointer_mut("/security/commandDefense") else {
-            return Ok(CommandDefensePolicy::default());
-        };
-        doc = sub.take();
+    // Deserialize directly to retain duplicate-key checks. A complete managed
+    // profile may omit the security section when all its settings are defaults.
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum PolicyDocument {
+        Standalone(
+            #[serde(deserialize_with = "super::config::settings_object")] CommandDefensePolicy,
+        ),
+        Managed {
+            #[serde(deserialize_with = "super::config::settings_object")]
+            security: super::config::ManagedSecuritySettings,
+        },
+        Profile(
+            #[serde(deserialize_with = "super::config::settings_object")]
+            Box<super::config::ManagedConfig>,
+        ),
     }
-    serde_json::from_value(doc).map_err(invalid)
+    let doc = serde_json::from_reader(std::io::BufReader::new(source)).map_err(|e| {
+        entry_error("managed_defense_failed", "Invalid defense policy").caused_by(e)
+    })?;
+    let policy = match doc {
+        PolicyDocument::Standalone(policy) => policy,
+        PolicyDocument::Managed { security } => security.command_defense,
+        PolicyDocument::Profile(config) => config.security.command_defense,
+    };
+    Ok(LocalDefense {
+        policy,
+        path: Some(path),
+    })
+}
+
+/// The sandbox exposes only this per-task snapshot, never the managed config.
+#[cfg(feature = "local-agent-runtime")]
+pub(crate) fn write_policy_snapshot(
+    plan: &crate::sandbox::SandboxPlan,
+    policy: &CommandDefensePolicy,
+) -> Result<PathBuf> {
+    let runner_dir = plan.spool_dir.join("runner");
+    crate::private_fs::ensure_owned_dir(&plan.data_dir, &runner_dir)?;
+    let path = runner_dir.join("defense-policy.json");
+    let bytes = serde_json::to_vec(policy).map_err(|e| {
+        entry_error("managed_defense_failed", "Cannot serialize defense policy").caused_by(e)
+    })?;
+    crate::private_fs::private_write_atomic(&path, &bytes)?;
+    Ok(path)
 }
 
 #[cfg(feature = "local-agent-runtime")]
@@ -88,21 +133,19 @@ impl DefenseCommand {
         use std::io::Read;
         match self {
             Self::DefenseShim { tool, args } => {
-                // Line 4 (`PATH` defense shim) enforces binary-immutable high-risk
-                // rules ONLY (`enabled: false` for low-risk `require_trash_for_deletes`,
-                // matching standalone `orditela-defense`) so `requireTrashForDeletes: false`
-                // and build-tool scratch cleanups work while catastrophic wipes,
-                // reverse tunnels, credential exfiltration, and self-tamper stay blocked.
-                let shim_policy = CommandDefensePolicy {
-                    enabled: false,
-                    ..CommandDefensePolicy::default()
+                let local = match load_configured_policy(None, data_dir) {
+                    Ok(local) => local,
+                    Err(_) => {
+                        eprintln!("Invalid defense policy");
+                        return 126;
+                    }
                 };
                 let tool_args = if args.first().is_some_and(|a| a == "--") {
                     &args[1..]
                 } else {
                     args.as_slice()
                 };
-                match defense::execute_defense_shim(&shim_policy, tool, tool_args) {
+                match defense::execute_defense_shim(&local.policy, tool, tool_args) {
                     Ok(status) => status,
                     Err(defense::DefenseError::Blocked { code, .. }) => {
                         eprintln!("{code}");
@@ -119,7 +162,7 @@ impl DefenseCommand {
                 workspace_root,
                 policy_file,
             } => {
-                let policy = match load_configured_hook_policy(policy_file.as_deref(), data_dir) {
+                let local = match load_configured_policy(policy_file.as_deref(), data_dir) {
                     Ok(p) => p,
                     Err(_) => {
                         let outcome = defense::render_hook_outcome(
@@ -136,8 +179,8 @@ impl DefenseCommand {
                     Ok(_) => hook(
                         harness,
                         workspace_root.as_deref(),
-                        policy_file.as_deref(),
-                        &policy,
+                        local.path.as_deref(),
+                        &local.policy,
                         &input,
                     ),
                     Err(_) => {
@@ -394,7 +437,7 @@ mod tests {
             br#"{"security":{"commandDefense":{"requireTrashForDeletes":false}}}"#,
         )
         .unwrap();
-        let policy = load_configured_hook_policy(Some(&cfg), None).unwrap();
+        let policy = load_configured_policy(Some(&cfg), None).unwrap().policy;
         assert!(policy.evaluate_runtime("rm file").is_allowed());
         assert!(policy.evaluate_runtime("rm -rf /").is_high_risk());
         #[cfg(feature = "local-agent-runtime")]
@@ -422,6 +465,31 @@ mod tests {
             assert!(!repo.join(".codex").exists());
         }
     }
+    #[test]
+    fn policy_documents_require_unambiguous_named_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("policy.json");
+        for invalid in [
+            r#"{"enabled":true,"enabled":false}"#,
+            r#"{"security":{"commandDefense":{"enabled":true,"enabled":false}}}"#,
+            r#"{"security":{"commandDefense":[false]}}"#,
+            r#"{"security":null}"#,
+            r#"[false]"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                load_configured_policy(Some(&path), None).is_err(),
+                "{invalid}"
+            );
+        }
+        let config = crate::managed::config::ManagedConfig::default();
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(load_configured_policy(Some(&path), None)
+            .unwrap()
+            .policy
+            .is_default());
+    }
+
     #[test]
     fn direct_delete_ignores_command_fragments_in_prose() {
         let policy = CommandDefensePolicy::default();

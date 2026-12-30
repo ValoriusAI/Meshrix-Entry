@@ -1249,6 +1249,7 @@ fn build_stage_prompt(
 }
 
 async fn invoke_gate_helper(
+    policy: &super::defense::CommandDefensePolicy,
     executable: &str,
     args: &[String],
     extra_env: &BTreeMap<String, String>,
@@ -1256,7 +1257,7 @@ async fn invoke_gate_helper(
     timeout_secs: Option<u64>,
     error_prefix: &str,
 ) -> Result<Value> {
-    super::defense::check_launch(&Default::default(), executable, args)?;
+    super::defense::check_launch(policy, executable, args)?;
     let mut cmd = tokio::process::Command::new(executable);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
@@ -1388,6 +1389,7 @@ async fn run_privacy_gate_stage(
     let repo_dir_str = params.worktree_dir.to_string_lossy().into_owned();
 
     let receipt_envelope = invoke_gate_helper(
+        &params.config.security.command_defense,
         executable,
         &settings.args,
         &settings.env,
@@ -1538,6 +1540,7 @@ async fn run_approval_publish_stage(
     } else if let Some(ref executable) = settings.command {
         let repo_dir_str = params.worktree_dir.to_string_lossy().into_owned();
         invoke_gate_helper(
+            &params.config.security.command_defense,
             executable,
             &settings.args,
             &settings.env,

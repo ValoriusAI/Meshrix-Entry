@@ -1,5 +1,5 @@
 //! Focused execution and seal-verification bridge over `virtual-agent` (`0.2.0`),
-//! `agents-with-profiles` (`0.3.0`), and `ahe` (`0.2.0`).
+//! `agents-with-profiles` (`0.3.0`), and `ahe` (`0.3.1`).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -901,14 +901,7 @@ impl AgentExecutor for VirtualSelectorExecutor {
                 ).map_err(runner_error)?;
                 let exe = std::env::current_exe()?;
                 runner.install_path_shims(&exe, "defense-shim").map_err(runner_error)?;
-                let runner_dir = plan.spool_dir.join("runner");
-                crate::private_fs::ensure_owned_dir(&plan.data_dir, &runner_dir)?;
-                let policy_file = runner_dir.join("defense-policy.json");
-                let policy_bytes = serde_json::to_vec(&security.defense).map_err(|e| {
-                    entry_error("managed_defense_failed", "Cannot serialize defense policy")
-                        .caused_by(e)
-                })?;
-                crate::private_fs::private_write_atomic(&policy_file, &policy_bytes)?;
+                let policy_file = defense::write_policy_snapshot(plan, &security.defense)?;
                 let work = plan.scratch_work_dir();
                 let spool_home = plan.spool_dir.join("home");
                 crate::private_fs::ensure_owned_dir(&plan.data_dir, &work)?;

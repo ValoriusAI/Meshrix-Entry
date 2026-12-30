@@ -27,6 +27,7 @@ use tokio::io::AsyncReadExt;
 use crate::custody::{select_custody_adapter, CustodyOptions, CustodyPreference};
 
 use super::config::{PublicationBridgeSettings, DEFAULT_PUBLICATION_CREDENTIAL_ENV};
+use super::defense::{self, CommandDefensePolicy};
 
 const PROTECTED_BRANCHES: &[&str] = &["main", "master", "release", "stable", "nightly"];
 pub const MAX_REPLY_BYTES: u64 = 64 * 1024;
@@ -2254,8 +2255,13 @@ pub async fn publish_scratch_repo(
     repo: &ScratchRepoState,
     device_credential: Option<&str>,
 ) -> PublicationOutcome {
+    let local = match defense::load_configured_policy(None, None) {
+        Ok(local) => local,
+        Err(_) => return failed(repo, "managed_defense_failed", "Invalid defense policy"),
+    };
     publish_with_deadline(
         settings,
+        &local.policy,
         repo,
         device_credential,
         || settings.timeout_secs,
@@ -2266,6 +2272,7 @@ pub async fn publish_scratch_repo(
 
 pub(super) async fn publish_with_deadline(
     settings: &PublicationBridgeSettings,
+    policy: &CommandDefensePolicy,
     repo: &ScratchRepoState,
     device_credential: Option<&str>,
     timeout_secs: impl FnOnce() -> Option<u64>,
@@ -2273,6 +2280,7 @@ pub(super) async fn publish_with_deadline(
 ) -> PublicationOutcome {
     publish_with_watchdog(
         settings,
+        policy,
         repo,
         device_credential,
         timeout_secs,
@@ -2284,6 +2292,7 @@ pub(super) async fn publish_with_deadline(
 
 pub(crate) async fn publish_with_watchdog(
     settings: &PublicationBridgeSettings,
+    policy: &CommandDefensePolicy,
     repo: &ScratchRepoState,
     device_credential: Option<&str>,
     timeout_secs: impl FnOnce() -> Option<u64>,
@@ -2330,7 +2339,7 @@ pub(crate) async fn publish_with_watchdog(
             "no publisher configured",
         );
     };
-    if super::defense::check_launch(&Default::default(), executable, &settings.args).is_err() {
+    if defense::check_launch(policy, executable, &settings.args).is_err() {
         return failed(
             repo,
             "managed_task_quarantined",
@@ -3281,6 +3290,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_publisher_obeys_local_blocked_patterns_before_spawn() {
+        let (tmp, repo) = make_scratch_repo("feature/local-policy", true);
+        let state = inspect_scratch_repo(tmp.path()).unwrap();
+        let settings = stub_publisher(
+            tmp.path(),
+            r#"echo ran > "$MESHRIX_PUBLICATION_REPO_DIR/launched""#,
+        );
+        let policy = CommandDefensePolicy {
+            blocked_patterns: vec!["publisher stub".into()],
+            ..Default::default()
+        };
+        let outcome =
+            publish_with_deadline(&settings, &policy, &state, None, || None, || false).await;
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("managed_task_quarantined")
+        );
+        assert!(!repo.join("launched").exists());
+    }
+
+    #[tokio::test]
     async fn cancellation_at_deadline_sampling_prevents_publisher_spawn() {
         let header =
             parse_dispatch_repo_header_from_input(&json!({"workContext": work_context()})).unwrap();
@@ -3303,6 +3333,7 @@ mod tests {
         let (cancel, _) = tokio::sync::watch::channel(false);
         let outcome = publish_with_deadline(
             &settings,
+            &CommandDefensePolicy::default(),
             &state,
             None,
             || {
@@ -4132,8 +4163,16 @@ printf '{"status":"published","commitSha":"%s"}\n' "$MESHRIX_PUBLICATION_COMMIT_
             watch_host_dirs: false,
             extra_watch_dirs: Vec::new(),
         };
-        let outcome =
-            publish_with_watchdog(&settings, &state, None, || None, watchdog, || false).await;
+        let outcome = publish_with_watchdog(
+            &settings,
+            &CommandDefensePolicy::default(),
+            &state,
+            None,
+            || None,
+            watchdog,
+            || false,
+        )
+        .await;
         assert_eq!(outcome.status, "published", "{outcome:?}");
 
         // 2. Slow silent publisher (zero stdout/stderr until end) that appends to an
@@ -4169,8 +4208,16 @@ printf '{{"status":"published","commitSha":"%s"}}\n' "$MESHRIX_PUBLICATION_COMMI
             watch_host_dirs: false,
             extra_watch_dirs: vec![activity_dir],
         };
-        let outcome2 =
-            publish_with_watchdog(&settings2, &state2, None, || None, watchdog2, || false).await;
+        let outcome2 = publish_with_watchdog(
+            &settings2,
+            &CommandDefensePolicy::default(),
+            &state2,
+            None,
+            || None,
+            watchdog2,
+            || false,
+        )
+        .await;
         assert_eq!(outcome2.status, "published", "{outcome2:?}");
     }
 
@@ -4201,8 +4248,16 @@ exec sleep 60
             watch_host_dirs: false,
             extra_watch_dirs: Vec::new(),
         };
-        let outcome =
-            publish_with_watchdog(&settings, &state, None, || None, watchdog, || false).await;
+        let outcome = publish_with_watchdog(
+            &settings,
+            &CommandDefensePolicy::default(),
+            &state,
+            None,
+            || None,
+            watchdog,
+            || false,
+        )
+        .await;
         assert_eq!(outcome.status, "failed", "{outcome:?}");
         assert_eq!(outcome.error_code.as_deref(), Some("publication_stalled"));
         assert!(

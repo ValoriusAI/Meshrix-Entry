@@ -164,19 +164,27 @@ Orditela `core-runner` (`orditela-sdk` + `orditela-defense` backed by the
 shared zero-I/O leaf crate `aor-defense-core`) inspects inbound assignments,
 gates ACP and RPC permissions, and checks launch arguments. The Agent inherits
 the real user environment with explicit internal credential exclusions. Entry
-mounts `ahe` (`0.3.0`) `PreToolUse` defense hooks in the workspace and prepends
+mounts `ahe` (`0.3.1`) `PreToolUse` defense hooks in the workspace and prepends
 read-only (`0555`) command shims to `PATH`. The headless `defense-hook` and
-`defense-shim` subcommands run before device initialization. Local
-`commandDefense` options govern only low-risk preferences; binary-immutable
-high-risk violations remain blocked even when `enabled` is set to `false`.
+`defense-shim` subcommands run before device initialization.
+
+Set `security.commandDefense` in `managed/managed.config.json` under the data
+directory to configure local execution, including privacy and approval gates
+and the publisher. For example, `{"requireTrashForDeletes":false}` permits
+ordinary local deletes. High-risk rules and the inbound cloud ban on direct
+deletes remain in force even with `enabled` set to `false`.
+
+Headless hooks and shims read `ORDITELA_DEFENSE_POLICY_PATH` before the managed
+configuration. The hook's `--policy-file` takes precedence over both. The file
+can hold a standalone policy or the managed configuration. Invalid policies
+and missing explicit files block execution. Sandboxed tasks receive a read-only
+copy of the policy without the rest of the managed configuration.
 
 ## Build
 
-Workspace manifests declare standard SemVer crate versions (`orditela-sdk`
-`0.1.0` with `core-runner`, `ahe` `0.3.0`, and `aor-defense-core` `0.1.0`),
-with relative workspace-root `[patch.crates-io]` overrides to sibling
-checkouts (`../../Orditela/crates/*`, `../../Silverboom/*`) for local
-pre-publish builds.
+The lockfile resolves `orditela-sdk` (with `core-runner`) and its Orditela
+dependencies at `0.1.1`, `ahe` at `0.3.1`, and `aor-defense-core` at `0.1.1`
+from crates.io.
 
 ```sh
 cargo build --release --bins

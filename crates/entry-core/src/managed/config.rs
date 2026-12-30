@@ -188,7 +188,7 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 
 // Serde's derived struct visitor also accepts positional sequences. Require
 // named settings without losing duplicate-key detection to a JSON value map.
-fn settings_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+pub(super) fn settings_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -233,6 +233,7 @@ pub struct ManagedSecuritySettings {
     /// Local command-interception policy, editable by the device operator.
     #[serde(
         default,
+        deserialize_with = "settings_object",
         skip_serializing_if = "super::defense::CommandDefensePolicy::is_default"
     )]
     pub command_defense: super::defense::CommandDefensePolicy,
@@ -553,7 +554,11 @@ pub struct ManagedConfig {
     )]
     pub wake: WakeSettings,
     /// Controlled execution, sandbox, approval and signature pins.
-    #[serde(default, skip_serializing_if = "ManagedSecuritySettings::is_default")]
+    #[serde(
+        default,
+        deserialize_with = "settings_object",
+        skip_serializing_if = "ManagedSecuritySettings::is_default"
+    )]
     pub security: ManagedSecuritySettings,
     /// Pull-only mailbox retention, polling and quarantine controls.
     #[serde(default, skip_serializing_if = "MailboxSettings::is_default")]

@@ -598,9 +598,11 @@ pub(super) fn assess_permission_risk_with_scratch(
     check_command_string(&prompt.tool_call.title, &mut reasons);
     for option in &prompt.options {
         check_command_string(&option.name, &mut reasons);
-        if CommandDefensePolicy::default()
-            .evaluate_runtime(&option.name)
-            .is_high_risk()
+        if !orditela_sdk::defense::evaluate_high_risk(
+            defense::DefenseContext::RuntimeExecution,
+            &option.name,
+        )
+        .is_empty()
         {
             reasons.insert("high_risk_command".to_string());
         }
@@ -1887,13 +1889,19 @@ impl Lane {
             shielded_read_paths: shielded,
             build_cache_dir: None,
         };
-        let (prepared_sandbox, shims) = self
+        let policy = self.config.security.command_defense.clone();
+        let (prepared_sandbox, shims, policy_file) = self
             .blocking(move || {
                 let mut runner = sandbox_plan.runner(PathBuf::new())?;
+                let policy_file = defense::write_policy_snapshot(&sandbox_plan, &policy)?;
                 let shims = runner
                     .install_path_shims(&std::env::current_exe()?, "defense-shim")
                     .map_err(defense::runner_error)?;
-                Ok((crate::sandbox::prepare_sandbox(&sandbox_plan)?, shims))
+                Ok((
+                    crate::sandbox::prepare_sandbox(&sandbox_plan)?,
+                    shims,
+                    policy_file,
+                ))
             })
             .await?;
         let effective_cwd = match (&workspace, &configured_cwd) {
@@ -1910,6 +1918,7 @@ impl Lane {
         command
             .env("PATH", path)
             .env(orditela_sdk::defense::ORDITELA_DEFENSE_SHIM_DIR_ENV, shims)
+            .env(defense::DEFENSE_POLICY_PATH_ENV, policy_file)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -2197,6 +2206,7 @@ impl Lane {
         };
         let outcome = publication::publish_with_deadline(
             &self.config.publication,
+            &self.config.security.command_defense,
             &repo,
             self.transport.device_credential(),
             || self.live_config.current().publication.timeout_secs,

@@ -103,6 +103,16 @@ fn managed_child_fixture() {
             let chunk = "x".repeat(300 * 1024);
             print!("{chunk}");
         }
+        Ok("defense-policy") => {
+            let path = std::env::var_os(super::defense::DEFENSE_POLICY_PATH_ENV).unwrap();
+            let policy: super::defense::CommandDefensePolicy =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(policy.evaluate_runtime("rm scratch").is_allowed());
+            assert!(policy
+                .evaluate_runtime("restricted-local-tool")
+                .is_blocked());
+            println!("policy checked");
+        }
         Ok("env") => {
             println!(
                 "MARKER={}",
@@ -1445,6 +1455,30 @@ async fn managed_e2e_enroll_poll_start_execute_complete() {
         .unwrap()
         .contains("{\"text\":\"hello\"}"));
     assert!(!server.hits("/api/endpoints/worker/start").is_empty());
+}
+
+#[tokio::test]
+async fn managed_command_reads_only_the_task_defense_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::start(Arc::new(|path: &str, body: &Value| match path {
+        "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.child")),
+        _ => (200, json!({"ok": true})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.security.command_defense.require_trash_for_deletes = false;
+    config.security.command_defense.blocked_patterns = vec!["restricted-local-tool".into()];
+    config.commands = vec![command_spec("defense-policy")];
+    runtime(dir.path(), &config)
+        .execute_assignment(&assignment(json!({})))
+        .await
+        .unwrap();
+    let outcomes = server.hits("/api/endpoints/worker/complete");
+    assert_eq!(outcomes[0]["state"], "succeeded");
+    assert!(outcomes[0]["result"]["stdout"]["preview"]
+        .as_str()
+        .unwrap()
+        .contains("policy checked"));
 }
 
 #[tokio::test]
@@ -7418,6 +7452,8 @@ async fn pull_time_command_defense_quarantines_without_spawning_and_emits_event(
         marker.to_string_lossy().into_owned(),
     );
     config.commands = vec![spec];
+    config.security.command_defense.require_trash_for_deletes = false;
+    config.security.command_defense.allowed_overrides = vec!["rm".into()];
     config.security.command_defense.blocked_patterns = vec!["frobnicate-now".to_string()];
     let rt = runtime(dir.path(), &config);
     let mut rx = rt.control_handle().subscribe();
