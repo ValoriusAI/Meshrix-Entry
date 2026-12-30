@@ -85,7 +85,7 @@ fn is_protected_branch(branch: &str) -> bool {
 
 // Inspection and bundle recovery are strictly local. In particular a missing
 // object in a partial clone must never trigger a fetch using host credentials.
-pub(super) fn local_git() -> Command {
+pub(crate) fn local_git() -> Command {
     let mut cmd = Command::new("git");
     #[cfg(windows)]
     {
@@ -2307,6 +2307,13 @@ pub(crate) async fn publish_with_watchdog(
             "no publisher configured",
         );
     };
+    if super::defense::check_launch(&Default::default(), executable, &settings.args).is_err() {
+        return failed(
+            repo,
+            "managed_task_quarantined",
+            "Publisher rejected by local defense",
+        );
+    }
     let custody_credential = if let Some(reference) = &settings.credential_custody_ref {
         let Some(credential) = load_publication_credential(reference.clone()).await else {
             return failed(

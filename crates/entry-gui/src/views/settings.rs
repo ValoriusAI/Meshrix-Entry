@@ -7,8 +7,7 @@ use crate::app::EntryWorkspace;
 use crate::assets::icons;
 use crate::theme::{
     action_button, chrome_icon_button, divider, field_label, kv_row, mono_font_family,
-    section_title, status_capsule, toggle_switch, ButtonVariant, CapsuleTone, ThemePreference,
-    ThemeTokens,
+    section_title, status_capsule, ButtonVariant, CapsuleTone, ThemePreference, ThemeTokens,
 };
 use crate::worker::WorkerCommand;
 
@@ -230,9 +229,6 @@ pub fn render_settings_panel(
                     true,
                 ))
                 .child(divider(t))
-                .child(section_title(t, "LicoUp 协同与平滑交接"))
-                .child(render_coordination_section(ws, t, cx))
-                .child(divider(t))
                 .child(section_title(t, "运行日志"))
                 .child(
                     div()
@@ -247,127 +243,4 @@ pub fn render_settings_panel(
                 ),
         )
         .into_any_element()
-}
-
-fn render_coordination_section(
-    ws: &EntryWorkspace,
-    t: &ThemeTokens,
-    cx: &mut Context<EntryWorkspace>,
-) -> AnyElement {
-    let peer_online = ws.snapshot.licoup_peer.is_some();
-    let carrier_owner = if ws.snapshot.gui_owns_runtime || ws.snapshot.status.running {
-        "独立版 Meshrix Entry"
-    } else if ws
-        .snapshot
-        .licoup_peer
-        .as_ref()
-        .is_some_and(|p| p.carrier_active)
-    {
-        "LicoUp 插件"
-    } else {
-        "未连接"
-    };
-    let auto_forward = ws.snapshot.coordination.auto_forward_to_licoup;
-    let auto_takeover = ws.snapshot.coordination.auto_takeover_by_licoup;
-
-    let mut box_col = div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(field_label(t, "LicoUp 插件状态"))
-                .child(status_capsule(
-                    t,
-                    if peer_online {
-                        CapsuleTone::Active
-                    } else {
-                        CapsuleTone::Neutral
-                    },
-                    if peer_online {
-                        "LicoUp 插件在线"
-                    } else {
-                        "未连接"
-                    },
-                )),
-        )
-        .child(kv_row(t, "当前连接持有者", carrier_owner, false))
-        .child(kv_row(
-            t,
-            "协同版本",
-            format!("rev {}", ws.snapshot.coordination.revision),
-            true,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(11.5))
-                        .text_color(t.fg)
-                        .child("自动将任务转发给 LicoUp 执行（停用内置底层实现）"),
-                )
-                .child(
-                    toggle_switch("coord-auto-forward-toggle", t, auto_forward).on_click(
-                        cx.listener(move |this, _, _, _cx| {
-                            this.send_cmd(WorkerCommand::SetCoordinationFlags {
-                                auto_takeover_by_licoup: None,
-                                auto_forward_to_licoup: Some(!auto_forward),
-                            });
-                        }),
-                    ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(11.5))
-                        .text_color(t.fg)
-                        .child("允许 LicoUp 启动插件时自动平滑接管连接"),
-                )
-                .child(
-                    toggle_switch("coord-auto-takeover-toggle", t, auto_takeover).on_click(
-                        cx.listener(move |this, _, _, _cx| {
-                            this.send_cmd(WorkerCommand::SetCoordinationFlags {
-                                auto_takeover_by_licoup: Some(!auto_takeover),
-                                auto_forward_to_licoup: None,
-                            });
-                        }),
-                    ),
-                ),
-        );
-
-    if ws.snapshot.gui_owns_runtime && peer_online {
-        box_col = box_col.child(
-            action_button(
-                "coord-handoff-btn",
-                t,
-                "立即移交连接给 LicoUp",
-                Some(icons::CHECK),
-                ButtonVariant::Secondary,
-                ws.snapshot.stopping_runtime,
-            )
-            .on_click(cx.listener(|this, _, _, _cx| {
-                this.send_cmd(WorkerCommand::HandoffToLicoup);
-            })),
-        );
-    }
-
-    box_col.into_any_element()
 }

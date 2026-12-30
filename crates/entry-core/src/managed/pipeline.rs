@@ -40,9 +40,6 @@ use crate::sandbox::{SandboxMode, SandboxPlan};
 use super::config::{
     ensure_managed_root, managed_dir, ApprovalGateSettings, ManagedConfig, PrivacyGateSettings,
 };
-use super::coordination::{
-    forward_stage_to_peer, load_coordination, probe_peer, CoordinationPeerKind, ForwardStageRequest,
-};
 use super::mailbox::{now_epoch_ms, MailboxItemKind, MailboxStore};
 use super::policy_v2::{
     check_dispatch_against_policy, compute_endpoint_policy_digest, valid_candidate_branch_ref,
@@ -623,21 +620,6 @@ impl PipelineExecutionParams<'_> {
 pub async fn execute_or_resume_pipeline(
     params: PipelineExecutionParams<'_>,
 ) -> Result<PipelineLedgerRecord> {
-    execute_or_resume_pipeline_inner(params, cfg!(feature = "local-agent-runtime")).await
-}
-
-/// Execute or resume a `meshrix.policy.v2` pipeline directly through the
-/// caller-supplied `AgentDirectory` without peer forwarding.
-pub async fn execute_or_resume_pipeline_direct(
-    params: PipelineExecutionParams<'_>,
-) -> Result<PipelineLedgerRecord> {
-    execute_or_resume_pipeline_inner(params, false).await
-}
-
-async fn execute_or_resume_pipeline_inner(
-    params: PipelineExecutionParams<'_>,
-    allow_peer_forwarding: bool,
-) -> Result<PipelineLedgerRecord> {
     ensure_managed_root(params.data_dir)?;
     let now_ms = now_epoch_ms();
 
@@ -686,19 +668,18 @@ async fn execute_or_resume_pipeline_inner(
         ));
     }
 
-    let forwarding_active = allow_peer_forwarding
-        && load_coordination(params.data_dir)
-            .map(|c| c.auto_forward_to_licoup)
-            .unwrap_or(false)
-        && probe_peer(params.data_dir, CoordinationPeerKind::LicoupPlugin)
-            .await
-            .is_some();
-
+    if let Some(payload) = &dispatch.parameters {
+        super::defense::enforce(super::defense::evaluate_json(
+            &params.config.security.command_defense,
+            super::defense::DefenseContext::InboundCloud,
+            payload,
+        ))?;
+    }
     // Fail closed on Virtual-Agent registry seal tampering before any local stage runs.
     #[cfg(feature = "local-agent-runtime")]
     let va_home = params.virtual_agent_home();
     #[cfg(feature = "local-agent-runtime")]
-    if !forwarding_active && policy.sandbox_posture.verify_registry_seal {
+    if policy.sandbox_posture.verify_registry_seal {
         verify_virtual_agent_seal(&va_home)?;
     }
 
@@ -776,12 +757,11 @@ async fn execute_or_resume_pipeline_inner(
 
         // Re-verify Virtual-Agent custody seal before EVERY local stage execution.
         #[cfg(feature = "local-agent-runtime")]
-        if !forwarding_active
-            && (policy.sandbox_posture.verify_registry_seal
-                || matches!(
-                    stage.kind,
-                    EndpointStageKind::Worker | EndpointStageKind::Verifier
-                ))
+        if policy.sandbox_posture.verify_registry_seal
+            || matches!(
+                stage.kind,
+                EndpointStageKind::Worker | EndpointStageKind::Verifier
+            )
         {
             if let Err(err) = verify_virtual_agent_seal(&va_home) {
                 return fail_stage(
@@ -812,28 +792,10 @@ async fn execute_or_resume_pipeline_inner(
 
         let stage_res = match stage.kind {
             EndpointStageKind::Worker => {
-                run_agent_stage(
-                    &params,
-                    &policy,
-                    &dispatch,
-                    stage,
-                    &mut ledger,
-                    false,
-                    forwarding_active,
-                )
-                .await
+                run_agent_stage(&params, &policy, &dispatch, stage, &mut ledger, false).await
             }
             EndpointStageKind::Verifier => {
-                run_agent_stage(
-                    &params,
-                    &policy,
-                    &dispatch,
-                    stage,
-                    &mut ledger,
-                    true,
-                    forwarding_active,
-                )
-                .await
+                run_agent_stage(&params, &policy, &dispatch, stage, &mut ledger, true).await
             }
             EndpointStageKind::PrivacyGate => {
                 run_privacy_gate_stage(&params, &dispatch, stage, &mut ledger).await
@@ -936,7 +898,6 @@ async fn run_agent_stage(
     stage: &EndpointPolicyStage,
     ledger: &mut PipelineLedgerRecord,
     readonly: bool,
-    forwarding_active: bool,
 ) -> Result<()> {
     if stage.allow_git_push {
         return Err(entry_error(
@@ -964,70 +925,6 @@ async fn run_agent_stage(
 
     let prompt_text = build_stage_prompt(policy, dispatch, stage, ledger, readonly);
 
-    if forwarding_active {
-        let allowed_repositories = policy
-            .repository_scope
-            .as_ref()
-            .map(|s| s.allowed_repositories.clone())
-            .unwrap_or_default();
-        let forward_req = ForwardStageRequest {
-            task_id: dispatch.task_id.clone(),
-            stage: stage.clone(),
-            workspace_path: params.worktree_dir.to_string_lossy().into_owned(),
-            policy_digest: ledger.policy_digest.clone(),
-            base_sha: ledger.base_sha.clone(),
-            allowed_repositories,
-            pipeline_id: Some(ledger.pipeline_id.clone()),
-            policy_id: Some(ledger.policy_id.clone()),
-            dispatch_id: Some(ledger.dispatch_id.clone()),
-            head_sha: ledger.current_head_sha.clone(),
-            target_candidate_ref: Some(ledger.target_candidate_ref.clone()),
-            prompt: Some(prompt_text),
-        };
-        let forwarded = forward_stage_to_peer(
-            params.data_dir,
-            CoordinationPeerKind::LicoupPlugin,
-            &forward_req,
-        )
-        .await?;
-        if forwarded.stop_reason != "end_turn" {
-            return Err(entry_error(
-                "pipeline_stage_incomplete",
-                format!(
-                    "Forwarded stage '{}' ended with stopReason '{}'.",
-                    stage.stage_id, forwarded.stop_reason
-                ),
-            ));
-        }
-        let post_git = inspect_worktree_git(params.worktree_dir)?;
-        if !post_git.clean {
-            return Err(entry_error(
-                "pipeline_worktree_dirty",
-                format!(
-                    "Forwarded stage '{}' left uncommitted changes in the worktree.",
-                    stage.stage_id
-                ),
-            ));
-        }
-        if readonly
-            && (post_git.head_sha != pre_git.head_sha || post_git.tree_sha != pre_git.tree_sha)
-        {
-            return Err(entry_error(
-                "pipeline_readonly_violation",
-                "Readonly verifier stage mutated worktree HEAD or tree SHA.",
-            ));
-        }
-        if ledger.current_head_sha.as_deref() != Some(post_git.head_sha.as_str()) {
-            ledger.audited_head_sha = None;
-            ledger.latest_audit_receipt_digest = None;
-            ledger.approved_head_sha = None;
-            ledger.latest_approval_receipt_digest = None;
-        }
-        ledger.current_head_sha = Some(post_git.head_sha);
-        ledger.current_tree_sha = Some(post_git.tree_sha);
-        return Ok(());
-    }
-
     let executor = params.agents.get(role_binding).ok_or_else(|| {
         entry_error(
             "virtual_agent_binding_unavailable",
@@ -1050,9 +947,10 @@ async fn run_agent_stage(
         .iter()
         .map(PathBuf::from)
         .collect();
-    let sandbox_plan = SandboxPlan {
+    let mut sandbox_plan = SandboxPlan {
+        overlay_work_dir: None,
         data_dir: params.data_dir.to_path_buf(),
-        spool_dir: stage_spool,
+        spool_dir: stage_spool.clone(),
         writable_root: Some(params.worktree_dir.to_path_buf()),
         mode: sandbox_mode,
         allow_agent_session_dirs: true,
@@ -1060,74 +958,94 @@ async fn run_agent_stage(
         build_cache_dir: None,
     };
 
-    let handlers = ExecutionHandlers {
-        before_prompt: Box::new(|| Box::pin(async { Ok(()) })),
-        on_progress: Box::new(|_, _| Box::pin(async { Ok(()) })),
-        request_permission: Box::new(move |prompt: ExecutionPermissionPrompt| {
-            Box::pin(async move {
-                if readonly {
-                    Ok(ExecutionPermissionResolution::Cancelled)
-                } else {
-                    Ok(select_sandbox_auto_option(&prompt.options))
-                }
-            })
-        }),
-        security: AgentExecutionSecurity {
-            sandbox_plan: Some(sandbox_plan),
-            prompt_envelope: true,
-            strip_credentials: policy.sandbox_posture.strip_credentials,
-            verify_registry_seal: policy.sandbox_posture.verify_registry_seal,
-            git_environment_scrub: policy.sandbox_posture.git_environment_scrub,
-            allow_git_push: false,
-            hook_rule_pack_id: stage.hook_rule_pack_id.clone(),
-        },
-    };
+    let runner = sandbox_plan.runner(PathBuf::new())?;
+    let result = async {
+        sandbox_plan.provision(&runner, false)?;
+        let work = sandbox_plan.scratch_work_dir();
+        if inspect_worktree_git(&work)? != pre_git {
+            return Err(entry_error(
+                "pipeline_worktree_dirty",
+                "LayerFS base differs from the checked worktree.",
+            ));
+        }
+        let handlers = ExecutionHandlers {
+            before_prompt: Box::new(|| Box::pin(async { Ok(()) })),
+            on_progress: Box::new(|_, _| Box::pin(async { Ok(()) })),
+            request_permission: Box::new(move |prompt: ExecutionPermissionPrompt| {
+                Box::pin(async move {
+                    if readonly {
+                        Ok(ExecutionPermissionResolution::Cancelled)
+                    } else {
+                        Ok(select_sandbox_auto_option(&prompt.options))
+                    }
+                })
+            }),
+            security: AgentExecutionSecurity {
+                defense: params.config.security.command_defense.clone(),
+                sandbox_plan: Some(sandbox_plan),
+                prompt_envelope: true,
+                strip_credentials: policy.sandbox_posture.strip_credentials,
+                verify_registry_seal: policy.sandbox_posture.verify_registry_seal,
+                git_environment_scrub: policy.sandbox_posture.git_environment_scrub,
+                allow_git_push: false,
+                hook_rule_pack_id: stage.hook_rule_pack_id.clone(),
+            },
+        };
 
-    let stage_exec_id = format!("{}:{}", dispatch.task_id, stage.stage_id);
-    let execution = executor.start(
-        &stage_exec_id,
-        &prompt_text,
-        None,
-        None,
-        Some(params.worktree_dir.to_path_buf()),
-        None,
-        handlers,
-    );
-    let turn = execution.result.await.map_err(|_| {
-        entry_error(
-            "pipeline_stage_execution_lost",
-            "Agent stage ended without returning an execution result.",
-        )
-    })??;
+        let stage_exec_id = format!("{}:{}", dispatch.task_id, stage.stage_id);
+        let execution = executor.start(
+            &stage_exec_id,
+            &prompt_text,
+            None,
+            None,
+            Some(work.clone()),
+            None,
+            handlers,
+        );
+        let turn = execution.result.await.map_err(|_| {
+            entry_error(
+                "pipeline_stage_execution_lost",
+                "Agent stage ended without returning an execution result.",
+            )
+        })??;
 
-    if turn.stop_reason != "end_turn" {
-        return Err(entry_error(
-            "pipeline_stage_incomplete",
-            format!(
-                "Stage '{}' ended with stopReason '{}'.",
-                stage.stage_id, turn.stop_reason
-            ),
-        ));
+        if turn.stop_reason != "end_turn" {
+            return Err(entry_error(
+                "pipeline_stage_incomplete",
+                format!(
+                    "Stage '{}' ended with stopReason '{}'.",
+                    stage.stage_id, turn.stop_reason
+                ),
+            ));
+        }
+
+        let post_git = inspect_worktree_git(&work)?;
+        if !post_git.clean {
+            return Err(entry_error(
+                "pipeline_worktree_dirty",
+                format!(
+                    "Stage '{}' left uncommitted changes in the worktree.",
+                    stage.stage_id
+                ),
+            ));
+        }
+        if readonly
+            && (post_git.head_sha != pre_git.head_sha || post_git.tree_sha != pre_git.tree_sha)
+        {
+            return Err(entry_error(
+                "pipeline_readonly_violation",
+                "Readonly verifier stage mutated worktree HEAD or tree SHA.",
+            ));
+        }
+
+        if post_git.head_sha != pre_git.head_sha {
+            import_overlay_commit(params.worktree_dir, &work, &pre_git, &post_git)?;
+        }
+        Ok(post_git)
     }
-
-    let post_git = inspect_worktree_git(params.worktree_dir)?;
-    if !post_git.clean {
-        return Err(entry_error(
-            "pipeline_worktree_dirty",
-            format!(
-                "Stage '{}' left uncommitted changes in the worktree.",
-                stage.stage_id
-            ),
-        ));
-    }
-    if readonly && (post_git.head_sha != pre_git.head_sha || post_git.tree_sha != pre_git.tree_sha)
-    {
-        return Err(entry_error(
-            "pipeline_readonly_violation",
-            "Readonly verifier stage mutated worktree HEAD or tree SHA.",
-        ));
-    }
-
+    .await;
+    super::gc::finish_runner(params.data_dir, &stage_spool, result.is_ok(), false)?;
+    let post_git = result?;
     if ledger.current_head_sha.as_deref() != Some(post_git.head_sha.as_str()) {
         ledger.audited_head_sha = None;
         ledger.latest_audit_receipt_digest = None;
@@ -1136,6 +1054,87 @@ async fn run_agent_stage(
     }
     ledger.current_head_sha = Some(post_git.head_sha);
     ledger.current_tree_sha = Some(post_git.tree_sha);
+    Ok(())
+}
+
+/// Transfer a pinned local commit without exposing a remote, credentials or a push capability.
+fn import_overlay_commit(
+    source: &Path,
+    work: &Path,
+    base: &WorktreeGitSnapshot,
+    head: &WorktreeGitSnapshot,
+) -> Result<()> {
+    let failure = || {
+        entry_error(
+            "pipeline_overlay_conflict",
+            "Could not fast-forward the checked workspace to the isolated commit.",
+        )
+    };
+    if !head.clean || !base.clean || inspect_worktree_git(source)? != *base {
+        return Err(failure());
+    }
+    let git = |path: &Path| {
+        let mut cmd = local_git();
+        cmd.arg("-C").arg(path);
+        cmd
+    };
+    let range = format!("{}..{}", base.head_sha, head.head_sha);
+    let bundle = work.parent().ok_or_else(failure)?.join("candidate.bundle");
+    if !git(work)
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            &base.head_sha,
+            &head.head_sha,
+        ])
+        .output()?
+        .status
+        .success()
+        || !git(work)
+            .args([
+                "diff",
+                "--quiet",
+                &range,
+                "--",
+                ".claude",
+                ".codex",
+                ".cursor",
+                ".gemini",
+                ".opencode",
+                ".ahe",
+            ])
+            .output()?
+            .status
+            .success()
+        || !git(work)
+            .args(["bundle", "create"])
+            .arg(&bundle)
+            .arg(format!("{}..HEAD", base.head_sha))
+            .output()?
+            .status
+            .success()
+        || !git(source)
+            .args(["bundle", "unbundle"])
+            .arg(&bundle)
+            .output()?
+            .status
+            .success()
+        || inspect_worktree_git(source)? != *base
+        || !git(source)
+            .args([
+                "merge",
+                "--ff-only",
+                "--no-edit",
+                "--no-overwrite-ignore",
+                &head.head_sha,
+            ])
+            .output()?
+            .status
+            .success()
+        || inspect_worktree_git(source)? != *head
+    {
+        return Err(failure());
+    }
     Ok(())
 }
 
@@ -1184,6 +1183,7 @@ async fn invoke_gate_helper(
     timeout_secs: Option<u64>,
     error_prefix: &str,
 ) -> Result<Value> {
+    super::defense::check_launch(&Default::default(), executable, args)?;
     let mut cmd = tokio::process::Command::new(executable);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);

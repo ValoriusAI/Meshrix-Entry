@@ -2,28 +2,29 @@
 //! `agents-with-profiles` (`0.3.0`), and `ahe` (`0.2.0`).
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use a4aa::hooks::runtime::Decision as AheDecision;
+use crate::managed::defense::{self, runner_error};
 use a4aa_dialects as _;
-use ahe::eval::{run_program as run_ahe_program, State as AheState};
-use ahe::model::{Expr as AheExpr, Handler as AheHandler, Program as AheProgram, Step as AheStep};
-use ahe::HookEvent;
+use ahe::model::Program as AheProgram;
 use futures_util::future::LocalBoxFuture;
-use serde::{Deserialize, Serialize};
+use orditela_sdk::runner::{self, build_stage_ahe_program, CoreRunner, RunnerLaunchOptions};
+pub use orditela_sdk::runner::{
+    inspect_virtual_agent_custody, SealHealthState, VirtualAgentCustodySummary,
+    VirtualAgentSealHealth, VirtualBindingSummary, VirtualProfileSummary,
+};
+
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
-use virtual_agent::serve::{resolve_virtual_chain_at, ResolvedCandidate, Selector};
 
 use crate::agent::execution::{
     prompt_envelope_text, AgentDirectory, AgentExecutionSecurity, AgentExecutionSummary,
     AgentExecutor, Execution, ExecutionHandlers, ExecutionPermissionContent,
     ExecutionPermissionLocation, ExecutionPermissionOption, ExecutionPermissionPrompt,
     ExecutionPermissionResolution, ExecutionPermissionToolCall, ExecutionProgressKind,
-    ExecutionResult, VirtualCustodyReceipt,
+    ExecutionResult,
 };
 use crate::error::{entry_error, Result};
 use crate::sandbox::SandboxMode;
@@ -59,399 +60,21 @@ fn is_stripped_credential_env_key(key: &str) -> bool {
         || upper.starts_with("MESHRIX_CREDENTIAL")
 }
 
-/// Safe baseline host environment keys permitted when converting `InheritAll`
-/// into an explicit credential-stripped `Sanitized` policy.
-const SAFE_HOST_INHERIT_KEYS: &[&str] = &[
-    "PATH",
-    "PATHEXT",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "USERNAME",
-    "USERPROFILE",
-    "SYSTEMROOT",
-    "SystemRoot",
-    "WINDIR",
-    "windir",
-    "SystemDrive",
-    "ComSpec",
-    "COMSPEC",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "NO_COLOR",
-    "TMPDIR",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-    "NODE_USE_ENV_PROXY",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "XDG_CACHE_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-];
-
-fn fnv1a_64_hex(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2235;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SealHealthState {
-    Verified,
-    Mismatch,
-    Unsealed,
-    NotInitialized,
-    Corrupt,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VirtualAgentSealHealth {
-    pub state: SealHealthState,
-    pub hash: String,
-    pub op: Option<String>,
-    pub ts_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VirtualBindingSummary {
-    pub name: String,
-    pub primary_profile: String,
-    pub fallbacks: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VirtualProfileSummary {
-    pub id: String,
-    pub agent: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VirtualAgentCustodySummary {
-    pub va_home: PathBuf,
-    pub seal_state: SealHealthState,
-    pub seal_hash: Option<String>,
-    pub last_op: Option<String>,
-    pub sealed_at_ms: Option<u64>,
-    pub agent_count: usize,
-    pub profile_count: usize,
-    pub binding_count: usize,
-    pub bindings: Vec<VirtualBindingSummary>,
-    pub profiles: Vec<VirtualProfileSummary>,
-}
-
-// VirtualCustodyReceipt is defined in crate::agent::execution and re-exported.
-
-/// Strictly verify `Virtual-Agent`'s `registry.seal.json` and `baseline.json`
-/// before any stage or managed Agent execution.
-///
-/// Fails closed if the store is missing, unsealed, corrupt, or modified outside
-/// sanctioned `va` writes. On tamper detection, triggers `virtual_agent::Store::load()`
-/// so `va` archives the `integrity-violation` snapshot and rolls back to the
-/// last sealed state on disk, while still refusing the current execution!
 pub fn verify_virtual_agent_seal(va_home: &Path) -> Result<VirtualAgentSealHealth> {
-    let reg_path = va_home.join("registry.json");
-    let seal_path = va_home.join("registry.seal.json");
-    let sealed_copy_path = va_home.join("registry.sealed.json");
-    let baseline_path = va_home.join("baseline.json");
-
-    if std::fs::symlink_metadata(&reg_path)
-        .map(|m| m.file_type().is_symlink() || !m.is_file())
-        .unwrap_or(true)
-    {
-        return Err(entry_error(
-            "virtual_agent_store_missing",
-            "Virtual-Agent registry.json is absent or unsafe.",
-        ));
-    }
-    if std::fs::symlink_metadata(&seal_path)
-        .map(|m| m.file_type().is_symlink() || !m.is_file())
-        .unwrap_or(true)
-    {
-        return Err(entry_error(
-            "virtual_agent_seal_missing",
-            "Virtual-Agent registry.seal.json is absent; refusing unsealed execution.",
-        ));
-    }
-
-    let seal_raw = std::fs::read_to_string(&seal_path).map_err(|e| {
-        entry_error(
-            "virtual_agent_seal_corrupt",
-            "Could not read Virtual-Agent registry.seal.json.",
-        )
-        .caused_by(e)
-    })?;
-    let meta: Value = serde_json::from_str(&seal_raw).map_err(|e| {
-        entry_error(
-            "virtual_agent_seal_corrupt",
-            "Virtual-Agent registry.seal.json is malformed JSON.",
-        )
-        .caused_by(e)
-    })?;
-    let sealed_hash = meta
-        .get("hash")
-        .and_then(Value::as_str)
-        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            entry_error(
-                "virtual_agent_seal_corrupt",
-                "Virtual-Agent registry.seal.json carries an invalid FNV-1a hash.",
-            )
-        })?;
-
-    let live_bytes = std::fs::read(&reg_path).map_err(|e| {
-        entry_error(
-            "virtual_agent_store_error",
-            "Could not read Virtual-Agent registry.json.",
-        )
-        .caused_by(e)
-    })?;
-    let sealed_copy_ok = std::fs::read(&sealed_copy_path)
-        .map(|copy| fnv1a_64_hex(&copy) == sealed_hash)
-        .unwrap_or(false);
-
-    let baseline_ok = match meta.get("baseline_hash") {
-        None => true,
-        Some(Value::Null) => !baseline_path.exists(),
-        Some(Value::String(want)) => std::fs::read(&baseline_path)
-            .map(|b| &fnv1a_64_hex(&b) == want)
-            .unwrap_or(false),
-        Some(_) => false,
-    };
-
-    if !sealed_copy_ok || fnv1a_64_hex(&live_bytes) != sealed_hash || !baseline_ok {
-        // Trigger Virtual-Agent's own integrity-violation snapshot + rollback if possible,
-        // then fail closed immediately for this execution!
-        if let Ok(Some(store)) = virtual_agent::Store::open_if_present(va_home) {
-            if let Err(err) = store.load() {
-                tracing::warn!(%err, "Virtual-Agent store integrity check failed during seal mismatch rollback");
-            }
-        }
-        return Err(entry_error(
-            "virtual_agent_seal_mismatch",
-            "Virtual-Agent registry seal mismatch detected (integrity-violation); refusing execution.",
-        ));
-    }
-
-    Ok(VirtualAgentSealHealth {
-        state: SealHealthState::Verified,
-        hash: sealed_hash.to_string(),
-        op: meta.get("op").and_then(Value::as_str).map(str::to_string),
-        ts_ms: meta.get("ts_ms").and_then(Value::as_u64),
-    })
+    runner::verify_virtual_agent_seal(va_home).map_err(runner_error)
 }
 
-/// Purely read-only inspection of a `Virtual-Agent` custody home for the UI & status
-/// views. Never creates directories, writes files, or triggers automatic rollbacks.
-pub fn inspect_virtual_agent_custody(va_home: &Path) -> VirtualAgentCustodySummary {
-    let reg_path = va_home.join("registry.json");
-    let seal_path = va_home.join("registry.seal.json");
-    let sealed_copy_path = va_home.join("registry.sealed.json");
-    let baseline_path = va_home.join("baseline.json");
-
-    if !reg_path.is_file() {
-        return VirtualAgentCustodySummary {
-            va_home: va_home.to_path_buf(),
-            seal_state: SealHealthState::NotInitialized,
-            seal_hash: None,
-            last_op: None,
-            sealed_at_ms: None,
-            agent_count: 0,
-            profile_count: 0,
-            binding_count: 0,
-            bindings: Vec::new(),
-            profiles: Vec::new(),
-        };
-    }
-
-    let (mut seal_state, mut seal_hash, mut last_op, mut sealed_at_ms) = if !seal_path.is_file() {
-        (SealHealthState::Unsealed, None, None, None)
-    } else {
-        match std::fs::read_to_string(&seal_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        {
-            None => (SealHealthState::Corrupt, None, None, None),
-            Some(meta) => {
-                let hash = meta
-                    .get("hash")
-                    .and_then(Value::as_str)
-                    .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_string);
-                let op = meta.get("op").and_then(Value::as_str).map(str::to_string);
-                let ts = meta.get("ts_ms").and_then(Value::as_u64);
-                match &hash {
-                    None => (SealHealthState::Corrupt, None, op, ts),
-                    Some(want) => {
-                        let live_ok = std::fs::read(&reg_path)
-                            .map(|b| &fnv1a_64_hex(&b) == want)
-                            .unwrap_or(false);
-                        let copy_ok = std::fs::read(&sealed_copy_path)
-                            .map(|b| &fnv1a_64_hex(&b) == want)
-                            .unwrap_or(false);
-                        let baseline_ok = match meta.get("baseline_hash") {
-                            None => true,
-                            Some(Value::Null) => !baseline_path.exists(),
-                            Some(Value::String(bh)) => std::fs::read(&baseline_path)
-                                .map(|b| &fnv1a_64_hex(&b) == bh)
-                                .unwrap_or(false),
-                            Some(_) => false,
-                        };
-                        let st = if live_ok && copy_ok && baseline_ok {
-                            SealHealthState::Verified
-                        } else {
-                            SealHealthState::Mismatch
-                        };
-                        (st, hash, op, ts)
-                    }
-                }
-            }
-        }
-    };
-
-    let doc_opt = std::fs::read_to_string(&reg_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<awp::RegistryDocument>(&raw).ok());
-    let Some(doc) = doc_opt else {
-        seal_state = SealHealthState::Corrupt;
-        seal_hash = None;
-        last_op = None;
-        sealed_at_ms = None;
-        return VirtualAgentCustodySummary {
-            va_home: va_home.to_path_buf(),
-            seal_state,
-            seal_hash,
-            last_op,
-            sealed_at_ms,
-            agent_count: 0,
-            profile_count: 0,
-            binding_count: 0,
-            bindings: Vec::new(),
-            profiles: Vec::new(),
-        };
-    };
-
-    let bindings = doc
-        .bindings
-        .iter()
-        .map(|(name, binding)| VirtualBindingSummary {
-            name: name.clone(),
-            primary_profile: binding.profile().to_string(),
-            fallbacks: binding
-                .fallbacks()
-                .iter()
-                .map(|f| f.profile().to_string())
-                .collect(),
-        })
-        .collect();
-    let profiles = doc
-        .profiles
-        .iter()
-        .map(|(id, patch)| VirtualProfileSummary {
-            id: id.clone(),
-            agent: patch.agent.clone().unwrap_or_default(),
-            model: patch.model.clone(),
-            effort: patch.effort.clone(),
-        })
-        .collect();
-
-    VirtualAgentCustodySummary {
-        va_home: va_home.to_path_buf(),
-        seal_state,
-        seal_hash,
-        last_op,
-        sealed_at_ms,
-        agent_count: doc.agents.len(),
-        profile_count: doc.profiles.len(),
-        binding_count: doc.bindings.len(),
-        bindings,
-        profiles,
-    }
-}
-
-/// Build an `AHE 0.2.0` lifecycle hook program enforcing stage anti-escalation
-/// rules (`!allow_git_push` and named `hookRulePackId` presets).
 pub fn build_stage_hook_program(
     allow_git_push: bool,
     hook_rule_pack_id: Option<&str>,
 ) -> AheProgram {
-    let mut steps = Vec::new();
-    if !allow_git_push {
-        steps.push(AheStep::When {
-            cond: AheExpr::Matches {
-                re: r"(?i)\bgit\b[^\n;&|]*\b(push|remote\s+(add|set-url))\b".to_string(),
-                on: Box::new(AheExpr::Payload {
-                    path: "command_text".to_string(),
-                }),
-            },
-            then: vec![AheStep::Block {
-                reason: "Stage policy forbids git push or remote URL mutation.".into(),
-            }],
-        });
-    }
-    if let Some(pack) = hook_rule_pack_id {
-        if pack.contains("readonly") {
-            steps.push(AheStep::When {
-                cond: AheExpr::Matches {
-                    re: r"(?i)\bgit\b[^\n;&|]*\b(commit|checkout|reset|clean|apply|am|merge|rebase|cherry-pick)\b"
-                        .to_string(),
-                    on: Box::new(AheExpr::Payload {
-                        path: "command_text".to_string(),
-                    }),
-                },
-                then: vec![AheStep::Block {
-                    reason: "Readonly verifier hook pack forbids repository mutation.".into(),
-                }],
-            });
-        }
-        if pack.contains("no-network-push") || pack.contains("no-git-push") {
-            steps.push(AheStep::When {
-                cond: AheExpr::Matches {
-                    re: r"(?i)\b(gh\s+(pr|release)|curl\b[^\n]*(-X|--request)\s*(POST|PUT|PATCH|DELETE))\b"
-                        .to_string(),
-                    on: Box::new(AheExpr::Payload {
-                        path: "command_text".to_string(),
-                    }),
-                },
-                then: vec![AheStep::Block {
-                    reason: "Hook rule pack forbids outbound publication calls.".into(),
-                }],
-            });
-        }
-    }
-    AheProgram {
-        name: hook_rule_pack_id
-            .unwrap_or("meshrix-stage-guard")
-            .to_string(),
-        handlers: if steps.is_empty() {
-            Vec::new()
-        } else {
-            vec![AheHandler {
-                on: HookEvent::PreToolUse,
-                matcher: None,
-                steps,
-            }]
-        },
-    }
+    let pack = hook_rule_pack_id.unwrap_or("meshrix-stage-guard");
+    build_stage_ahe_program(
+        pack,
+        allow_git_push,
+        pack.contains("readonly"),
+        pack.contains("no-network-push") || pack.contains("no-git-push"),
+    )
 }
 
 /// Evaluate a pending tool permission prompt against the stage's `AHE` program.
@@ -475,24 +98,16 @@ pub fn evaluate_tool_hook(
     if let Some(raw) = &prompt.tool_call.raw_input {
         text_parts.push(raw.to_string());
     }
-    let payload = json!({
-        "tool_name": prompt.tool_call.name.clone().unwrap_or_else(|| prompt.tool_call.title.clone()),
-        "command_text": text_parts.join("\n"),
-        "raw_input": prompt.tool_call.raw_input,
-    });
-    let compiled = program.compile();
-    let mut state = AheState::default();
-    let rsp = run_ahe_program(&compiled, HookEvent::PreToolUse, &payload, &mut state);
-    if rsp.decision == AheDecision::Block {
-        Some(
-            rsp.reasons
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "Blocked by AHE stage hook rule pack.".to_string()),
-        )
-    } else {
-        None
-    }
+    runner::evaluate_ahe_pre_tool_use(
+        program,
+        prompt
+            .tool_call
+            .name
+            .as_deref()
+            .unwrap_or(&prompt.tool_call.title),
+        &text_parts.join("\n"),
+        prompt.tool_call.raw_input.as_ref(),
+    )
 }
 
 // prompt_envelope_text is defined in crate::agent::execution and re-exported.
@@ -597,20 +212,6 @@ fn harden_serve_config(spec: &mut a4aa::AgentSpec, mode: SandboxMode) {
     }
 }
 
-fn is_optional_runtime_host_env_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_uppercase().as_str(),
-        "HTTP_PROXY"
-            | "HTTPS_PROXY"
-            | "ALL_PROXY"
-            | "NO_PROXY"
-            | "NODE_USE_ENV_PROXY"
-            | "SSL_CERT_FILE"
-            | "SSL_CERT_DIR"
-            | "TMPDIR"
-    )
-}
-
 fn sanitize_git_identity_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(|ch| ch.is_control()) {
@@ -675,94 +276,37 @@ fn host_git_author_identity() -> Option<(String, String)> {
         .clone()
 }
 
-fn scrub_spec_environment(
-    spec: &mut a4aa::AgentSpec,
-    strip_credentials: bool,
-    git_environment_scrub: bool,
-) {
-    let git_identity = if git_environment_scrub {
-        host_git_author_identity()
-    } else {
-        None
-    };
-    scrub_spec_environment_with_git_identity(
-        spec,
-        strip_credentials,
-        git_environment_scrub,
-        git_identity.as_ref(),
+fn stripped_keys(spec: &a4aa::AgentSpec) -> Vec<String> {
+    let mut keys: Vec<String> = STRIPPED_CREDENTIAL_ENV_VARS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    keys.extend(
+        std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| is_stripped_credential_env_key(k)),
     );
+    let set = match &spec.command.env {
+        a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => set,
+    };
+    for (key, value) in set {
+        if is_stripped_credential_env_key(key) {
+            keys.push(key.clone())
+        }
+        if let a4aa::EnvValue::Source(a4aa::EnvSource::HostEnv { host_env }) = value {
+            if is_stripped_credential_env_key(host_env) {
+                keys.push(host_env.clone())
+            }
+        }
+    }
+    keys
 }
 
 fn scrub_spec_environment_with_git_identity(
     spec: &mut a4aa::AgentSpec,
-    strip_credentials: bool,
     git_environment_scrub: bool,
     git_identity: Option<&(String, String)>,
 ) {
-    {
-        let set = match &mut spec.command.env {
-            a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => set,
-        };
-        set.retain(|_k, v| {
-            if let a4aa::EnvValue::Source(a4aa::EnvSource::HostEnv { host_env }) = v {
-                if is_optional_runtime_host_env_key(host_env)
-                    && std::env::var_os(host_env).is_none_or(|val| val.is_empty())
-                {
-                    return false;
-                }
-            }
-            true
-        });
-    }
-    if strip_credentials {
-        let mut clean_set = match &spec.command.env {
-            a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => {
-                set.clone()
-            }
-        };
-        clean_set.retain(|k, v| {
-            if is_stripped_credential_env_key(k) {
-                return false;
-            }
-            if let a4aa::EnvValue::Source(a4aa::EnvSource::HostEnv { host_env }) = v {
-                if is_stripped_credential_env_key(host_env) {
-                    return false;
-                }
-            }
-            true
-        });
-        let inherit = match &spec.command.env {
-            a4aa::EnvPolicy::Sanitized { inherit, .. } => inherit
-                .iter()
-                .filter(|k| !is_stripped_credential_env_key(k))
-                .cloned()
-                .collect(),
-            a4aa::EnvPolicy::InheritAll { .. } => {
-                let mut safe: BTreeSet<String> = SAFE_HOST_INHERIT_KEYS
-                    .iter()
-                    .map(|k| (*k).to_string())
-                    .collect();
-                for (k, _) in std::env::vars_os() {
-                    if let Some(ks) = k.to_str() {
-                        if !is_stripped_credential_env_key(ks) && safe.contains(ks) {
-                            // kept
-                        } else if !is_stripped_credential_env_key(ks)
-                            && (ks.starts_with("CARGO_") || ks.starts_with("RUSTUP_"))
-                            && ks != "CARGO_REGISTRY_TOKEN"
-                        {
-                            safe.insert(ks.to_string());
-                        }
-                    }
-                }
-                safe.into_iter().collect()
-            }
-        };
-        spec.command.env = a4aa::EnvPolicy::Sanitized {
-            inherit,
-            set: clean_set,
-        };
-    }
-
     if git_environment_scrub {
         let set = match &mut spec.command.env {
             a4aa::EnvPolicy::Sanitized { set, .. } | a4aa::EnvPolicy::InheritAll { set } => set,
@@ -886,41 +430,49 @@ fn validate_request_selectors(
 }
 
 fn harden_virtual_agent(
-    agent: awp::VirtualAgent,
+    candidate: &mut virtual_agent::serve::ResolvedCandidate,
     security: &AgentExecutionSecurity,
-    mut cwd: Option<PathBuf>,
-) -> Result<(awp::VirtualAgent, Option<PathBuf>)> {
-    let mut profile = agent.profile().clone();
-    // Managed execution pins the active model window head without replaying
-    // already-dispatched prompts on a second model within the same turn.
-    let now = awp::jiff::Zoned::now();
-    profile.model = profile.effective_chain(&now).into_iter().next();
-    profile.models.clear();
-    profile.windows.clear();
-
-    let mut spec = agent.spec().clone();
+    prepared: &crate::sandbox::PreparedSandbox,
+    resuming: bool,
+) -> Result<()> {
+    let mut profile = candidate.agent.profile().clone();
+    let mut spec = candidate.agent.spec().clone();
     harden_cli_argv(&mut spec);
-    scrub_spec_environment(
-        &mut spec,
-        security.strip_credentials,
-        security.git_environment_scrub,
-    );
-
-    if let Some(plan) = &security.sandbox_plan {
-        let prepared = crate::sandbox::prepare_sandbox(plan)?;
-        cwd = Some(prepared.effective_cwd().to_path_buf());
-        if matches!(&spec.lane, a4aa::LaneSpec::Serve { .. }) {
-            if prepared.mode() == SandboxMode::ReadOnly {
-                profile.permission = Some("read-only".to_string());
-            } else if profile.permission.as_deref() != Some("read-only") {
-                profile.permission = None;
-            }
-        }
-        harden_serve_config(&mut spec, prepared.mode());
-        prepared.wrap_a4aa_spec(&mut spec);
+    let command = &spec.command;
+    defense::check_launch(&security.defense, &command.program, &command.args)?;
+    if let a4aa::LaneSpec::Cli(cli) = &spec.lane {
+        let mut args = if resuming && !cli.resume_spawn_args.is_empty() {
+            cli.resume_spawn_args.clone()
+        } else {
+            command.args.clone()
+        };
+        args.extend_from_slice(if resuming {
+            &cli.resume_args
+        } else {
+            &cli.args
+        });
+        defense::check_launch(&security.defense, &command.program, &args)?;
     }
-
-    Ok((awp::VirtualAgent::new(profile, vec![spec]), cwd))
+    let identity = security
+        .git_environment_scrub
+        .then(host_git_author_identity)
+        .flatten();
+    scrub_spec_environment_with_git_identity(
+        &mut spec,
+        security.git_environment_scrub,
+        identity.as_ref(),
+    );
+    if matches!(&spec.lane, a4aa::LaneSpec::Serve { .. }) {
+        if prepared.mode() == SandboxMode::ReadOnly {
+            profile.permission = Some("read-only".into());
+        } else if profile.permission.as_deref() != Some("read-only") {
+            profile.permission = None;
+        }
+    }
+    harden_serve_config(&mut spec, prepared.mode());
+    prepared.wrap_a4aa_spec(&mut spec);
+    candidate.agent = awp::VirtualAgent::new(profile, vec![spec]);
+    Ok(())
 }
 
 enum BridgeEvent {
@@ -933,17 +485,12 @@ enum BridgeEvent {
 
 struct PermissionBridge {
     sender: mpsc::UnboundedSender<BridgeEvent>,
-    ahe_program: Arc<AheProgram>,
 }
 
 #[async_trait::async_trait]
 impl a4aa::PermissionHandler for PermissionBridge {
     async fn decide(&self, prompt: a4aa::PermissionPrompt) -> a4aa::PermissionDecision {
         let public = public_permission(prompt);
-        // Evaluate AHE stage boundary rules before forwarding to runtime/operator.
-        if evaluate_tool_hook(&self.ahe_program, &public).is_some() {
-            return a4aa::PermissionDecision::Cancelled;
-        }
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .sender
@@ -1162,57 +709,6 @@ impl VirtualAgentDirectory {
     pub fn custody_summary(&self) -> VirtualAgentCustodySummary {
         inspect_virtual_agent_custody(&self.va_home)
     }
-
-    /// Resolve a `roleBinding` or `profile` selector from the sealed `Virtual-Agent`
-    /// store at `now`, honoring `availability` windows and `CooldownBook` parking.
-    pub fn resolve_selector_at(
-        &self,
-        raw_selector: &str,
-        verify_seal: bool,
-        now: &awp::jiff::Timestamp,
-    ) -> Result<Vec<ResolvedCandidate>> {
-        if verify_seal {
-            verify_virtual_agent_seal(&self.va_home)?;
-        }
-        let store = virtual_agent::Store::open_if_present(&self.va_home)
-            .map_err(|e| entry_error("virtual_agent_store_error", e.to_string()))?
-            .ok_or_else(|| {
-                entry_error(
-                    "virtual_agent_store_missing",
-                    "Virtual-Agent store is not initialized.",
-                )
-            })?;
-        let doc = store
-            .load()
-            .map_err(|e| entry_error("virtual_agent_store_error", e.to_string()))?;
-
-        let trimmed = raw_selector.trim();
-        let selector = if let Some(b) = trimmed
-            .strip_prefix("virtual-agent:binding/")
-            .or_else(|| trimmed.strip_prefix("binding:"))
-            .or_else(|| trimmed.strip_prefix("binding/"))
-        {
-            Selector::Binding(b.trim())
-        } else if let Some(p) = trimmed
-            .strip_prefix("virtual-agent:profile/")
-            .or_else(|| trimmed.strip_prefix("profile:"))
-            .or_else(|| trimmed.strip_prefix("profile/"))
-        {
-            Selector::Profile(p.trim())
-        } else if doc.bindings.contains_key(trimmed) {
-            Selector::Binding(trimmed)
-        } else {
-            Selector::Profile(trimmed)
-        };
-
-        let book = self
-            .cooldowns
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        resolve_virtual_chain_at(&store, selector, None, Some(&book), now, |_, _| None)
-            .map_err(|e| entry_error("virtual_agent_resolution_failed", e.to_string()))
-    }
 }
 
 struct ChainedSecretResolver {
@@ -1258,7 +754,7 @@ impl AgentExecutor for VirtualSelectorExecutor {
         prompt: &str,
         model: Option<String>,
         effort: Option<String>,
-        cwd: Option<PathBuf>,
+        _cwd: Option<PathBuf>,
         resume: Option<String>,
         handlers: ExecutionHandlers,
     ) -> Execution {
@@ -1393,32 +889,41 @@ impl AgentExecutor for VirtualSelectorExecutor {
 
         let run = async move {
             let outcome = async {
-                let dir = VirtualAgentDirectory {
-                    va_home: va_home.clone(),
-                    secret_resolver: secret_resolver.clone(),
-                    cooldowns: cooldowns.clone(),
-                };
-                let candidates = dir.resolve_selector_at(
-                    &selector_id,
-                    security.verify_registry_seal,
-                    &awp::jiff::Timestamp::now(),
-                )?;
-                let registry_secrets = virtual_agent::Store::open_if_present(&va_home)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.load().ok())
-                    .map(|doc| awp::RegistrySecretResolver::new(doc.secrets))
-                    .unwrap_or_default();
+                let plan = security.sandbox_plan.as_ref().ok_or_else(|| {
+                    entry_error("managed_sandbox_unavailable", "Agent launch requires a sandbox.")
+                })?;
+                let mut runner: CoreRunner = plan.runner(va_home.clone())?;
+                runner.set_defense_policy(security.defense.clone());
+                let current = cooldowns.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                *runner.cooldowns().lock().unwrap_or_else(|p| p.into_inner()) = current;
+                let candidates = runner.resolve_candidates_at(
+                    &selector_id, security.verify_registry_seal, &awp::jiff::Timestamp::now(),
+                ).map_err(runner_error)?;
+                let exe = std::env::current_exe()?;
+                runner.install_path_shims(&exe, "defense-shim").map_err(runner_error)?;
+                let work = plan.scratch_work_dir();
+                crate::private_fs::ensure_owned_dir(&plan.data_dir, &work)?;
+                let hooks = defense::mount_hooks(&work, &exe)?;
+                let prepared = crate::sandbox::prepare_sandbox(plan)?;
+                let root = prepared.effective_cwd();
+                let store = virtual_agent::Store::open_if_present(&va_home)
+                    .map_err(|e| entry_error("virtual_agent_store_error", "Cannot open registry").caused_by(e))?
+                    .ok_or_else(|| entry_error("virtual_agent_store_missing", "Missing registry"))?;
+                let doc = store.load().map_err(|e| {
+                    entry_error("virtual_agent_store_error", "Cannot load registry").caused_by(e)
+                })?;
+                let registry_secrets = awp::RegistrySecretResolver::new(doc.secrets);
                 let effective_secret_resolver: Arc<dyn a4aa::SecretResolver> =
                     Arc::new(ChainedSecretResolver {
                         registry_secrets,
                         custody_fallback: secret_resolver.clone(),
                     });
 
-                let ahe_program = Arc::new(build_stage_hook_program(
-                    security.allow_git_push,
-                    security.hook_rule_pack_id.as_deref(),
-                ));
+                let pack = security.hook_rule_pack_id.as_deref().unwrap_or("meshrix-stage-guard");
+                let program = Arc::new(build_stage_ahe_program(pack, security.allow_git_push,
+                    prepared.mode() == SandboxMode::ReadOnly || pack.contains("readonly"),
+                    pack.contains("no-network-push") || pack.contains("no-git-push")));
+                let downstream = Arc::new(PermissionBridge { sender: bridge_tx.clone() });
                 let resume = resume
                     .map(|id| id.trim().to_owned())
                     .filter(|id| !id.is_empty());
@@ -1429,39 +934,35 @@ impl AgentExecutor for VirtualSelectorExecutor {
                 let mut opened_session = None;
                 let mut last_open_err: Option<crate::EntryError> = None;
 
-                for candidate in candidates {
+                for mut candidate in candidates {
                     validate_request_selectors(
                         &candidate.agent,
                         model.as_deref(),
                         effort.as_deref(),
                     )?;
                     let candidate_profile = candidate.agent.profile().clone();
-                    let (hardened_agent, effective_cwd) =
-                        harden_virtual_agent(candidate.agent, &security, cwd.clone())?;
+                    harden_virtual_agent(&mut candidate, &security, &prepared, resuming)?;
+                    let options = RunnerLaunchOptions {
+                        stripped_env_keys: stripped_keys(candidate.agent.spec()),
+                        ahe_program: Some(program.clone()),
+                        downstream_permission: Some(downstream.clone()),
+                        ..Default::default()
+                    };
+                    // prepare_candidate installs DefensePermissionGate and the shimmed user
+                    // environment. Replacing the permission handler here would bypass the gate.
+                    let (hardened_agent, receipt, rejections) = runner.prepare_candidate(candidate, &options);
                     let turn_prompt = harden_turn_prompt(&prompt, &hardened_agent, &security);
                     let is_streaming_lane = matches!(
                         &hardened_agent.spec().lane,
                         a4aa::LaneSpec::Acp { .. } | a4aa::LaneSpec::Rpc(_)
                     );
-
-                    let permission_bridge: Arc<dyn a4aa::PermissionHandler> =
-                        Arc::new(PermissionBridge {
-                            sender: bridge_tx.clone(),
-                            ahe_program: ahe_program.clone(),
-                        });
-                    let before_turn_bridge = BeforePromptBridge {
-                        sender: bridge_tx.clone(),
-                    };
-
-                    let agent = hardened_agent
-                        .secrets(effective_secret_resolver.clone())
-                        .permission(permission_bridge)
-                        .before_turn(Arc::new(before_turn_bridge));
+                    let agent = hardened_agent.secrets(effective_secret_resolver.clone())
+                        .before_turn(Arc::new(BeforePromptBridge { sender: bridge_tx.clone() }));
 
                     match agent
                         .open_session(
                             a4aa::SessionRequest {
-                                cwd: effective_cwd,
+                                cwd: Some(root.to_owned()),
                                 resume: if resuming { resume.clone() } else { None },
                                 ..Default::default()
                             },
@@ -1470,24 +971,20 @@ impl AgentExecutor for VirtualSelectorExecutor {
                         .await
                     {
                         Ok(session) => {
-                            let receipt = VirtualCustodyReceipt {
-                                selector: candidate.custody.selector,
-                                profile: candidate.custody.profile,
-                                spec_hash: candidate.custody.spec_hash,
-                                registry_hash: candidate.custody.registry_hash,
-                                va_version: candidate.custody.va_version.to_string(),
-                            };
                             opened_session = Some((
                                 agent,
                                 session,
                                 turn_prompt,
                                 is_streaming_lane,
                                 receipt,
-                                candidate_profile,
+                                candidate_profile, rejections,
                             ));
                             break;
                         }
                         Err(error) => {
+                            if let Some(verdict) = rejections.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                                defense::enforce(verdict)?;
+                            }
                             if let Some(local) = reservation_error.borrow_mut().take() {
                                 return Err(local);
                             }
@@ -1516,7 +1013,7 @@ impl AgentExecutor for VirtualSelectorExecutor {
                     }
                 }
 
-                let (agent, session, turn_prompt, is_streaming_lane, custody_receipt, profile) =
+                let (agent, session, turn_prompt, is_streaming_lane, custody_receipt, profile, rejections) =
                     match opened_session {
                         Some(tuple) => tuple,
                         None => {
@@ -1569,8 +1066,18 @@ impl AgentExecutor for VirtualSelectorExecutor {
                 }
                 let close_result = session.close().await;
                 drop(agent);
+                // The isolated Git tree must contain only the agent's output.
+                for (path, original) in hooks {
+                    match original {
+                        Some(bytes) => crate::private_fs::private_write_atomic(&path, &bytes)?,
+                        None => std::fs::remove_file(path)?,
+                    }
+                }
                 let cleanup_complete = close_result.is_ok();
 
+                if let Some(verdict) = rejections.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    defense::enforce(verdict)?;
+                }
                 match result {
                     Err(error) => {
                         {
@@ -1731,6 +1238,17 @@ pub(crate) mod tests {
             );
         }
 
+        let shim = PathBuf::from(std::env::var_os("ORDITELA_DEFENSE_SHIM_DIR").unwrap());
+        assert_eq!(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap()).next(),
+            Some(shim.clone())
+        );
+        assert!(shim.join("rm").is_file());
+        assert!(Path::new(".claude/settings.json").is_file());
+        assert!(Path::new(".codex/hooks.json").is_file());
+        assert!(std::fs::write(shim.join("rm"), "tamper").is_err());
+        assert!(std::fs::write(".claude/settings.json", "tamper").is_err());
+        assert!(std::fs::write(".codex/hooks.json", "tamper").is_err());
         let reservation = std::env::var_os(FIXTURE_RESERVATION)
             .map(PathBuf::from)
             .expect("reservation path supplied by test descriptor");
@@ -1768,7 +1286,7 @@ pub(crate) mod tests {
             let temp = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
             assert_eq!(
                 std::env::current_dir().unwrap(),
-                temp.with_file_name("work")
+                temp.with_file_name("runner").join("cow/turn/workspace")
             );
             let write = std::fs::write("fixture-output.txt", b"scratch write");
             if git_target.is_some_and(|target| target["commitSha"].is_string()) {
@@ -1903,10 +1421,10 @@ pub(crate) mod tests {
         .unwrap();
         store.save(&doc, "seed").unwrap();
 
-        let dir = VirtualAgentDirectory::open_at(va_home, Arc::new(a4aa::NoSecrets));
+        let dir = CoreRunner::open(temp.path().join("runner"), va_home).unwrap();
         let now = awp::jiff::Timestamp::now();
         let chain = dir
-            .resolve_selector_at("role.worker.default", true, &now)
+            .resolve_candidates_at("role.worker.default", true, &now)
             .unwrap();
         let ids: Vec<&str> = chain.iter().map(|c| c.custody.profile.as_str()).collect();
         // `p-future` is filtered out by availability window!
@@ -1920,7 +1438,7 @@ pub(crate) mod tests {
             let _ = book.record(chain[0].agent.profile(), &err, &now);
         }
         let after_cooldown = dir
-            .resolve_selector_at("role.worker.default", true, &now)
+            .resolve_candidates_at("role.worker.default", true, &now)
             .unwrap();
         let ids_after: Vec<&str> = after_cooldown
             .iter()
@@ -2022,7 +1540,7 @@ pub(crate) mod tests {
 
         let mut with_id = base_spec.clone();
         let identity = ("Alice Example".to_string(), "alice@example.org".to_string());
-        scrub_spec_environment_with_git_identity(&mut with_id, true, true, Some(&identity));
+        scrub_spec_environment_with_git_identity(&mut with_id, true, Some(&identity));
         let a4aa::EnvPolicy::Sanitized { set, .. } = &with_id.command.env else {
             panic!("expected sanitized env");
         };
@@ -2064,7 +1582,7 @@ pub(crate) mod tests {
         );
 
         let mut without_id = base_spec;
-        scrub_spec_environment_with_git_identity(&mut without_id, true, true, None);
+        scrub_spec_environment_with_git_identity(&mut without_id, true, None);
         let a4aa::EnvPolicy::Sanitized { set: set_no_id, .. } = &without_id.command.env else {
             panic!("expected sanitized env");
         };

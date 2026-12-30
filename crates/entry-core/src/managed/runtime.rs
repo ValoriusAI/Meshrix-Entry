@@ -580,7 +580,10 @@ pub(super) fn assess_permission_risk_with_scratch(
     check_command_string(&prompt.tool_call.title, &mut reasons);
     for option in &prompt.options {
         check_command_string(&option.name, &mut reasons);
-        if !defense::evaluate_command_text(&option.name).is_empty() {
+        if CommandDefensePolicy::default()
+            .evaluate_runtime(&option.name)
+            .is_high_risk()
+        {
             reasons.insert("high_risk_command".to_string());
         }
     }
@@ -1433,8 +1436,12 @@ impl Lane {
 
         // Pull-time local inbox interception runs before signature policy,
         // start authorization, process spawn or Agent session creation.
-        let defense_reasons =
-            defense::evaluate_json(&self.config.security.command_defense, &assignment.input);
+        let defense_reasons = defense::evaluate_json(
+            &self.config.security.command_defense,
+            defense::DefenseContext::InboundCloud,
+            &assignment.input,
+        )
+        .reasons();
         if !defense_reasons.is_empty() {
             if self.config.mailbox.quarantine_suspicious {
                 let dd = self.data_dir.clone();
@@ -1796,6 +1803,11 @@ impl Lane {
         }
         schema.validate(&assignment.input)?;
         let executable = spec.executable.as_str();
+        defense::check_launch(
+            &self.config.security.command_defense,
+            executable,
+            &spec.argv,
+        )?;
         if executable.is_empty() || executable.contains('\0') {
             return Err(entry_error(
                 "managed_command_invalid",
@@ -1845,6 +1857,7 @@ impl Lane {
                     !cand.starts_with(&mgd)
                 });
         let sandbox_plan = SandboxPlan {
+            overlay_work_dir: None,
             mode: cap_policy.sandbox_mode,
             data_dir: self.data_dir.clone(),
             spool_dir: spool_dir.clone(),
@@ -1853,8 +1866,14 @@ impl Lane {
             shielded_read_paths: shielded_read_paths(&self.config.security),
             build_cache_dir: None,
         };
-        let prepared_sandbox = self
-            .blocking(move || crate::sandbox::prepare_sandbox(&sandbox_plan))
+        let (prepared_sandbox, shims) = self
+            .blocking(move || {
+                let mut runner = sandbox_plan.runner(PathBuf::new())?;
+                let shims = runner
+                    .install_path_shims(&std::env::current_exe()?, "defense-shim")
+                    .map_err(defense::runner_error)?;
+                Ok((crate::sandbox::prepare_sandbox(&sandbox_plan)?, shims))
+            })
             .await?;
         let effective_cwd = match (&workspace, &configured_cwd) {
             (Some(path), _) => path.clone(),
@@ -1863,7 +1882,13 @@ impl Lane {
         };
         let mut command =
             prepared_sandbox.build_tokio_command(executable, &spec.argv, &effective_cwd, &spec.env);
+        let path = orditela_sdk::defense::prepend_shim_dir_to_path(
+            &shims,
+            std::env::var_os("PATH").as_deref(),
+        );
         command
+            .env("PATH", path)
+            .env(orditela_sdk::defense::ORDITELA_DEFENSE_SHIM_DIR_ENV, shims)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -2206,9 +2231,7 @@ impl Lane {
         if publication_only.is_some() && !pub_eligible {
             return Ok((unresolved(), None));
         }
-        // A referenced workspace resolves to its real declared path on this
-        // device and becomes the turn's working directory — never a virtual
-        // mapping and never the member-visible identifier.
+        // Local bindings select the LayerFS source. The Agent receives only the overlay.
         let workspace = workspace_dir(&self.config, assignment)?;
         let workspace_unbound = workspace.is_none();
         let executor: Option<Rc<dyn AgentExecutor>> = if publication_only.is_some() {
@@ -2421,6 +2444,7 @@ impl Lane {
             None
         };
         let sandbox_plan = SandboxPlan {
+            overlay_work_dir: None,
             mode: if evaluator {
                 SandboxMode::ReadOnly
             } else {
@@ -2441,6 +2465,23 @@ impl Lane {
             self.blocking(move || crate::private_fs::ensure_owned_dir(&dd, &spool))
                 .await?;
         }
+        let reuse = scratch.as_ref().is_some_and(|s| s.reused);
+        let sandbox_plan = self
+            .blocking(move || {
+                let mut plan = sandbox_plan;
+                let runner = plan.runner(PathBuf::new())?;
+                plan.provision(&runner, reuse)?;
+                if plan.scratch_work_dir().join(".git").is_dir() {
+                    let base = super::pipeline::inspect_worktree_git(&plan.scratch_work_dir())?;
+                    crate::private_fs::private_write_atomic(
+                        &plan.spool_dir.join("runner/base-head"),
+                        base.head_sha.as_bytes(),
+                    )?;
+                }
+                Ok(plan)
+            })
+            .await?;
+        let agent_work = sandbox_plan.scratch_work_dir();
         let revision = if let Some(header) = &work_context {
             let dd = self.data_dir.clone();
             let work = sandbox_plan.scratch_work_dir();
@@ -2767,7 +2808,7 @@ impl Lane {
                 let assignment = assignment_c.clone();
                 let transport = transport.clone();
                 let control = self.control.clone();
-                let workspace_for_perm = workspace.clone();
+                let workspace_for_perm = workspace.as_ref().map(|_| agent_work.clone());
                 let scratch_for_perm = workspace.is_none().then(|| sandbox_plan.scratch_work_dir());
                 let settings = self.live_config.clone();
                 Box::new(move |prompt: ExecutionPermissionPrompt| {
@@ -2805,6 +2846,7 @@ impl Lane {
                 })
             },
             security: AgentExecutionSecurity {
+                defense: self.config.security.command_defense.clone(),
                 sandbox_plan: Some(sandbox_plan),
                 // Git assignments already envelope just the external payload,
                 // leaving local execution instructions outside that boundary.
@@ -2818,7 +2860,7 @@ impl Lane {
             git_prompt.as_deref().unwrap_or(&prompt),
             model,
             effort,
-            workspace,
+            Some(agent_work.clone()),
             resume,
             handlers,
         );
@@ -2951,7 +2993,7 @@ impl Lane {
         }
         drop(build_slot_lease);
         if state == ManagedTaskOutcomeState::Succeeded && workspace_unbound {
-            let work_dir = agent_spool.join("work");
+            let work_dir = agent_work;
             let inspect_dir = work_dir.clone();
             let inspect_hdr = dispatch_header.cloned();
             if let Ok(Some(mut repo_state)) = self
@@ -3309,7 +3351,7 @@ pub(super) async fn request_permission_lane_with_policy(
         &prompt.tool_call.title,
         prompt.tool_call.raw_input.as_ref(),
     );
-    if !blocked_reasons.is_empty() {
+    if blocked_reasons.is_blocked() {
         return Ok(ExecutionPermissionResolution::Cancelled);
     }
     let (high_risk, risk_reasons) = assess_permission_risk_with_scratch(
@@ -3857,7 +3899,7 @@ impl WorkScratch {
                             "The native scratch directory is missing.",
                         ));
                     }
-                    crate::private_fs::ensure_owned_dir(data_dir, &spool.join("work"))?;
+                    crate::private_fs::ensure_owned_dir(data_dir, &spool)?;
                     scratch.task_id = original;
                     scratch.reused = true;
                 }
@@ -4101,7 +4143,7 @@ pub fn read_task_output(
 /// Terminal reason returned by [`ManagedRuntime::run_with_outcome`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedRunOutcome {
-    /// Normal shutdown (stop signal, cancellation, revocation, or peer handoff).
+    /// Normal shutdown (stop signal, cancellation, or revocation).
     Stopped,
     /// Graceful drain completed in `DrainMode::RestartOnce`; the caller should
     /// drop [`ManagedRuntime`] (releasing its runtime lock) and re-exec the
@@ -4293,6 +4335,30 @@ impl ManagedRuntime {
     /// finished a `DrainMode::RestartOnce` drain and requests an in-place
     /// re-exec of the on-disk binary.
     pub async fn run_with_outcome(&self) -> Result<ManagedRunOutcome> {
+        // Wake an idle carrier when the CLI atomically installs or clears drain.json.
+        use notify::Watcher;
+        let control = self.control_handle();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+                Ok(e)
+                    if !e.kind.is_access() && e.paths.iter().any(|p| p.ends_with("drain.json")) =>
+                {
+                    control.reload_config()
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(%err, "drain watcher failed"),
+            })
+            .map_err(|e| {
+                entry_error("drain_watch_failed", "Cannot initialize drain watcher").caused_by(e)
+            })?;
+        watcher
+            .watch(
+                &super::config::managed_dir(&self.data_dir),
+                notify::RecursiveMode::NonRecursive,
+            )
+            .map_err(|e| {
+                entry_error("drain_watch_failed", "Cannot watch managed directory").caused_by(e)
+            })?;
         let local = tokio::task::LocalSet::new();
         local.run_until(self.run_inner()).await
     }

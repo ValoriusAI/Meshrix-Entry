@@ -8,8 +8,7 @@
 //! serialized under `KernelFileLock`).
 //!
 //! Supports both runtime wake/poll ingestion and active local Agent scanning
-//! (`list`, `read`, `claim`, `ack`) via CLI or stdio JSON-RPC / MCP without
-//! requiring cloud push inside MCP.
+//! (`list`, `read`, `claim`, `ack`) via the CLI.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -859,12 +858,7 @@ impl MailboxStore {
                 "Mailbox claimant identifier must be 1..=128 characters.",
             ));
         }
-        let lease_ms = if lease_ms == 0 {
-            DEFAULT_MAILBOX_CLAIM_LEASE_MS
-        } else {
-            lease_ms.min(MAX_MAILBOX_CLAIM_LEASE_MS)
-        };
-
+        let lease_ms = Self::lease_duration(lease_ms)?;
         let _lock = self.acquire_lock()?;
         let mut record = self
             .load_unlocked(item_id)?
@@ -880,17 +874,10 @@ impl MailboxStore {
                 ));
             }
             MailboxItemState::Claimed => {
-                if let Some(ref existing) = record.claim {
-                    if existing.claimed_by != claimant {
-                        return Err(entry_error(
-                            "mailbox_item_already_claimed",
-                            format!(
-                                "Mailbox item is currently claimed by '{}'.",
-                                existing.claimed_by
-                            ),
-                        ));
-                    }
-                }
+                return Err(entry_error(
+                    "mailbox_item_already_claimed",
+                    "Mailbox item already has an active lease.",
+                ));
             }
             MailboxItemState::Pending => {}
         }
@@ -903,8 +890,48 @@ impl MailboxStore {
             claimed_by: claimant.to_string(),
             claim_token,
             claimed_at_ms: now_ms,
-            expires_at_ms: now_ms.saturating_add(lease_ms as i64),
+            expires_at_ms: now_ms.saturating_add(lease_ms),
         });
+        self.save_unlocked(&record)?;
+        Ok(record)
+    }
+
+    fn lease_duration(ms: u64) -> Result<i64> {
+        let bounded = if ms == 0 {
+            DEFAULT_MAILBOX_CLAIM_LEASE_MS
+        } else {
+            ms.min(MAX_MAILBOX_CLAIM_LEASE_MS)
+        };
+        i64::try_from(bounded).map_err(|e| {
+            entry_error("mailbox_lease_invalid", "Invalid lease duration").caused_by(e)
+        })
+    }
+
+    /// Extend an active lease without rotating its token or changing its owner.
+    pub fn renew(&self, item_id: &str, claim_token: &str, lease_ms: u64) -> Result<MailboxRecord> {
+        let _lock = self.acquire_lock()?;
+        let mut record = self
+            .load_unlocked(item_id)?
+            .ok_or_else(|| entry_error("mailbox_item_not_found", "Mailbox item does not exist."))?;
+        let now = now_epoch_ms();
+        let claim = record
+            .claim
+            .as_mut()
+            .filter(|c| {
+                record.state == MailboxItemState::Claimed
+                    && c.expires_at_ms > now
+                    && !claim_token.is_empty()
+                    && c.claim_token == claim_token
+            })
+            .ok_or_else(|| {
+                entry_error(
+                    "mailbox_claim_token_mismatch",
+                    "Renewal requires the active lease token.",
+                )
+            })?;
+        claim.expires_at_ms = claim
+            .expires_at_ms
+            .max(now.saturating_add(Self::lease_duration(lease_ms)?));
         self.save_unlocked(&record)?;
         Ok(record)
     }

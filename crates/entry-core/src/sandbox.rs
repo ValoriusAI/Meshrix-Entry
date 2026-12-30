@@ -70,6 +70,18 @@ pub const PROTECTED_WORKSPACE_SUBPATHS: &[&str] = &[
     ".husky",
 ];
 
+const OVERLAY_PROTECTED_PATHS: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cursor",
+    ".opencode",
+    ".ahe",
+    ".git/config",
+    ".git/objects/info",
+    ".git/hooks",
+];
+
 /// Workspace-relative literal files locked read-only inside writable roots.
 pub const PROTECTED_WORKSPACE_LITERALS: &[&str] = &[
     ".git/config",
@@ -248,6 +260,7 @@ fn is_executable(path: &Path) -> bool {
 pub struct SandboxPlan {
     pub data_dir: PathBuf,
     pub spool_dir: PathBuf,
+    pub overlay_work_dir: Option<PathBuf>,
     /// Bound workspace or configured command working directory, if any.
     pub writable_root: Option<PathBuf>,
     pub mode: SandboxMode,
@@ -264,7 +277,129 @@ pub struct SandboxPlan {
 
 impl SandboxPlan {
     pub(crate) fn scratch_work_dir(&self) -> PathBuf {
-        self.spool_dir.join("work")
+        self.overlay_work_dir
+            .clone()
+            .unwrap_or_else(|| self.spool_dir.join("work"))
+    }
+
+    pub(crate) fn runner(&self, va_home: PathBuf) -> Result<orditela_sdk::runner::CoreRunner> {
+        let home = self.spool_dir.join("runner");
+        crate::private_fs::ensure_owned_dir(&self.data_dir, &home)?;
+        orditela_sdk::runner::CoreRunner::open(home, va_home)
+            .map_err(crate::managed::defense::runner_error)
+    }
+
+    pub(crate) fn provision(
+        &mut self,
+        runner: &orditela_sdk::runner::CoreRunner,
+        resume: bool,
+    ) -> Result<()> {
+        use orditela_sdk::layerfs::WorkspaceOverlay;
+        let work = self.spool_dir.join("runner/cow/turn/workspace");
+        if resume {
+            // Existing sessions must keep their original cwd, including pre-LayerFS sessions.
+            if work.try_exists()? {
+                crate::private_fs::ensure_owned_dir(&self.data_dir, &work)?;
+                self.overlay_work_dir = Some(work);
+            } else if !self.spool_dir.join("work").is_dir() {
+                return Err(entry_error(
+                    "managed_workspace_unavailable",
+                    "Missing resume workspace",
+                ));
+            }
+            return Ok(());
+        }
+        let seed = self.spool_dir.join("work");
+        let source = match &self.writable_root {
+            Some(path) => {
+                let source = path.canonicalize()?;
+                let managed = crate::managed::config::managed_dir(&self.data_dir).canonicalize()?;
+                if !path.is_absolute()
+                    || source.starts_with(&managed)
+                    || managed.starts_with(&source)
+                {
+                    return Err(entry_error(
+                        "managed_workspace_unsafe",
+                        "Workspace overlaps managed state",
+                    ));
+                }
+                let git = source.join(".git");
+                if git.is_symlink() {
+                    return Err(entry_error(
+                        "managed_workspace_unsafe",
+                        "Unsafe Git metadata link",
+                    ));
+                }
+                source
+            }
+            None => {
+                crate::private_fs::ensure_owned_dir(&self.data_dir, &seed)?;
+                seed
+            }
+        };
+        let overlay: WorkspaceOverlay = runner
+            .provision_layerfs_workspace("turn", &source, None)
+            .map_err(crate::managed::defense::runner_error)?;
+        if overlay.work_dir != work.canonicalize()? {
+            return Err(entry_error(
+                "managed_workspace_unsafe",
+                "Unexpected overlay location",
+            ));
+        }
+        if source.join(".git").is_file() {
+            // A linked checkout's .git file points back into the live repository.
+            // Replace only the overlay copy with private refs and an independent index.
+            use crate::managed::publication::local_git;
+            let metadata = overlay.overlay_root.join("metadata");
+            if !local_git()
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args([
+                    "clone",
+                    "--local",
+                    "--shared",
+                    "--no-checkout",
+                    "--no-tags",
+                    "--",
+                ])
+                .arg(&source)
+                .arg(&metadata)
+                .output()?
+                .status
+                .success()
+            {
+                return Err(entry_error(
+                    "managed_workspace_unavailable",
+                    "Cannot isolate linked Git metadata",
+                ));
+            }
+            std::fs::rename(
+                work.join(".git"),
+                overlay.overlay_root.join("original-gitfile"),
+            )?;
+            std::fs::rename(metadata.join(".git"), work.join(".git"))?;
+            if !local_git()
+                .arg("-C")
+                .arg(&work)
+                .args(["read-tree", "HEAD"])
+                .output()?
+                .status
+                .success()
+            {
+                return Err(entry_error(
+                    "managed_workspace_unavailable",
+                    "Cannot initialize the overlay index",
+                ));
+            }
+        }
+        if source.join(".git").exists() && !work.join(".git").symlink_metadata()?.is_dir() {
+            return Err(entry_error(
+                "managed_workspace_unsafe",
+                "Overlay Git metadata unavailable",
+            ));
+        }
+        self.overlay_work_dir = Some(work);
+        self.writable_root = None;
+        Ok(())
     }
 }
 
@@ -620,7 +755,7 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
 
     #[cfg(target_os = "linux")]
     if backend == SandboxBackend::LinuxBubblewrap {
-        ensure_bwrap_ro_stubs(&plan.data_dir, &plan.spool_dir)?;
+        ensure_bwrap_ro_stubs(&plan.data_dir, work_dir.parent().unwrap_or(&plan.spool_dir))?;
     }
 
     let managed_root = canonical_or_lexical(&crate::managed::config::managed_dir(&plan.data_dir));
@@ -981,6 +1116,32 @@ pub fn build_seatbelt_profile_with_options(
         ));
     }
 
+    if let Some(spool) = tmp_dir.parent() {
+        let shims = spool.join("runner/defense-shims");
+        if shims.is_dir() {
+            lines.push(format!(
+                "(allow file-read-metadata (literal \"{}\"))",
+                sbpl_escape(&spool.join("runner"))
+            ));
+            lines.push(format!(
+                "(allow file-read* (subpath \"{}\"))",
+                sbpl_escape(&shims)
+            ));
+            lines.push(format!(
+                "(deny file-write* (subpath \"{}\"))",
+                sbpl_escape(&shims)
+            ));
+        }
+    }
+    for rel in OVERLAY_PROTECTED_PATHS {
+        let target = work_dir.join(rel);
+        if target.exists() {
+            lines.push(format!(
+                "(deny file-write* (subpath \"{}\"))",
+                sbpl_escape(&target)
+            ));
+        }
+    }
     // Highest-precedence self-escalation lock:
     // - Bound host workspaces (`writable_root.is_some()`): lock all
     //   `PROTECTED_WORKSPACE_SUBPATHS` and `PROTECTED_WORKSPACE_LITERALS`.
@@ -1156,6 +1317,23 @@ pub fn build_bwrap_args_with_options(
         args.extend(["--bind".to_string(), s.clone(), s]);
     }
 
+    if let Some(spool) = tmp_dir.parent() {
+        let shims = spool.join("runner/defense-shims");
+        if shims.is_dir() {
+            let s = shims.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".into(), s.clone(), s]);
+        }
+    }
+    for rel in OVERLAY_PROTECTED_PATHS {
+        let target = work_dir.join(rel);
+        if target
+            .symlink_metadata()
+            .is_ok_and(|meta| !meta.is_symlink())
+        {
+            let s = target.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".into(), s.clone(), s]);
+        }
+    }
     // Lock self-escalation paths: full lock inside bound host workspaces
     // (`writable_root.is_some()`), and only `.git/hooks` inside ephemeral
     // disposable `<spool>/work` so Agents can freely edit `.env*`, `.mcp.json`,
@@ -1522,6 +1700,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let err = prepare_sandbox(&SandboxPlan {
+            overlay_work_dir: None,
             data_dir: dir.path().to_path_buf(),
             spool_dir: dir.path().join("managed/spool/t1"),
             writable_root: None,
@@ -1539,6 +1718,7 @@ mod tests {
     fn wrap_a4aa_spec_preserves_resume_spawn_args_and_env_policy() {
         let dir = tempfile::tempdir().unwrap();
         let plan = SandboxPlan {
+            overlay_work_dir: None,
             data_dir: dir.path().to_path_buf(),
             spool_dir: dir.path().join("managed/spool/t1"),
             writable_root: None,
@@ -1676,6 +1856,7 @@ mod tests {
         std::fs::write(&secret_probe, "{\"secret\":true}").unwrap();
 
         let sandbox = prepare_sandbox(&SandboxPlan {
+            overlay_work_dir: None,
             data_dir: data.path().to_path_buf(),
             spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task1"),
             writable_root: Some(ws.path().to_path_buf()),
@@ -1767,6 +1948,7 @@ mod tests {
         assert!(!list_managed.status().await.unwrap().success());
 
         let scratch_sandbox = prepare_sandbox(&SandboxPlan {
+            overlay_work_dir: None,
             data_dir: data.path().to_path_buf(),
             spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task_git"),
             writable_root: None,
@@ -1803,6 +1985,7 @@ mod tests {
 
         // 5. ReadOnly mode blocks writing even inside the bound workspace.
         let ro_sandbox = prepare_sandbox(&SandboxPlan {
+            overlay_work_dir: None,
             data_dir: data.path().to_path_buf(),
             spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task2"),
             writable_root: Some(ws.path().to_path_buf()),
@@ -1913,6 +2096,7 @@ mod tests {
             .success());
 
         let sandbox = prepare_sandbox(&SandboxPlan {
+            overlay_work_dir: None,
             data_dir: data.path().to_path_buf(),
             spool_dir,
             writable_root: None,

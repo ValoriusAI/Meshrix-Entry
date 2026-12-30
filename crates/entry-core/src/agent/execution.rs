@@ -12,15 +12,7 @@ use tokio::sync::oneshot;
 
 use crate::Result;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VirtualCustodyReceipt {
-    pub selector: String,
-    pub profile: String,
-    pub spec_hash: String,
-    pub registry_hash: String,
-    pub va_version: String,
-}
+pub use orditela_sdk::runner::VirtualCustodyReceipt;
 
 /// Wrap untrusted cloud task text inside a randomized nonce boundary.
 pub fn prompt_envelope_text(raw_prompt: &str) -> String {
@@ -173,6 +165,7 @@ pub enum ExecutionProgressKind {
 /// Controlled execution, anti-pollution, and stage hook policy passed into an Agent turn.
 #[derive(Debug, Clone)]
 pub struct AgentExecutionSecurity {
+    pub defense: orditela_sdk::defense::CommandDefensePolicy,
     pub sandbox_plan: Option<crate::sandbox::SandboxPlan>,
     pub prompt_envelope: bool,
     pub strip_credentials: bool,
@@ -185,6 +178,7 @@ pub struct AgentExecutionSecurity {
 impl Default for AgentExecutionSecurity {
     fn default() -> Self {
         Self {
+            defense: Default::default(),
             sandbox_plan: None,
             prompt_envelope: false,
             strip_credentials: true,

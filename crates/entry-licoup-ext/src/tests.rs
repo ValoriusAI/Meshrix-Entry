@@ -1,68 +1,8 @@
+use crate::pack::{package_licopkg, ENTRY_BINARY_REL};
+use flate2::read::DeflateDecoder;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-
-use flate2::read::DeflateDecoder;
-use meshrix_entry_core::custody::FileCustodyAdapter;
-use meshrix_entry_core::envelope::{sign_mldsa87_envelope, SIGNATURE_ALG_ML_DSA_87};
-use meshrix_entry_core::keys::{mldsa87_keypair_from_seed, sha256_hex};
-use meshrix_entry_core::managed::config::{
-    save_managed_config, ManagedConfig, ManagedWorkspaceSpec,
-};
-use meshrix_entry_core::managed::coordination::{
-    forward_stage_to_peer, load_coordination, start_peer_server, update_and_notify_coordination,
-    CoordinationPeerKind, ForwardStageRequest, HandoffReadyResult, PeerControlHandler,
-    PeerDescribeResult,
-};
-use meshrix_entry_core::managed::mailbox::MailboxStore;
-use meshrix_entry_core::managed::pipeline::load_pipeline_ledger;
-use meshrix_entry_core::managed::policy_v2::{
-    compute_endpoint_policy_digest, EndpointPolicyStage, EndpointStageKind,
-    EndpointStageNetworkAccess, EndpointStageSandboxMode, ENDPOINT_DISPATCH_SIGNING_DOMAIN,
-    ENDPOINT_POLICY_SIGNING_DOMAIN,
-};
-use meshrix_entry_core::managed::signature::TrustedSigningKey;
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
-
-use crate::bridge::serve_host_bridge;
-use crate::pack::{package_licopkg, ENTRY_BINARY_REL};
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("git must run");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn sign_envelope_v2(domain: &str, key_id: &str, seed: [u8; 32], core: Value) -> Value {
-    let kp = mldsa87_keypair_from_seed(&seed).unwrap();
-    sign_mldsa87_envelope(domain, core.as_object().unwrap().clone(), key_id, &kp).unwrap()
-}
-
-fn make_trusted_key(key_id: &str, seed: [u8; 32]) -> TrustedSigningKey {
-    let kp = mldsa87_keypair_from_seed(&seed).unwrap();
-    TrustedSigningKey {
-        key_id: key_id.to_string(),
-        alg: SIGNATURE_ALG_ML_DSA_87.to_string(),
-        public_key: kp.public_key_b64(),
-        label: Some("test-root".to_string()),
-    }
-}
-
 fn parse_zip_central_directory(bytes: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
     // Locate EOCD
     let mut eocd_pos = None;
@@ -181,707 +121,510 @@ fn licopkg_packaging_validates_limits_manifest_and_unix_mode() {
     assert_eq!(page["schema"], "licoup.ui-contribution.v1");
     assert_eq!(page["kind"], "resource-view");
     assert_eq!(page["resourceFormat"], "licoup.ui.page-resource.v1");
+    assert_eq!(manifest["displayName"], "Meshrix Plugin for Lico");
+    let permissions = manifest["permissions"].as_array().unwrap();
+    assert_eq!(manifest["activation"], "startup");
+    assert_eq!(permissions.len(), 8);
+    for name in [
+        "carrier.background",
+        "network.outbound",
+        "custody.access",
+        "project.write",
+        "ui.publish",
+        "notify.post",
+        "collaboration.write",
+        "agent.execute",
+    ] {
+        let scope = if name != "agent.execute" {
+            "plugin:io.meshrix.entry"
+        } else {
+            "workspace:governed"
+        };
+        assert!(permissions
+            .contains(&json!({"capability":format!("licoup.host/{name}"),"scope":scope})));
+    }
 }
 
-struct MockStandalonePeer {
-    carrier_active: Arc<AtomicBool>,
-    seen_revision: Arc<AtomicU64>,
-    handoff_called: Arc<AtomicBool>,
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    net::{TcpListener, TcpStream},
+    time::{timeout, Duration},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+async fn send(writer: &mut DuplexStream, value: Value) {
+    writer
+        .write_all(format!("{value}\n").as_bytes())
+        .await
+        .unwrap();
 }
-
-#[async_trait::async_trait]
-impl PeerControlHandler for MockStandalonePeer {
-    async fn describe(&self) -> PeerDescribeResult {
-        PeerDescribeResult {
-            peer: CoordinationPeerKind::Standalone,
-            pid: std::process::id(),
-            carrier_active: self.carrier_active.load(Ordering::SeqCst),
-            forwarding_to_licoup: false,
-            in_flight_stage: None,
-            reload_on_sighup: Some(false),
-            coordination_revision: self.seen_revision.load(Ordering::SeqCst),
-            last_checkpoint_seq: 0,
-            endpoint_id: Some("ep_00000000-0000-0000-0000-000000000001".to_string()),
-        }
-    }
-
-    async fn on_coordination_changed(&self, revision: u64) {
-        self.seen_revision.store(revision, Ordering::SeqCst);
-    }
-
-    async fn on_handoff_request(
-        &self,
-        _target: CoordinationPeerKind,
-        _drain_current_stage: bool,
-    ) -> meshrix_entry_core::Result<HandoffReadyResult> {
-        self.handoff_called.store(true, Ordering::SeqCst);
-        self.carrier_active.store(false, Ordering::SeqCst);
-        Ok(HandoffReadyResult {
-            endpoint_id: Some("ep_00000000-0000-0000-0000-000000000001".to_string()),
-            last_checkpoint_seq: 0,
-            drained: true,
-            transition: "shutdown".to_string(),
-        })
-    }
+async fn receive(reader: &mut tokio::io::Lines<BufReader<DuplexStream>>) -> Value {
+    let line = reader.next_line().await.unwrap().unwrap();
+    assert!(!line.contains("oat_fixture"));
+    serde_json::from_str(&line).unwrap()
 }
 
 #[tokio::test]
-async fn c14_session_claim_execute_handoff_and_forward_stage_end_to_end() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.path().join("data");
-    let worktree = dir.path().join("repo");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    std::fs::create_dir_all(&worktree).unwrap();
-
-    // Initialize clean git worktree
-    git(&worktree, &["init", "-q"]);
-    git(&worktree, &["config", "user.name", "Test"]);
-    git(&worktree, &["config", "user.email", "test@meshrix.local"]);
-    git(&worktree, &["config", "commit.gpgsign", "false"]);
-    std::fs::write(worktree.join("README.md"), "initial\n").unwrap();
-    git(&worktree, &["add", "README.md"]);
-    git(&worktree, &["commit", "-q", "-m", "initial"]);
-    let base_sha = git(&worktree, &["rev-parse", "HEAD"]);
-
-    // Sign policy v2 (worker + verifier) and dispatch v2 with ML-DSA-87
-    let seed = [7u8; 32];
-    let key_id = "org.signer:0123456789abcdef";
-    let trusted_key = make_trusted_key(key_id, seed);
-
-    let mut cfg = ManagedConfig {
-        server_origin: "https://device.meshrix.example".to_string(),
-        endpoint_id: Some("ep_00000000-0000-0000-0000-000000000001".to_string()),
-        organization_id: Some("org_test_01".to_string()),
-        tenant_id: Some("organization:org_test_01".to_string()),
-        ..ManagedConfig::default()
-    };
-    cfg.security.trusted_keys = vec![trusted_key];
-    cfg.workspaces.push(ManagedWorkspaceSpec {
-        workspace_id: "ws_main".to_string(),
-        label: "Main Repo".to_string(),
-        path: worktree.to_string_lossy().into_owned(),
-        hint: None,
-    });
-    save_managed_config(&data_dir, &cfg).unwrap();
-
-    let now_ms = 1_700_000_000_000i64;
-    let exp_ms = 4_000_000_000_000i64;
-    let signed_policy = sign_envelope_v2(
-        ENDPOINT_POLICY_SIGNING_DOMAIN,
-        key_id,
-        seed,
-        json!({
-            "v": 2,
-            "cryptoSuite": "pq-mldsa87-v1",
-            "policyId": "pol_c14_01",
-            "organizationId": "org_test_01",
-            "pipelineId": "pipe_c14_01",
-            "issuedAt": now_ms,
-            "expiresAt": exp_ms,
-            "repositoryScope": {
-                "allowedRepositories": ["meshrix/client"],
-                "allowedRefPatterns": ["refs/heads/cand/*"],
-                "protectedRefs": ["refs/heads/main"]
-            },
-            "sandboxPosture": {
-                "osIsolation": "preferred",
-                "stripCredentials": true,
-                "verifyRegistrySeal": false,
-                "gitEnvironmentScrub": true
-            },
-            "stages": [
-                {
-                    "stageSeq": 1,
-                    "stageId": "worker",
-                    "kind": "worker",
-                    "roleBinding": "virtual-agent:binding/worker.default",
-                    "sandboxMode": "isolated-no-push",
-                    "networkAccess": "none",
-                    "allowGitPush": false
-                },
-                {
-                    "stageSeq": 2,
-                    "stageId": "verifier",
-                    "kind": "verifier",
-                    "roleBinding": "virtual-agent:binding/verifier.default",
-                    "sandboxMode": "readonly",
-                    "networkAccess": "none",
-                    "allowGitPush": false
-                }
-            ]
-        }),
-    );
-    let policy_digest = compute_endpoint_policy_digest(&signed_policy).unwrap();
-    let signed_dispatch = sign_envelope_v2(
-        ENDPOINT_DISPATCH_SIGNING_DOMAIN,
-        key_id,
-        seed,
-        json!({
-            "v": 2,
-            "cryptoSuite": "pq-mldsa87-v1",
-            "dispatchId": "disp_c14_01",
-            "taskId": "task_c14_01",
-            "pipelineId": "pipe_c14_01",
-            "policyId": "pol_c14_01",
-            "policyDigest": policy_digest,
-            "organizationId": "org_test_01",
-            "endpointId": "ep_00000000-0000-0000-0000-000000000001",
-            "workspaceId": "ws_main",
-            "capabilityId": "agent.task.dispatch",
-            "repository": "meshrix/client",
-            "baseSha": base_sha,
-            "targetCandidateRef": "refs/heads/cand/task_c14_01",
-            "parameters": { "prompt": "Implement feature and commit locally." },
-            "issuedAt": now_ms,
-            "expiresAt": exp_ms
-        }),
-    );
-
-    let mailbox = MailboxStore::open(&data_dir).unwrap();
-    mailbox
-        .ingest_raw(
-            None,
-            &signed_policy,
-            &cfg.security.trusted_keys,
-            None,
-            Some(now_ms),
-        )
-        .unwrap();
-    let dispatch_rec = mailbox
-        .ingest_raw(
-            None,
-            &signed_dispatch,
-            &cfg.security.trusted_keys,
-            None,
-            Some(now_ms),
-        )
-        .unwrap();
-
-    // Start mock standalone peer
-    let standalone_active = Arc::new(AtomicBool::new(true));
-    let standalone_rev = Arc::new(AtomicU64::new(0));
-    let standalone_handoff = Arc::new(AtomicBool::new(false));
-    let _standalone_guard = start_peer_server(
-        &data_dir,
-        CoordinationPeerKind::Standalone,
-        Arc::new(MockStandalonePeer {
-            carrier_active: standalone_active.clone(),
-            seen_revision: standalone_rev.clone(),
-            handoff_called: standalone_handoff.clone(),
-        }),
-    )
-    .await
-    .unwrap();
-
-    // Connect bidirectional C14 stdio pipes
-    let (host_to_ext_w, host_to_ext_r) = tokio::io::duplex(256 * 1024);
-    let (ext_to_host_w, ext_to_host_r) = tokio::io::duplex(256 * 1024);
-
-    let custody = Arc::new(FileCustodyAdapter::new(data_dir.join("custody"), [3u8; 32]).unwrap());
-    let dd_clone = data_dir.clone();
-    let bridge_task = tokio::spawn(async move {
-        serve_host_bridge(
-            dd_clone,
-            custody,
-            BufReader::new(host_to_ext_r),
-            ext_to_host_w,
-        )
-        .await
-        .unwrap();
-    });
-
-    let mut host_writer = host_to_ext_w;
-    let mut host_reader = BufReader::new(ext_to_host_r).lines();
-
-    let recorded_host_calls = Arc::new(Mutex::new(Vec::<String>::new()));
-    let worktree_for_host = worktree.clone();
-    let recorded_clone = recorded_host_calls.clone();
-
-    // Helper: send a JSON-RPC request from host and collect responses while answering plugin -> host calls
-    async fn host_call(
-        writer: &mut tokio::io::DuplexStream,
-        reader: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
-        id: u64,
-        method: &str,
-        params: Value,
-        worktree: &Path,
-        recorded: &Arc<Mutex<Vec<String>>>,
-    ) -> Value {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let mut line = serde_json::to_vec(&req).unwrap();
-        line.push(b'\n');
-        writer.write_all(&line).await.unwrap();
-        writer.flush().await.unwrap();
-
-        loop {
-            let next = reader.next_line().await.unwrap().expect("EOF from plugin");
-            let frame: Value = serde_json::from_str(next.trim()).unwrap();
-            if let Some(m) = frame.get("method").and_then(Value::as_str) {
-                recorded.lock().await.push(m.to_string());
-                if let Some(req_id) = frame.get("id").cloned() {
-                    let result = if m == "host.agent.execute" {
-                        let p = &frame["params"];
-                        let readonly = p["readonly"].as_bool().unwrap_or(false);
-                        assert_eq!(
-                            p["sandboxMode"].as_str(),
-                            Some(if readonly {
-                                "read-only"
-                            } else {
-                                "workspace-write"
-                            }),
-                            "host.agent.execute must send kebab-case sandboxMode"
-                        );
-                        if !readonly {
-                            std::fs::write(worktree.join("WORK.txt"), "done\n").unwrap();
-                            git(worktree, &["add", "WORK.txt"]);
-                            git(worktree, &["commit", "-q", "-m", "worker stage commit"]);
-                        }
-                        let head = git(worktree, &["rev-parse", "HEAD"]);
-                        let tree = git(worktree, &["rev-parse", "HEAD^{tree}"]);
-                        json!({
-                            "sessionId": "sess_host_01",
-                            "exitCode": 0,
-                            "outputSummary": format!("executed {}", p["stageId"]),
-                            "headSha": head,
-                            "treeSha": tree,
-                        })
-                    } else {
-                        json!({ "ok": true })
-                    };
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": result,
-                    });
-                    let mut resp_bytes = serde_json::to_vec(&resp).unwrap();
-                    resp_bytes.push(b'\n');
-                    writer.write_all(&resp_bytes).await.unwrap();
-                    writer.flush().await.unwrap();
-                }
-                continue;
-            }
-            if frame.get("id").and_then(Value::as_u64) == Some(id) {
-                assert!(
-                    frame.get("error").is_none(),
-                    "unexpected error from plugin: {frame}"
-                );
-                return frame["result"].clone();
-            }
-        }
+async fn custody_get_set_delete_and_redacted_failures() {
+    use crate::cloud::Auth;
+    for raw in ["mxak1_fixture", "oat_fixture"] {
+        let auth = Auth::parse(raw.as_bytes()).unwrap();
+        let stored = serde_json::to_value(auth).unwrap();
+        assert_eq!(stored["tokenType"], "Bearer");
+        assert_eq!(stored["origin"], "https://mcp.meshrix.io/mcp");
     }
-
-    // 1. Initialize
-    let init_res = host_call(
-        &mut host_writer,
-        &mut host_reader,
-        1,
-        "extension.initialize",
-        json!({ "protocol": { "major": 1, "minimumMinor": 0 }, "maxFrameBytes": 65536 }),
-        &worktree_for_host,
-        &recorded_clone,
+    assert!(Auth::parse(
+        br#"{"accessToken":"oat_fixture","tokenType":"Bearer","expiresAtUnixMs":1}"#
+    )
+    .is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, reader) = tokio::io::duplex(65536);
+    let (writer, output) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(output).lines();
+    let task = tokio::spawn(crate::bridge::serve(
+        Some(dir.path().into()),
+        BufReader::new(reader),
+        writer,
+    ));
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","method":"extension.initialize","id":1}),
     )
     .await;
+    assert_eq!(receive(&mut lines).await["id"], 1);
+    assert_eq!(receive(&mut lines).await["method"], "extension.ready");
+    let get = receive(&mut lines).await;
+    assert_eq!(get["method"], "host.custody.get");
+    assert_eq!(get["params"], json!({"ref":"mcp.auth"}));
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","id":get["id"],"result":{"found":false}}),
+    )
+    .await;
+    send(&mut input,json!({"jsonrpc":"2.0","method":"ui.action","id":2,"params":{"actionId":"auth.set","values":{"accessToken":"oat_fixture","tokenType":"Bearer"}}})).await;
+    let set = receive(&mut lines).await;
+    assert_eq!(set["method"], "host.custody.set");
+    let raw = URL_SAFE_NO_PAD
+        .decode(set["params"]["secretBase64"].as_str().unwrap())
+        .unwrap();
     assert_eq!(
-        init_res["profiles"],
-        json!(["host-bridge", "declarative-ui"])
+        serde_json::from_slice::<Value>(&raw).unwrap()["accessToken"],
+        "oat_fixture"
     );
-
-    // 2. ui.describe
-    let page = host_call(
-        &mut host_writer,
-        &mut host_reader,
-        2,
-        "ui.describe",
-        json!({}),
-        &worktree_for_host,
-        &recorded_clone,
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","id":set["id"],"error":{"message":"oat_fixture"}}),
     )
     .await;
-    assert_eq!(page["schema"], "licoup.ui.page-resource.v1");
-    assert_eq!(page["pluginId"], "io.meshrix.entry");
-    assert_eq!(page["badgeCount"], 2);
-
-    // 3. ui.action(settings.update) -> toggles coordination.json & notifies standalone.sock
-    let updated_page = host_call(
-        &mut host_writer,
-        &mut host_reader,
-        3,
-        "ui.action",
-        json!({
-            "actionId": "settings.update",
-            "values": { "autoTakeoverByLicoup": true, "autoForwardToLicoup": true }
-        }),
-        &worktree_for_host,
-        &recorded_clone,
+    assert!(receive(&mut lines).await.get("error").is_some());
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","method":"ui.action","id":3,"params":{"actionId":"auth.delete"}}),
     )
     .await;
-    assert_eq!(updated_page["schema"], "licoup.ui.page-resource.v1");
-    let coord = load_coordination(&data_dir).unwrap();
-    assert_eq!(coord.revision, 1);
-    assert!(coord.auto_takeover_by_licoup);
-    assert!(coord.auto_forward_to_licoup);
-    assert_eq!(standalone_rev.load(Ordering::SeqCst), 1);
-    assert!(standalone_handoff.load(Ordering::SeqCst));
-
-    // Bidirectional sync: standalone updates coordination.json -> notifies licoup-plugin.sock -> host.ui.publish
-    let r2 = update_and_notify_coordination(
-        &data_dir,
-        CoordinationPeerKind::Standalone,
-        Some(1),
-        Some(false),
-        Some(true),
-    )
-    .await
-    .unwrap();
-    assert_eq!(r2.revision, 2);
-
-    // 4. ui.action(mailbox.claim_execute) -> collaboration.upsert + host.agent.execute (worker & verifier) + checkpoints
-    let after_exec = host_call(
-        &mut host_writer,
-        &mut host_reader,
-        4,
-        "ui.action",
-        json!({
-            "actionId": "mailbox.claim_execute",
-            "targetId": dispatch_rec.item_id,
-        }),
-        &worktree_for_host,
-        &recorded_clone,
+    let delete = receive(&mut lines).await;
+    assert_eq!(delete["method"], "host.custody.delete");
+    assert_eq!(delete["params"], json!({"ref":"mcp.auth"}));
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","id":delete["id"],"result":{"ok":true}}),
     )
     .await;
-    assert_eq!(after_exec["badgeCount"], 1);
-
-    let ledger = load_pipeline_ledger(&data_dir, "task_c14_01")
-        .unwrap()
-        .expect("pipeline ledger persisted");
-    assert_eq!(ledger.stage_history.len(), 4); // worker running/succeeded + verifier running/succeeded
-    assert_ne!(ledger.current_head_sha.as_deref(), Some(base_sha.as_str()));
-
-    let calls = recorded_host_calls.lock().await.clone();
-    assert!(calls.contains(&"extension.ready".to_string()));
-    assert!(calls.contains(&"host.ui.publish".to_string()));
-    assert!(calls.contains(&"host.collaboration.upsert".to_string()));
-    assert!(
-        calls
-            .iter()
-            .filter(|m| m.as_str() == "host.agent.execute")
-            .count()
-            >= 2
-    );
-    assert!(calls.contains(&"host.notify.post".to_string()));
-
-    // 5. peer.forward_stage directly over licoup-plugin.sock (simulating standalone auto_forward_to_licoup)
-    let fwd_req = ForwardStageRequest {
-        task_id: "task_fwd_01".to_string(),
-        stage: EndpointPolicyStage {
-            stage_seq: 2,
-            stage_id: "verifier".to_string(),
-            kind: EndpointStageKind::Verifier,
-            role_binding: Some("virtual-agent:binding/verifier.default".to_string()),
-            sandbox_mode: EndpointStageSandboxMode::Readonly,
-            network_access: EndpointStageNetworkAccess::None,
-            allow_git_push: false,
-            hook_rule_pack_id: None,
-            requires_audit_receipt: None,
-        },
-        workspace_path: worktree.to_string_lossy().into_owned(),
-        policy_digest: format!("sha256:{}", sha256_hex(b"fwd")),
-        base_sha: Some(base_sha),
-        allowed_repositories: vec!["meshrix/client".to_string()],
-        pipeline_id: Some("pipe_fwd".to_string()),
-        policy_id: Some("pol_fwd".to_string()),
-        dispatch_id: Some("disp_fwd".to_string()),
-        head_sha: None,
-        target_candidate_ref: None,
-        prompt: Some("Verify worktree readonly.".to_string()),
-    };
-    let forward_res = tokio::select! {
-        res = forward_stage_to_peer(
-            &data_dir,
-            CoordinationPeerKind::LicoupPlugin,
-            &fwd_req,
-        ) => res.unwrap(),
-        // Serve incoming host.agent.execute on the stdio loop while forward_stage runs!
-        _ = async {
-            loop {
-                if let Ok(Some(next)) = host_reader.next_line().await {
-                    let frame: Value = serde_json::from_str(next.trim()).unwrap();
-                    if let (Some(req_id), Some(m)) = (frame.get("id"), frame.get("method").and_then(Value::as_str)) {
-                        let result = if m == "host.agent.execute" {
-                            let p = &frame["params"];
-                            assert_eq!(
-                                p["sandboxMode"].as_str(),
-                                Some("read-only"),
-                                "forwarded readonly verifier must send sandboxMode=read-only"
-                            );
-                            let head = git(&worktree_for_host, &["rev-parse", "HEAD"]);
-                            let tree = git(&worktree_for_host, &["rev-parse", "HEAD^{tree}"]);
-                            json!({
-                                "sessionId": "sess_fwd_01",
-                                "exitCode": 0,
-                                "outputSummary": "verified",
-                                "headSha": head,
-                                "treeSha": tree,
-                            })
-                        } else {
-                            json!({ "ok": true })
-                        };
-                        let resp = json!({ "jsonrpc": "2.0", "id": req_id, "result": result });
-                        let mut bytes = serde_json::to_vec(&resp).unwrap();
-                        bytes.push(b'\n');
-                        host_writer.write_all(&bytes).await.unwrap();
-                        host_writer.flush().await.unwrap();
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }
-        } => unreachable!(),
-    };
-    assert_eq!(forward_res.stop_reason, "end_turn");
-
-    // 6. Shutdown
-    let shutdown_res = host_call(
-        &mut host_writer,
-        &mut host_reader,
-        5,
-        "extension.shutdown",
-        json!({}),
-        &worktree_for_host,
-        &recorded_clone,
+    let page = receive(&mut lines).await;
+    assert_eq!(page["method"], "host.ui.publish");
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","id":page["id"],"result":{}}),
     )
     .await;
-    assert_eq!(shutdown_res["outcome"], "stopped");
-    bridge_task.await.unwrap();
+    assert_eq!(receive(&mut lines).await["id"], 3);
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","method":"extension.shutdown","id":4}),
+    )
+    .await;
+    task.await.unwrap().unwrap();
 }
 
-#[test]
-fn page_resource_matches_host_bridge_schema_strictly() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.path();
-
-    let allowed_tones = ["neutral", "info", "success", "warning", "danger"];
-    let allowed_styles = ["primary", "secondary", "danger"];
-    let allowed_step_statuses = ["pending", "running", "succeeded", "failed", "skipped"];
-
-    let standalone_active = PeerDescribeResult {
-        peer: CoordinationPeerKind::Standalone,
-        pid: 4242,
-        carrier_active: true,
-        forwarding_to_licoup: false,
-        in_flight_stage: None,
-        reload_on_sighup: Some(false),
-        coordination_revision: 1,
-        last_checkpoint_seq: 0,
-        endpoint_id: Some("ep_test".to_string()),
-    };
-    let standalone_idle = PeerDescribeResult {
-        carrier_active: false,
-        ..standalone_active.clone()
-    };
-
-    let contexts = [
-        crate::page::PageBuildContext {
-            data_dir,
-            generation: 1,
-            carrier_active: false,
-            standby: false,
-            standalone_peer: Some(&standalone_active),
-        },
-        crate::page::PageBuildContext {
-            data_dir,
-            generation: 2,
-            carrier_active: true,
-            standby: false,
-            standalone_peer: Some(&standalone_idle),
-        },
-        crate::page::PageBuildContext {
-            data_dir,
-            generation: 3,
-            carrier_active: true,
-            standby: false,
-            standalone_peer: None,
-        },
-        crate::page::PageBuildContext {
-            data_dir,
-            generation: 4,
-            carrier_active: false,
-            standby: true,
-            standalone_peer: None,
-        },
-    ];
-
-    for ctx in &contexts {
-        let page = crate::page::build_page_resource(ctx).unwrap();
-        let banner = page["banner"].as_object().unwrap();
-        let tone = banner["tone"].as_str().unwrap();
-        assert!(allowed_tones.contains(&tone), "invalid banner tone: {tone}");
-        for action in banner["actions"].as_array().unwrap() {
-            let a = action.as_object().unwrap();
-            assert!(a.get("tone").is_none(), "PageAction must not emit tone");
-            let style = a["style"].as_str().unwrap();
-            assert!(
-                allowed_styles.contains(&style),
-                "invalid PageAction style: {style}"
-            );
-        }
-
-        let sections = page["sections"].as_array().unwrap();
-        for section in sections {
-            let obj = section.as_object().unwrap();
-            match obj["kind"].as_str().unwrap() {
-                "progress" => {
-                    assert!(obj.get("taskId").is_none(), "progress must not have taskId");
-                    assert!(
-                        obj.get("subtitle").is_none(),
-                        "progress must not have subtitle"
-                    );
-                    for step in obj["steps"].as_array().unwrap() {
-                        let st = step["status"].as_str().unwrap();
-                        assert!(
-                            allowed_step_statuses.contains(&st),
-                            "invalid progress step status: {st}"
-                        );
-                    }
-                }
-                "settings" => {
-                    assert!(
-                        obj.get("actionId").is_none(),
-                        "settings must not emit actionId"
-                    );
-                    assert_eq!(
-                        obj.get("submitActionId").and_then(Value::as_str),
-                        Some("settings.update")
-                    );
-                }
-                _ => {}
-            }
-        }
+async fn websocket(stream: TcpStream) {
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    ws.send(Message::Text("ping".into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("pong".into())
+    );
+    for i in 0..100 {
+        let text = if i == 0 {
+            r#"{"wake":1}"#
+        } else {
+            r#"{"wake":1,"kind":"org.virtual_node.updated","nodeId":"task-1"}"#
+        };
+        ws.send(Message::Text(text.into())).await.unwrap();
     }
+    ws.close(None).await.unwrap();
 }
 
-#[tokio::test]
-async fn ui_action_error_emits_reason_code_and_missing_exit_code_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.path().to_path_buf();
-    let (host_to_ext_w, host_to_ext_r) = tokio::io::duplex(64 * 1024);
-    let (ext_to_host_w, ext_to_host_r) = tokio::io::duplex(64 * 1024);
-
-    let custody = Arc::new(FileCustodyAdapter::new(data_dir.join("custody"), [5u8; 32]).unwrap());
-    let bridge_task = tokio::spawn(async move {
-        serve_host_bridge(
-            data_dir,
-            custody,
-            BufReader::new(host_to_ext_r),
-            ext_to_host_w,
-        )
-        .await
-        .unwrap();
-    });
-
-    let mut host_writer = host_to_ext_w;
-    let mut host_reader = BufReader::new(ext_to_host_r).lines();
-
-    async fn send_req(writer: &mut tokio::io::DuplexStream, id: u64, method: &str, params: Value) {
-        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let mut line = serde_json::to_vec(&req).unwrap();
-        line.push(b'\n');
-        writer.write_all(&line).await.unwrap();
-        writer.flush().await.unwrap();
-    }
-
-    // Initialize
-    send_req(
-        &mut host_writer,
-        1,
-        "extension.initialize",
-        json!({ "protocol": { "major": 1, "minimumMinor": 0 } }),
-    )
-    .await;
+async fn http(mut socket: TcpStream, calls: &mut Vec<String>, fail_ack: bool) {
+    let mut reader = BufReader::new(&mut socket);
+    let mut len = 0;
     loop {
-        let line = host_reader.next_line().await.unwrap().unwrap();
-        let frame: Value = serde_json::from_str(line.trim()).unwrap();
-        if frame.get("id").and_then(Value::as_u64) == Some(1) {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
             break;
         }
-    }
-
-    // Trigger unknown ui.action -> expect error.data.reasonCode
-    send_req(
-        &mut host_writer,
-        2,
-        "ui.action",
-        json!({ "actionId": "nonexistent.action" }),
-    )
-    .await;
-    let err_frame = loop {
-        let line = host_reader.next_line().await.unwrap().unwrap();
-        let frame: Value = serde_json::from_str(line.trim()).unwrap();
-        if frame.get("id").and_then(Value::as_u64) == Some(2) {
-            break frame;
+        if let Some(value) = line.to_lowercase().strip_prefix("content-length: ") {
+            len = value.trim().parse().unwrap();
         }
-    };
-    let reason_code = err_frame["error"]["data"]["reasonCode"]
+    }
+    let mut buf = vec![0; len];
+    reader.read_exact(&mut buf).await.unwrap();
+    let frame: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(frame["method"], "tools/call");
+    let name = frame["params"]["name"]
         .as_str()
-        .expect("reasonCode present");
-    assert_eq!(reason_code, "ui_action_unknown");
-    assert!(
-        reason_code
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-        "reasonCode must be snake_case"
-    );
-
-    // Shutdown
-    send_req(&mut host_writer, 3, "extension.shutdown", json!({})).await;
-    loop {
-        let line = host_reader.next_line().await.unwrap().unwrap();
-        let frame: Value = serde_json::from_str(line.trim()).unwrap();
-        if frame.get("id").and_then(Value::as_u64) == Some(3) {
-            break;
+        .unwrap()
+        .strip_prefix("org.virtual_node.")
+        .unwrap();
+    calls.push(name.into());
+    let args = &frame["params"]["arguments"];
+    let mut data = json!({"ok":true,"organizationId":"org1","planId":"Plan-A","nodeId":"task-1","status":"in_progress"});
+    match name {
+        "list" => {
+            data = json!({"nodes":[{"organizationId":"org1","planId":"Plan-A","nodeId":"task-1","stateRoot":"root1","status":"ready",
+                "title":"Task","repoSlug":"ValoriusAI/Lico","outcome":"","prompt":"Do work","acceptanceCriteria":[],"progressSummary":"","completedCount":0,"totalCount":1,"sourceLocator":"https://cloud.meshrix.io/plans/A#task-1"}]});
         }
+        "claim" => {
+            assert_eq!(args["localPlanId"], "plan-a");
+            data["claimToken"] = json!("lease");
+        }
+        "sync" => assert_eq!(args["claimToken"], "lease"),
+        "complete" => {
+            assert_eq!(
+                *args,
+                json!({"organizationId":"org1","planId":"Plan-A","nodeId":"task-1","claimToken":"lease","status":"succeeded","commitSha":"abc","summary":"done"})
+            );
+            if fail_ack {
+                socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                return;
+            }
+            data["status"] = json!("succeeded");
+        }
+        _ => panic!("unexpected tool"),
     }
-    bridge_task.await.unwrap();
+    let result = if name == "sync" {
+        json!({"content":[{"text":data.to_string()}]})
+    } else {
+        json!({"structuredContent":data})
+    };
+    let frame = json!({"id":frame["id"],"jsonrpc":"2.0","result":result});
+    let (content_type, body) = if name == "list" {
+        ("text/event-stream", format!("data: {frame}\r\n\r\n"))
+    } else {
+        ("application/json", frame.to_string())
+    };
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+}
+
+// Exercise the real stdio codec, HTTP transport, WS reconnect and restart from the same root.
+async fn scenario(policy: &str, bound: bool, remove_cache: bool) {
+    let confirm = policy == "project_and_confirm";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let workspace = root.canonicalize().unwrap();
+    let bindings = if bound {
+        json!({"ValoriusAI/Lico":workspace})
+    } else {
+        json!({})
+    };
+    std::fs::write(
+        root.join("settings.json"),
+        json!({"wakeupPolicy":policy,"workspaces":bindings}).to_string(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let secret = URL_SAFE_NO_PAD.encode(
+        json!({"origin":origin,"accessToken":"oat_fixture","tokenType":"Bearer"}).to_string(),
+    );
+    let auto = policy == "auto_dispatch" && bound;
+    let mut calls = Vec::new();
+    let mut hosts = Vec::new();
+    let mut target = Value::Null;
+    for round in 0..if auto || confirm { 2 } else { 1 } {
+        let cold = confirm && round == 1;
+        let mut parked = Vec::new();
+        if cold && remove_cache {
+            std::fs::remove_file(root.join("inbox.json")).unwrap();
+        }
+        let (mut input, reader) = tokio::io::duplex(65536);
+        let (writer, output) = tokio::io::duplex(65536);
+        let mut lines = BufReader::new(output).lines();
+        let task = tokio::spawn(crate::bridge::serve(
+            Some(root.into()),
+            BufReader::new(reader),
+            writer,
+        ));
+        send(
+            &mut input,
+            json!({"jsonrpc":"2.0","method":"extension.initialize","id":10}),
+        )
+        .await;
+        let mut sockets = 0;
+        let mut confirmed = false;
+        let mut shutting_down = false;
+        loop {
+            tokio::select! {
+                frame=receive(&mut lines)=>{
+                    if frame["id"]==99{break}
+                    if frame["id"]==20 {
+                        let rows = frame["result"]["sections"][0]["rows"].as_array().unwrap();
+                        if remove_cache {
+                            assert!(rows.is_empty());
+                        } else {
+                            assert_eq!(rows[0]["actions"][0]["targetId"],target);
+                        }
+                        send(&mut input,json!({"jsonrpc":"2.0","id":21,"method":"ui.action","params":{"actionId":"node.confirm","targetId":target}})).await;
+                        confirmed=true;
+                    }
+                    let Some(method)=frame["method"].as_str() else{assert!(frame.get("error").is_none());continue};
+                    hosts.push(method.to_string());
+                    let p=&frame["params"];
+                    let result=match method {
+                        "extension.ready"=>continue,
+                        "host.custody.get"=>json!({"found":true,"secretBase64":secret}),
+                        "host.project.upsertVirtualNode"=>{
+                            assert_eq!(p["authorityRef"],"plugin:io.meshrix.entry:org:org1");
+                            assert_eq!(p["projectId"],"meshrix-org1-valoriusai-lico-plan-a");
+                            assert_eq!(p["source"]["sourceId"],"meshrix-org1-Plan-A");
+                            assert_eq!(p["virtualNode"],json!({"workItemId":"task-1","title":"Task","outcome":"Task","acceptance":["Pass repository verification"],"roles":[{"roleId":"developer","scope":"work-item"}],"sourceAnchor":"node:task-1"}));
+                            assert_eq!(p["workspacePath"].is_null(),!bound);
+                            assert_eq!(p["wakeupPolicy"],if auto{"auto_dispatch"}else{"project_and_confirm"});
+                            json!({"projectId":p["projectId"],"planId":p["planId"],"workItemId":"TASK-1","revision":1,"digest":"hash","applied":true})
+                        }
+                        "host.notify.post"=>{if !bound && policy=="auto_dispatch"{assert!(p["body"].as_str().unwrap().contains("ValoriusAI/Lico"))}json!({})},
+                        "host.ui.publish"=>{
+                            let row=&p["page"]["sections"][0]["rows"][0];
+                            if confirm && !cold {
+                                let action=&row["actions"][0];
+                                assert_eq!(action["id"],"node.confirm");
+                                target=action["targetId"].clone();
+                            } else if confirmed {
+                                assert_eq!(p["badgeCount"],0);
+                            } else if !confirm {
+                                assert_eq!(row["actions"],json!([]));
+                            }
+                            json!({})
+                        }
+                        "host.agent.execute"=>{
+                            assert!(auto || confirmed);
+                            assert_eq!(p,&json!({"workspacePath":workspace,"prompt":"Do work","roleProfile":"developer","sandboxMode":"workspace-write"}));
+                            assert_eq!(root.join("dispatch").read_dir().unwrap().count(),1);
+                            json!({"exitCode":0,"headSha":"abc","outputSummary":"done","sessionId":"s"})
+                        }
+                        _=>panic!("unexpected call"),
+                    };
+                    send(&mut input,json!({"jsonrpc":"2.0","id":frame["id"],"result":result})).await;
+                    if cold && method=="host.custody.get" {
+                        send(&mut input,json!({"jsonrpc":"2.0","id":20,"method":"ui.describe"})).await;
+                    }
+                }
+                connection=listener.accept()=>{
+                    let (stream,_)=connection.unwrap();
+                    let mut bytes=[0;4096];
+                    let n=stream.peek(&mut bytes).await.unwrap();
+                    let req=String::from_utf8_lossy(&bytes[..n]).to_lowercase();
+                    assert!(req.contains("authorization: bearer oat_fixture"));
+                    if req.starts_with("get /mcp/wake "){
+                        if cold {
+                            // No wake before the click. Only the persisted card or a direct list can help.
+                            parked.push(tokio_tungstenite::accept_async(stream).await.unwrap());
+                            continue;
+                        }
+                        websocket(stream).await;
+                        calls.push("wake".into());
+                        sockets+=1;
+                    }else{
+                        assert!(req.starts_with("post /mcp "));
+                        assert!(req.contains("accept: application/json, text/event-stream"));
+                        http(stream,&mut calls,auto && round==0).await;
+                    }
+                }
+            }
+            let finished = if auto && round == 0 {
+                calls.last().is_some_and(|s| s == "complete")
+            } else if auto {
+                sockets >= 2 && calls.last().is_some_and(|s| s == "list")
+            } else if cold {
+                confirmed && calls.last().is_some_and(|s| s == "complete")
+            } else {
+                hosts.iter().any(|h| h == "host.ui.publish")
+            };
+            if finished && !shutting_down {
+                send(
+                    &mut input,
+                    json!({"jsonrpc":"2.0","method":"extension.shutdown","id":99}),
+                )
+                .await;
+                shutting_down = true;
+            }
+        }
+        task.await.unwrap().unwrap();
+        if confirm {
+            let cached = std::fs::read_to_string(root.join("inbox.json")).unwrap();
+            assert!(!cached.contains("oat_fixture") && !cached.contains("Do work"));
+            assert_eq!(cached.contains(target.as_str().unwrap()), !cold);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    root.join("inbox.json")
+                        .metadata()
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+        }
+
+        assert_eq!(
+            root.join("pending").read_dir().unwrap().count(),
+            usize::from(auto && round == 0)
+        );
+    }
+    let count = |name: &str| {
+        hosts
+            .iter()
+            .chain(&calls)
+            .filter(|s| s.as_str() == name)
+            .count()
+    };
+    assert_eq!(count("host.agent.execute"), usize::from(auto || confirm));
+    assert_eq!(count("claim"), usize::from(auto || confirm));
+    assert_eq!(
+        count("complete"),
+        if auto { 2 } else { usize::from(confirm) }
+    );
+    assert_eq!(count("host.notify.post"), usize::from(!auto));
+    assert_eq!(
+        count("host.project.upsertVirtualNode") > 0,
+        policy != "notify_only"
+    );
+    assert!(count("list") <= 6);
+}
+
+#[tokio::test]
+async fn notify_only_never_projects() {
+    timeout(
+        Duration::from_secs(10),
+        scenario("notify_only", true, false),
+    )
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn project_and_confirm_restores_card_before_first_wake() {
+    timeout(
+        Duration::from_secs(10),
+        scenario("project_and_confirm", true, false),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cold_click_refreshes_missing_cache_without_a_wake() {
+    timeout(
+        Duration::from_secs(10),
+        scenario("project_and_confirm", true, true),
+    )
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn unbound_auto_dispatch_projects_only() {
+    timeout(
+        Duration::from_secs(10),
+        scenario("auto_dispatch", false, false),
+    )
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn auto_dispatch_100_wakes_reconnect_and_retry_ack_after_restart() {
+    timeout(
+        Duration::from_secs(10),
+        scenario("auto_dispatch", true, false),
+    )
+    .await
+    .unwrap()
 }
 
 #[test]
-fn select_effective_data_dir_prefers_single_https_profile_over_loopback_root() {
+fn projections_isolate_organizations_and_plans() {
+    let settings = crate::page::Settings::default();
+    let mut node: crate::cloud::Node = serde_json::from_value(json!({
+        "organizationId":"Org-A","planId":"Plan-1","nodeId":"Node-1","stateRoot":"root","status":"ready",
+        "title":"Task","repoSlug":"ValoriusAI/Lico","outcome":"","prompt":"Work","acceptanceCriteria":[],
+        "progressSummary":"","completedCount":0,"totalCount":1,"sourceLocator":"https://cloud.meshrix.io/plans/1"
+    })).unwrap();
+    let first = settings.projection(&node);
+    assert_eq!(first["authorityRef"], "plugin:io.meshrix.entry:org:org-a");
+    node.plan_id = "Plan-2".into();
+    let second = settings.projection(&node);
+    assert_ne!(first["projectId"], second["projectId"]);
+    assert_eq!(first["authorityRef"], second["authorityRef"]);
+    node.organization_id = "Org-B".into();
+    let third = settings.projection(&node);
+    assert_ne!(third["authorityRef"], second["authorityRef"]);
+    assert_ne!(third["projectId"], second["projectId"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_root_hardens_existing_directories_and_refuses_symlinks() {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().to_path_buf();
-    let root_managed = base.join("managed");
-    std::fs::create_dir_all(&root_managed).unwrap();
-    std::fs::write(
-        root_managed.join("managed.config.json"),
-        r#"{"serverOrigin":"http://127.0.0.1:18099"}"#,
-    )
-    .unwrap();
-
-    let cloud_profile = base.join("profiles").join("device.example.test");
-    std::fs::create_dir_all(cloud_profile.join("managed")).unwrap();
-    std::fs::write(
-        cloud_profile.join("managed").join("managed.config.json"),
-        r#"{"serverOrigin":"https://device.example.test"}"#,
-    )
-    .unwrap();
-
-    assert_eq!(
-        crate::select_effective_data_dir(base.clone()),
-        cloud_profile
+    let root = dir.path().join("plugin");
+    let target = dir.path().join("outside");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&target, &root).unwrap();
+    let init = format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"extension.initialize","params":{"writeRoot":root}})
     );
-
-    // Explicit active-profile marker wins even when multiple profiles exist.
-    let second_profile = base.join("profiles").join("second.example.test");
-    std::fs::create_dir_all(second_profile.join("managed")).unwrap();
-    std::fs::write(
-        second_profile.join("managed").join("managed.config.json"),
-        r#"{"serverOrigin":"https://second.example.test"}"#,
-    )
-    .unwrap();
-    std::fs::write(base.join("active-profile"), "second.example.test\n").unwrap();
-    assert_eq!(crate::select_effective_data_dir(base), second_profile);
+    let run = || async {
+        let (mut input, reader) = tokio::io::duplex(4096);
+        input.write_all(init.as_bytes()).await.unwrap();
+        let (writer, output) = tokio::io::duplex(4096);
+        let task = tokio::spawn(crate::bridge::serve(None, BufReader::new(reader), writer));
+        let mut lines = BufReader::new(output).lines();
+        let initialized = lines.next_line().await.unwrap().is_some();
+        drop(input);
+        (initialized, task.await.unwrap())
+    };
+    let (initialized, result) = run().await;
+    assert!(!initialized && result.is_err());
+    let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&target), 0o755);
+    fs::remove_file(&root).unwrap();
+    let folders = [root.clone(), root.join("pending"), root.join("dispatch")];
+    for path in &folders {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (initialized, result) = run().await;
+    assert!(initialized);
+    result.unwrap();
+    for path in &folders {
+        assert_eq!(mode(path), 0o700)
+    }
 }

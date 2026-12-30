@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const PLUGIN_ID: &str = "io.meshrix.entry";
-pub const PLUGIN_DISPLAY_NAME: &str = "Meshrix Entry";
+pub const PLUGIN_DISPLAY_NAME: &str = "Meshrix Plugin for Lico";
 pub const ENTRY_BINARY_REL: &str = "bin/licoup-ext-meshrix-entry";
 
 pub const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024;
@@ -59,26 +59,18 @@ pub fn build_manifest_json(version: &str) -> Value {
             "mode": "process",
             "entry": ENTRY_BINARY_REL
         },
-        "activation": "on-demand",
+        "activation": "startup",
         "requires": [],
         "optionalRequires": [],
         "permissions": [
-            {
-                "capability": "licoup.host/ui.publish",
-                "scope": "plugin:io.meshrix.entry"
-            },
-            {
-                "capability": "licoup.host/agent.execute",
-                "scope": "workspace:governed"
-            },
-            {
-                "capability": "licoup.host/collaboration.write",
-                "scope": "plugin:io.meshrix.entry"
-            },
-            {
-                "capability": "licoup.host/notify.post",
-                "scope": "plugin:io.meshrix.entry"
-            }
+            {"capability":"licoup.host/carrier.background","scope":"plugin:io.meshrix.entry"},
+            {"capability":"licoup.host/network.outbound","scope":"plugin:io.meshrix.entry"},
+            {"capability":"licoup.host/custody.access","scope":"plugin:io.meshrix.entry"},
+            {"capability":"licoup.host/project.write","scope":"plugin:io.meshrix.entry"},
+            {"capability":"licoup.host/ui.publish","scope":"plugin:io.meshrix.entry"},
+            {"capability":"licoup.host/notify.post","scope":"plugin:io.meshrix.entry"},
+            {"capability":"licoup.host/collaboration.write","scope":"plugin:io.meshrix.entry"},
+            {"capability":"licoup.host/agent.execute","scope":"workspace:governed"}
         ],
         "contributions": [
             {

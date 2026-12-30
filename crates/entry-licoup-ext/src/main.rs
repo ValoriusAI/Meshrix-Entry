@@ -3,29 +3,29 @@
 //! plus deterministic `.licopkg` packaging (`pack --output <file.licopkg>`).
 
 mod bridge;
+mod cloud;
 mod pack;
 mod page;
 #[cfg(test)]
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use meshrix_entry_core::bootstrap::Bootstrap;
-use meshrix_entry_core::managed::config::select_managed_custody;
+
 use tokio::io::BufReader;
 
 #[derive(Parser)]
 #[command(
     name = "licoup-ext-meshrix-entry",
     version,
-    about = "Meshrix Entry thin-shell LicoUp extension (C14 host-bridge + .licopkg packager)"
+    about = "Meshrix Plugin for Lico (C14 host-bridge + .licopkg packager)"
 )]
 struct Cli {
-    #[command(flatten)]
-    bootstrap: Bootstrap,
+    /// Private plugin storage supplied by Lico.
+    #[arg(long, global = true)]
+    write_root: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -47,69 +47,11 @@ enum Command {
     },
 }
 
-fn is_loopback_or_missing_origin(dir: &std::path::Path) -> bool {
-    let cfg_path = dir.join("managed").join("managed.config.json");
-    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
-        return true;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return true;
-    };
-    let Some(origin) = val.get("serverOrigin").and_then(serde_json::Value::as_str) else {
-        return true;
-    };
-    let trimmed = origin.trim().to_ascii_lowercase();
-    trimmed.is_empty()
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
-}
-
-fn has_https_managed_origin(dir: &std::path::Path) -> bool {
-    let cfg_path = dir.join("managed").join("managed.config.json");
-    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    val.get("serverOrigin")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|origin| origin.trim().to_ascii_lowercase().starts_with("https://"))
-}
-
-pub(crate) fn select_effective_data_dir(base: PathBuf) -> PathBuf {
-    let active_marker = base.join("active-profile");
-    if let Ok(profile_name) = std::fs::read_to_string(&active_marker) {
-        let name = profile_name.trim();
-        if !name.is_empty() && !name.contains('/') && !name.contains('\\') && name != ".." {
-            let candidate = base.join("profiles").join(name);
-            if candidate.is_dir() {
-                return candidate;
-            }
-        }
-    }
-    if is_loopback_or_missing_origin(&base) {
-        let profiles_dir = base.join("profiles");
-        if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
-            let mut https_profiles: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_dir() && has_https_managed_origin(p))
-                .collect();
-            https_profiles.sort();
-            if https_profiles.len() == 1 {
-                return https_profiles.remove(0);
-            }
-        }
-    }
-    base
-}
-
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_max_level(tracing::Level::WARN)
+        .with_target(false)
         .with_writer(std::io::stderr)
         .init();
 
@@ -134,17 +76,15 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         None | Some(Command::Serve) => {
-            let base = cli.bootstrap.data_dir()?;
-            let data_dir = if cli.bootstrap.has_explicit_data_dir() {
-                base
-            } else {
-                select_effective_data_dir(base)
-            };
-            let wrap_secret = cli.bootstrap.wrap_secret()?;
-            let custody = Arc::from(select_managed_custody(&data_dir, wrap_secret)?);
-            let stdin = BufReader::new(tokio::io::stdin());
-            let stdout = tokio::io::stdout();
-            bridge::serve_host_bridge(data_dir, custody, stdin, stdout).await
+            let root = cli
+                .write_root
+                .or_else(|| std::env::var_os("LICOUP_EXTENSION_WRITE_ROOT").map(PathBuf::from));
+            bridge::serve(
+                root,
+                BufReader::new(tokio::io::stdin()),
+                tokio::io::stdout(),
+            )
+            .await
         }
     }
 }

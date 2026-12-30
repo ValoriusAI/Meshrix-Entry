@@ -4,9 +4,7 @@
 //! - `managed`  organization-governed device lifecycle: configure the Meshrix
 //!   server origin, enroll with an organization token, run the canonical managed
 //!   runtime, and read durable task records and spooled output.
-//! - `mailbox`  active local scanner and stdio JSON-RPC / MCP server over the
-//!   durable Endpoint Mailbox (`list`, `read`, `claim`, `ack`, `apply-patch`,
-//!   `mcp` / `serve-stdio`).
+//! - `mailbox`  scan, claim, acknowledge and apply local mailbox items.
 
 use std::path::PathBuf;
 
@@ -29,40 +27,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Defense(meshrix_entry_core::managed::defense::DefenseCommand),
     /// Managed Endpoint lifecycle: organization-governed enrollment,
     /// configuration status and the canonical local managed runtime.
     Managed {
         #[command(subcommand)]
         command: ManagedCommand,
     },
-    /// Durable Endpoint Mailbox active scanner and stdio JSON-RPC / MCP server
-    /// for scheduled local Agents.
+    /// Durable Endpoint Mailbox local scanner.
     Mailbox {
         #[command(subcommand)]
         command: MailboxCommand,
-    },
-    /// Unified coordination settings and smooth handoff with the LicoUp plugin.
-    Coordination {
-        #[command(subcommand)]
-        command: CoordinationCommand,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum CoordinationCommand {
-    /// Show canonical coordination settings and live peer discovery state.
-    Status,
-    /// Atomically update canonical coordination settings and notify any online peer.
-    Set {
-        #[arg(long)]
-        auto_takeover: Option<bool>,
-        #[arg(long)]
-        auto_forward: Option<bool>,
-    },
-    /// Smoothly hand off active /wake ownership to the target peer.
-    Handoff {
-        #[arg(long, value_parser = ["standalone", "licoup-plugin"])]
-        to: String,
     },
 }
 
@@ -201,119 +177,29 @@ enum MailboxCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Serve the local stdio JSON-RPC 2.0 / MCP active Mailbox scanner (`serve-stdio` alias).
-    #[command(visible_alias = "serve-stdio")]
-    Mcp,
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
 
-    let data_dir = cli.bootstrap.data_dir()?;
     match &cli.command {
-        Command::Managed { command } => {
-            managed_ops::run(&data_dir, cli.bootstrap.wrap_secret()?, command).await
-        }
-        Command::Mailbox { command } => mailbox_ops::run(&data_dir, command),
-        Command::Coordination { command } => coordination_ops::run(&data_dir, command).await,
-    }
-}
-
-/* --------------------------- coordination ops --------------------------- */
-
-mod coordination_ops {
-    use std::path::Path;
-
-    use anyhow::bail;
-    use meshrix_entry_core::managed::coordination::{
-        load_coordination, probe_peer, request_handoff, update_and_notify_coordination,
-        CoordinationPeerKind,
-    };
-    use serde_json::json;
-
-    use super::CoordinationCommand;
-
-    pub async fn run(data_dir: &Path, command: &CoordinationCommand) -> anyhow::Result<()> {
-        match command {
-            CoordinationCommand::Status => {
-                let coord = load_coordination(data_dir)?;
-                let standalone = probe_peer(data_dir, CoordinationPeerKind::Standalone).await;
-                let licoup_plugin = probe_peer(data_dir, CoordinationPeerKind::LicoupPlugin).await;
-                let carrier_owner = if standalone.as_ref().is_some_and(|p| p.carrier_active) {
-                    "standalone"
-                } else if licoup_plugin.as_ref().is_some_and(|p| p.carrier_active) {
-                    "licoup-plugin"
-                } else {
-                    "none"
-                };
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "coordination": coord,
-                        "carrierOwner": carrier_owner,
-                        "standalonePeer": standalone,
-                        "licoupPluginPeer": licoup_plugin,
-                    }))?
-                );
-                Ok(())
-            }
-            CoordinationCommand::Set {
-                auto_takeover,
-                auto_forward,
-            } => {
-                if auto_takeover.is_none() && auto_forward.is_none() {
-                    bail!("pass at least one of --auto-takeover or --auto-forward");
-                }
-                let updated = update_and_notify_coordination(
-                    data_dir,
-                    CoordinationPeerKind::Standalone,
-                    None,
-                    *auto_takeover,
-                    *auto_forward,
-                )
-                .await?;
-                // Also notify standalone peer if CLI is invoking externally while GUI/daemon runs.
-                if let Err(err) =
-                    meshrix_entry_core::managed::coordination::notify_coordination_changed(
-                        data_dir,
-                        CoordinationPeerKind::Standalone,
-                        updated.revision,
-                    )
-                    .await
-                {
-                    tracing::debug!(code = %err.code(), "standalone peer coordination notification skipped");
-                }
-                println!("{}", serde_json::to_string_pretty(&updated)?);
-                Ok(())
-            }
-            CoordinationCommand::Handoff { to } => {
-                let target = CoordinationPeerKind::parse(to)
-                    .ok_or_else(|| anyhow::anyhow!("unknown handoff target '{to}'"))?;
-                let from = target.other();
-                let ready = request_handoff(data_dir, from, target, true).await?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "from": from.as_str(),
-                        "to": target.as_str(),
-                        "handoffReady": ready,
-                    }))?
-                );
-                Ok(())
-            }
-        }
+        Command::Defense(cmd) => std::process::exit(cmd.run()),
+        Command::Managed { command } => tokio::runtime::Runtime::new()?.block_on(managed_ops::run(
+            &cli.bootstrap.data_dir()?,
+            cli.bootstrap.wrap_secret()?,
+            command,
+        )),
+        Command::Mailbox { command } => mailbox_ops::run(&cli.bootstrap.data_dir()?, command),
     }
 }
 
 /* --------------------------- mailbox scanner --------------------------- */
 
 mod mailbox_ops {
-    use std::io::BufReader;
     use std::path::Path;
 
     use anyhow::bail;
@@ -322,21 +208,11 @@ mod mailbox_ops {
     use meshrix_entry_core::managed::mailbox::{
         MailboxItemKind, MailboxItemState, MailboxListFilter, MailboxStore,
     };
-    use meshrix_entry_core::managed::mailbox_rpc::serve_mailbox_stdio;
     use meshrix_entry_core::managed::pipeline::apply_mailbox_patch_in_worktree;
 
     use super::MailboxCommand;
 
     pub fn run(data_dir: &Path, command: &MailboxCommand) -> anyhow::Result<()> {
-        if matches!(command, MailboxCommand::Mcp) {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let reader = BufReader::new(stdin.lock());
-            let writer = stdout.lock();
-            serve_mailbox_stdio(data_dir, reader, writer)?;
-            return Ok(());
-        }
-
         let output = execute_to_value(data_dir, command)?;
         println!("{}", serde_json::to_string_pretty(&output)?);
         Ok(())
@@ -435,7 +311,6 @@ mod mailbox_ops {
                     "requiresPrivacyGateReaudit": true,
                 }))
             }
-            MailboxCommand::Mcp => Ok(json!({})),
         }
     }
 }
@@ -454,8 +329,7 @@ mod managed_ops {
         set_server_origin, ManagedConfig,
     };
     use meshrix_entry_core::managed::drain::{
-        clear_drain_state, drain_path, read_drain_state, signal_running_daemon, write_drain_state,
-        DrainMode,
+        clear_drain_state, drain_path, read_drain_state, write_drain_state, DrainMode,
     };
     use meshrix_entry_core::managed::journal;
     use meshrix_entry_core::managed::runtime::{
@@ -773,12 +647,10 @@ mod managed_ops {
                 reason,
             } => {
                 let effective_dir = resolve_drain_data_dir(data_dir, config.as_deref());
-                let mut signalled_pid: Option<u32> = None;
                 let state = if *status {
                     read_drain_state(&effective_dir)?
                 } else if *cancel {
                     let _ = clear_drain_state(&effective_dir)?;
-                    signalled_pid = signal_running_daemon(&effective_dir).await;
                     None
                 } else {
                     let mode = if *restart {
@@ -787,7 +659,6 @@ mod managed_ops {
                         DrainMode::Pause
                     };
                     let written = write_drain_state(&effective_dir, mode, reason.clone())?;
-                    signalled_pid = signal_running_daemon(&effective_dir).await;
                     Some(written)
                 };
                 let records = journal::list_records(&effective_dir).unwrap_or_default();
@@ -811,7 +682,7 @@ mod managed_ops {
                         "drainFile": drain_path(&effective_dir),
                         "inFlightTasks": in_flight,
                         "pendingUploads": pending_uploads,
-                        "signalledDaemonPid": signalled_pid,
+                        "signalledDaemonPid": null,
                     }))?
                 );
                 Ok(())
@@ -887,30 +758,6 @@ mod managed_ops {
                     })
                 };
                 let stop = runtime.stop_handle();
-                let control_for_peer = runtime.control_handle();
-                let stop_for_peer = stop.clone();
-                let dd_for_peer = data_dir.to_path_buf();
-                let endpoint_id_for_peer = load_managed_config(data_dir)
-                    .ok()
-                    .flatten()
-                    .and_then(|c| c.endpoint_id);
-                let (handoff_done_tx, handoff_done_rx) = tokio::sync::watch::channel(false);
-                let peer_handler: std::sync::Arc<
-                    dyn meshrix_entry_core::managed::coordination::PeerControlHandler,
-                > = std::sync::Arc::new(CliStandalonePeerHandler {
-                    data_dir: dd_for_peer,
-                    endpoint_id: endpoint_id_for_peer,
-                    control: control_for_peer,
-                    stop: stop_for_peer,
-                    drained_rx: handoff_done_rx,
-                });
-                let peer_guard = meshrix_entry_core::managed::coordination::start_peer_server(
-                    data_dir,
-                    meshrix_entry_core::managed::coordination::CoordinationPeerKind::Standalone,
-                    peer_handler,
-                )
-                .await
-                .ok();
                 let control_for_ctrl_c = runtime.control_handle();
                 let ctrl_c_task = tokio::spawn(async move {
                     if let Err(err) = tokio::signal::ctrl_c().await {
@@ -920,13 +767,9 @@ mod managed_ops {
                     control_for_ctrl_c.reload_config();
                 });
                 let result = runtime.run_with_outcome().await;
-                if handoff_done_tx.send(true).is_err() {
-                    tracing::trace!("handoff completion waiter already dropped");
-                }
                 ctrl_c_task.abort();
                 #[cfg(unix)]
                 reload.abort();
-                drop(peer_guard);
                 drop(runtime);
                 let outcome = result?;
                 if outcome == ManagedRunOutcome::RestartRequested {
@@ -953,75 +796,6 @@ mod managed_ops {
             }
         }
     }
-
-    struct CliStandalonePeerHandler {
-        data_dir: PathBuf,
-        endpoint_id: Option<String>,
-        control: meshrix_entry_core::managed::runtime::ManagedRuntimeControl,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        drained_rx: tokio::sync::watch::Receiver<bool>,
-    }
-
-    #[async_trait::async_trait]
-    impl meshrix_entry_core::managed::coordination::PeerControlHandler for CliStandalonePeerHandler {
-        async fn describe(&self) -> meshrix_entry_core::managed::coordination::PeerDescribeResult {
-            let coord =
-                meshrix_entry_core::managed::coordination::load_coordination(&self.data_dir)
-                    .unwrap_or_default();
-            let forwarding = coord.auto_forward_to_licoup
-                && meshrix_entry_core::managed::coordination::probe_peer(
-                    &self.data_dir,
-                    meshrix_entry_core::managed::coordination::CoordinationPeerKind::LicoupPlugin,
-                )
-                .await
-                .is_some();
-            meshrix_entry_core::managed::coordination::PeerDescribeResult {
-                peer: meshrix_entry_core::managed::coordination::CoordinationPeerKind::Standalone,
-                pid: std::process::id(),
-                carrier_active: !*self.drained_rx.borrow(),
-                forwarding_to_licoup: forwarding,
-                in_flight_stage: None,
-                reload_on_sighup: Some(cfg!(unix)),
-                coordination_revision: coord.revision,
-                last_checkpoint_seq:
-                    meshrix_entry_core::managed::coordination::latest_checkpoint_seq(&self.data_dir),
-                endpoint_id: self.endpoint_id.clone(),
-            }
-        }
-
-        async fn on_coordination_changed(&self, _revision: u64) {
-            self.control.reload_config();
-        }
-
-        async fn on_handoff_request(
-            &self,
-            _target: meshrix_entry_core::managed::coordination::CoordinationPeerKind,
-            drain_current_stage: bool,
-        ) -> meshrix_entry_core::Result<meshrix_entry_core::managed::coordination::HandoffReadyResult>
-        {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.control.reload_config();
-            if drain_current_stage {
-                let mut rx = self.drained_rx.clone();
-                while !*rx.borrow() {
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Ok(
-                meshrix_entry_core::managed::coordination::HandoffReadyResult {
-                    endpoint_id: self.endpoint_id.clone(),
-                    last_checkpoint_seq:
-                        meshrix_entry_core::managed::coordination::latest_checkpoint_seq(
-                            &self.data_dir,
-                        ),
-                    drained: true,
-                    transition: "shutdown".to_string(),
-                },
-            )
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1032,7 +806,7 @@ mod managed_cli_tests {
     use meshrix_entry_core::managed::mailbox::MailboxStore;
     use serde_json::json;
 
-    use super::{mailbox_ops, Cli, Command, MailboxCommand};
+    use super::{mailbox_ops, Cli, MailboxCommand};
 
     #[test]
     fn managed_init_refuses_held_runtime_lock() {
@@ -1070,22 +844,11 @@ mod managed_cli_tests {
     }
 
     #[test]
-    fn mailbox_cli_list_read_claim_ack_and_mcp_subcommands() {
-        let mcp_cli = Cli::try_parse_from(["meshrix-entry", "mailbox", "mcp"]).unwrap();
-        assert!(matches!(
-            mcp_cli.command,
-            Command::Mailbox {
-                command: MailboxCommand::Mcp
-            }
-        ));
-        let alias_cli = Cli::try_parse_from(["meshrix-entry", "mailbox", "serve-stdio"]).unwrap();
-        assert!(matches!(
-            alias_cli.command,
-            Command::Mailbox {
-                command: MailboxCommand::Mcp
-            }
-        ));
-
+    fn mailbox_cli_list_read_claim_ack_without_gateway() {
+        for name in ["mcp", "serve-stdio"] {
+            assert!(Cli::try_parse_from(["meshrix-entry", "mailbox", name]).is_err());
+        }
+        assert!(Cli::try_parse_from(["meshrix-entry", "coordination", "status"]).is_err());
         let dir =
             std::env::temp_dir().join(format!("meshrix-cli-mailbox-test-{}", std::process::id()));
         if std::fs::remove_dir_all(&dir).is_err() {
@@ -1172,79 +935,6 @@ mod managed_cli_tests {
         .unwrap();
         assert_eq!(acked["item"]["state"], "acked");
 
-        if std::fs::remove_dir_all(&dir).is_err() {
-            // Best-effort test directory cleanup.
-        }
-    }
-
-    #[test]
-    fn coordination_cli_parses_and_updates_canonical_store() {
-        let status_cli = Cli::try_parse_from(["meshrix-entry", "coordination", "status"]).unwrap();
-        assert!(matches!(
-            status_cli.command,
-            Command::Coordination {
-                command: super::CoordinationCommand::Status
-            }
-        ));
-
-        let set_cli = Cli::try_parse_from([
-            "meshrix-entry",
-            "coordination",
-            "set",
-            "--auto-takeover",
-            "true",
-            "--auto-forward",
-            "false",
-        ])
-        .unwrap();
-        assert!(matches!(
-            set_cli.command,
-            Command::Coordination {
-                command: super::CoordinationCommand::Set {
-                    auto_takeover: Some(true),
-                    auto_forward: Some(false)
-                }
-            }
-        ));
-
-        let handoff_cli = Cli::try_parse_from([
-            "meshrix-entry",
-            "coordination",
-            "handoff",
-            "--to",
-            "licoup-plugin",
-        ])
-        .unwrap();
-        assert!(matches!(
-            handoff_cli.command,
-            Command::Coordination {
-                command: super::CoordinationCommand::Handoff { .. }
-            }
-        ));
-
-        let dir =
-            std::env::temp_dir().join(format!("meshrix-cli-coord-test-{}", std::process::id()));
-        if std::fs::remove_dir_all(&dir).is_err() {
-            // Best-effort test directory cleanup.
-        }
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(super::coordination_ops::run(
-            &dir,
-            &super::CoordinationCommand::Set {
-                auto_takeover: Some(true),
-                auto_forward: Some(true),
-            },
-        ))
-        .unwrap();
-        let coord = meshrix_entry_core::managed::coordination::load_coordination(&dir).unwrap();
-        assert_eq!(coord.revision, 1);
-        assert!(coord.auto_takeover_by_licoup);
-        assert!(coord.auto_forward_to_licoup);
         if std::fs::remove_dir_all(&dir).is_err() {
             // Best-effort test directory cleanup.
         }

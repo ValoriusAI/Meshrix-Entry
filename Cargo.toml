@@ -15,12 +15,12 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 meshrix-entry-core = { path = "crates/entry-core" }
-# Keep the public API surface and clean-consumer lockfile reproducible.
+orditela-sdk = { version = "0.1.0", default-features = false, features = ["core-runner"] }
 a4aa = "=0.6.0"
 a4aa-dialects = "=0.6.0"
 agents-with-profiles = { version = "=0.3.0", default-features = false, features = ["dialects", "presets"] }
 virtual-agent = "=0.2.0"
-ahe = "=0.2.0"
+ahe = "=0.3.0"
 
 async-trait = "0.1"
 
@@ -79,3 +79,4 @@ undocumented_unsafe_blocks = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+

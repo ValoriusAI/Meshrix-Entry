@@ -17,10 +17,10 @@ Meshrix.js monorepo's `apps/entry-native` tree with its history intact.
 
 | Crate | Binary | Purpose |
 |---|---|---|
-| `meshrix-entry-core` | (lib) | Custody adapters, `ML-DSA-87` (`pq-mldsa87-v1`) JCS multi-signature policy, OS sandbox, durable Mailbox & JSON-RPC/MCP scanner, `meshrix.policy.v2` pipeline & `reconcile`, managed configuration/journal/runtime, server transport, `Virtual-Agent`/A4AA/AwP/AHE execution bridge |
-| `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle, durable Mailbox CLI/MCP scanner, and peer coordination/handoff |
+| `meshrix-entry-core` | (lib) | Custody adapters, `ML-DSA-87` (`pq-mldsa87-v1`) JCS multi-signature policy, OS sandbox, durable Mailbox, `meshrix.policy.v2` pipeline & `reconcile`, managed configuration/journal/runtime, server transport, `Virtual-Agent`/A4AA/AwP/AHE execution bridge |
+| `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle and durable Mailbox |
 | `meshrix-entry-gui` | `meshrix-entry-gui` | Narrowed 3-view GPUI desktop shell (`Mailbox`, `Pipeline & Terminal`, `Endpoint & Boundary`) |
-| `meshrix-entry-licoup-ext` | `licoup-ext-meshrix-entry` | Thin-shell LicoUp `C14 (host-bridge)` / `C13 (declarative-ui)` plugin (`default-features = false`, zero embedded Agent runtime) and `.licopkg` packager |
+| `meshrix-entry-licoup-ext` | `licoup-ext-meshrix-entry` | Meshrix Plugin for Lico with C14 host bridge, C13 inbox and `.licopkg` packager |
 
 ## Managed Agent tasks and `meshrix.policy.v2` pipelines
 
@@ -72,7 +72,11 @@ authorized task with the previous `sessionId` as `resume`. For example:
 }
 ```
 
-The workspace binding selects the local checkout. Without a binding, the task
+A workspace binding supplies the source for a private LayerFS overlay.
+Successful bound Agent runs keep their output in the local LayerFS store
+and new commits in a local Git bundle. The live checkout stays unchanged.
+The signed pipeline imports clean worker commits by fast-forward into its
+dedicated worktree before verification. Without a binding, the task
 uses isolated scratch space. For an unbound Git task, the sandboxed Agent
 receives the signed resource separately from untrusted task text and prepares
 `./repo` using permitted access only. A matching native session on the same
@@ -154,7 +158,25 @@ read-only and never invoke the publisher. The Agent receives the signed
 candidate separately and must inspect the exact commit, not a moving branch
 tip or the evidence summary. It must report if that commit is inaccessible.
 
+## Managed execution defenses
+
+Orditela `core-runner` (`orditela-sdk` + `orditela-defense` backed by the
+shared zero-I/O leaf crate `aor-defense-core`) inspects inbound assignments,
+gates ACP and RPC permissions, and checks launch arguments. The Agent inherits
+the real user environment with explicit internal credential exclusions. Entry
+mounts `ahe` (`0.3.0`) `PreToolUse` defense hooks in the workspace and prepends
+read-only (`0555`) command shims to `PATH`. The headless `defense-hook` and
+`defense-shim` subcommands run before device initialization. Local
+`commandDefense` options govern only low-risk preferences; binary-immutable
+high-risk violations remain blocked even when `enabled` is set to `false`.
+
 ## Build
+
+Workspace manifests declare standard SemVer crate versions (`orditela-sdk`
+`0.1.0` with `core-runner`, `ahe` `0.3.0`, and `aor-defense-core` `0.1.0`),
+with relative workspace-root `[patch.crates-io]` overrides to sibling
+checkouts (`../../Orditela/crates/*`, `../../Silverboom/*`) for local
+pre-publish builds.
 
 ```sh
 cargo build --release --bins
@@ -169,9 +191,8 @@ The target triple alone does not establish static linkage or runtime support.
 
 ## Build on a Linux host
 
-For a clean Linux x86_64 or aarch64 GNU host, the maintained entry builds both
-CLI and GUI from public locked dependencies, without Docker or sibling
-source repositories:
+The Linux x86_64 and aarch64 GNU host packaging entry checks for public
+registry sources. Local path dependencies require a matching build layout.
 
 ```sh
 node tools/build-linux.mjs --host
@@ -229,8 +250,7 @@ artifact-specific facts established by the Linux artifact verification; a
 target name is not evidence of universal Linux compatibility.
 
 The build manifest records the committed lockfile hash and public registry
-dependency provenance from Cargo metadata. No private sibling repositories or
-local dependency patches are required. A host build does not qualify the Docker
+dependency provenance from Cargo metadata. A host build does not qualify the Docker
 container path: all cross-target artifacts still require their own build,
 packaging and runtime verification before publication. The CLI and GUI archives
 include the native workspace license and third-party license notices; the GUI
@@ -318,9 +338,8 @@ processes and temporary roots are removed when it finishes.
 
 ## Startup options
 
-The CLI, desktop app and LicoUp extension use `--data-dir <path>` (default:
-platform config directory) and `--custody auto|file`. The extension still
-selects the active profile when no explicit directory is supplied.
+The CLI and desktop app use `--data-dir <path>` (default:
+platform config directory) and `--custody auto|file`.
 `auto` selects macOS Keychain or Windows DPAPI. Elsewhere use `--custody file`
 with `--custody-secret-file <path>` pointing to a private file containing the
 same 64-hex wrap key on every launch. Keep it separate from the managed state,
@@ -351,7 +370,6 @@ meshrix-entry mailbox read --item-id <id> --json
 meshrix-entry mailbox claim --item-id <id> --lease-owner <agent_id> [--lease-ttl-secs 300] --json
 meshrix-entry mailbox ack --item-id <id> --lease-owner <agent_id> --json
 meshrix-entry mailbox apply-patch --item-id <id> --pipeline-id <id> --worktree <dir> --json
-meshrix-entry mailbox mcp                                   # stdio JSON-RPC 2.0 / MCP scanner (`serve-stdio` alias)
 ```
 
 Inbound `workflow.step.submit` Mailbox items accept `verdict` payloads up to
@@ -453,25 +471,39 @@ The render loop is fully message-driven; all `ManagedService` calls run on a
 background tokio worker that also owns the single `ManagedRuntime` under the
 kernel owner lock, never aborting in-flight tasks when configuration is updated.
 
-## Thin-Shell LicoUp Plugin & Unified Peer Coordination
+## Meshrix Plugin for Lico
 
-`meshrix-entry-core` gates its local Agent runtime dependencies (`a4aa`,
-`a4aa-dialects`, `agents-with-profiles`, `virtual-agent`, `ahe`) behind the
-default `local-agent-runtime` feature. Standalone `meshrix-entry` and
-`meshrix-entry-gui` use default features, whereas `meshrix-entry-licoup-ext`
-depends on `meshrix-entry-core` with `default-features = false` so the plugin
-binary contains zero embedded Agent runtime or GPUI crates.
+Build and package the standalone plugin with the following commands.
 
-- **`.licopkg` Packaging**: `licoup-ext-meshrix-entry pack --output <file.licopkg>`
-  emits a deterministic Deflated ZIP archive (`manifest.json`, `ui/navigation.json`,
-  `ui/page.json`, and executable `bin/licoup-ext-meshrix-entry` with `0755` mode)
-  conforming to `licoup.extension-package.v1` and `licoup.ui.page-resource.v1`.
-- **Canonical Coordination & Smooth Handoff**: Both standalone and plugin peers
-  read and atomically update `<data-dir>/managed/coordination.json` (`0600`,
-  monotonic `revision` CAS) and communicate over `<data-dir>/managed/peers/`
-  (`standalone.sock` / `licoup-plugin.sock` on Unix, authenticated loopback TCP
-  on Windows) for bidirectional settings sync, stage-boundary `/wake` handoff,
-  and stage forwarding (`autoForwardToLicoup`):
-  - `meshrix-entry coordination status`
-  - `meshrix-entry coordination set [--auto-takeover true|false] [--auto-forward true|false]`
-  - `meshrix-entry coordination handoff --to <standalone|licoup-plugin>`
+```sh
+cargo build --release -p meshrix-entry-licoup-ext
+target/release/licoup-ext-meshrix-entry pack --output target/release/meshrix.licopkg
+```
+
+Lico runs the plugin over stdio. Supply an absolute private plugin directory
+(mode `0700` on Unix) via `--write-root`, `LICOUP_EXTENSION_WRITE_ROOT`, or
+`extension.initialize` parameter `writeRoot`. The plugin uses the host's
+`mcp.auth` credential shared with the `meshrix-cloud` preset. It connects to
+`/mcp/wake` and coalesces wake events into remote MCP list calls. It has
+no dependency on the Entry runtime or its local data directory.
+
+The plugin page saves `settings.json` inside the write root. For example,
+
+```json
+{
+  "wakeupPolicy": "project_and_confirm",
+  "workspaces": { "ValoriusAI/Lico": "/absolute/path/to/Lico" }
+}
+```
+
+An optional `projectId` overrides the generated project ID.
+
+- `notify_only` posts a notification and displays an inbox card.
+- `project_and_confirm` (default) also projects the node into the project.
+  Bind the repository to an existing local directory to enable confirmation.
+- `auto_dispatch` runs ready nodes in bound workspaces. Unbound repositories
+  use the confirmation policy and prompt for a binding.
+
+The plugin records each execution intent before claiming the cloud node.
+Pending completion receipts survive restarts. Keep the private write root
+intact to preserve replay protection.

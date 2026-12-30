@@ -16,11 +16,6 @@ use meshrix_entry_core::managed::config::{
     device_credential, select_managed_custody, set_server_origin, ExecutionSecurityPolicy,
     ManagedAgentSpec, ManagedConfig, ManagedWorkspaceSpec,
 };
-use meshrix_entry_core::managed::coordination::{
-    latest_checkpoint_seq, load_coordination, probe_peer, start_peer_server,
-    update_and_notify_coordination, CoordinationConfig, CoordinationPeerKind, HandoffReadyResult,
-    PeerControlHandler, PeerDescribeResult,
-};
 use meshrix_entry_core::managed::journal::ManagedJournalRecord;
 use meshrix_entry_core::managed::mailbox::{
     MailboxListFilter, MailboxRecord, MailboxSummary, DEFAULT_MAILBOX_CLAIM_LEASE_MS,
@@ -33,7 +28,7 @@ use meshrix_entry_core::managed::runtime::{
 use meshrix_entry_core::managed::service::{ManagedService, ManagedServiceStatus};
 use meshrix_entry_core::managed::signature::TrustedSigningKey;
 use meshrix_entry_core::sandbox::SandboxPostureReport;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Debug)]
 pub struct BackendSnapshot {
@@ -44,8 +39,6 @@ pub struct BackendSnapshot {
     pub gui_owns_runtime: bool,
     pub stopping_runtime: bool,
     pub config: ManagedConfig,
-    pub coordination: CoordinationConfig,
-    pub licoup_peer: Option<PeerDescribeResult>,
     pub sandbox_posture: SandboxPostureReport,
     pub tasks: Vec<ManagedJournalRecord>,
     pub active_task_ids: Vec<String>,
@@ -135,11 +128,6 @@ pub enum WorkerCommand {
         poll_wait_ms: Option<u64>,
         heartbeat_ms: Option<u64>,
     },
-    SetCoordinationFlags {
-        auto_takeover_by_licoup: Option<bool>,
-        auto_forward_to_licoup: Option<bool>,
-    },
-    HandoffToLicoup,
 }
 
 #[derive(Clone, Debug)]
@@ -154,7 +142,6 @@ pub enum NoticeTone {
 pub enum WorkerEvent {
     OpenAccountPortal(String),
     EnrollmentConfirmed,
-    ShutdownRequested,
     Snapshot(Box<BackendSnapshot>),
     TaskOutput {
         task_id: String,
@@ -246,75 +233,6 @@ fn send_notice(
     }
 }
 
-enum PeerSignal {
-    Describe(oneshot::Sender<PeerDescribeResult>),
-    CoordinationChanged,
-    HandoffRequest(oneshot::Sender<meshrix_entry_core::Result<HandoffReadyResult>>),
-}
-
-struct GuiPeerHandler {
-    signal_tx: mpsc::UnboundedSender<PeerSignal>,
-    data_dir: PathBuf,
-}
-
-#[async_trait::async_trait]
-impl PeerControlHandler for GuiPeerHandler {
-    async fn describe(&self) -> PeerDescribeResult {
-        let (tx, rx) = oneshot::channel();
-        if self.signal_tx.send(PeerSignal::Describe(tx)).is_ok() {
-            if let Ok(Ok(res)) =
-                tokio::time::timeout(std::time::Duration::from_millis(250), rx).await
-            {
-                return res;
-            }
-        }
-        let coord = load_coordination(&self.data_dir).unwrap_or_default();
-        PeerDescribeResult {
-            peer: CoordinationPeerKind::Standalone,
-            pid: std::process::id(),
-            carrier_active: false,
-            forwarding_to_licoup: false,
-            in_flight_stage: None,
-            reload_on_sighup: Some(false),
-            coordination_revision: coord.revision,
-            last_checkpoint_seq: latest_checkpoint_seq(&self.data_dir),
-            endpoint_id: None,
-        }
-    }
-
-    async fn on_coordination_changed(&self, _revision: u64) {
-        if self
-            .signal_tx
-            .send(PeerSignal::CoordinationChanged)
-            .is_err()
-        {
-            tracing::trace!("peer signal channel closed");
-        }
-    }
-
-    async fn on_handoff_request(
-        &self,
-        _target: CoordinationPeerKind,
-        _drain_current_stage: bool,
-    ) -> meshrix_entry_core::Result<HandoffReadyResult> {
-        let (tx, rx) = oneshot::channel();
-        self.signal_tx
-            .send(PeerSignal::HandoffRequest(tx))
-            .map_err(|_| {
-                meshrix_entry_core::error::entry_error(
-                    "peer_handoff_unavailable",
-                    "GUI worker channel closed.",
-                )
-            })?;
-        rx.await.map_err(|_| {
-            meshrix_entry_core::error::entry_error(
-                "peer_handoff_aborted",
-                "GUI worker aborted handoff.",
-            )
-        })?
-    }
-}
-
 async fn worker_main(
     service: ManagedService,
     custody: Arc<dyn CustodyAdapter>,
@@ -338,54 +256,24 @@ async fn worker_main(
             let mut watched: Option<WatchedStream> = None;
             let mut selected_mailbox_id: Option<String> = None;
             let mut login: Option<DesktopLoginTask> = None;
-            let mut licoup_peer: Option<PeerDescribeResult> =
-                probe_peer(service.data_dir(), CoordinationPeerKind::LicoupPlugin).await;
-            let mut pending_handoff_replies: Vec<
-                oneshot::Sender<meshrix_entry_core::Result<HandoffReadyResult>>,
-            > = Vec::new();
-
-            let (peer_sig_tx, mut peer_sig_rx) = mpsc::unbounded_channel::<PeerSignal>();
-            let peer_handler: Arc<dyn PeerControlHandler> = Arc::new(GuiPeerHandler {
-                signal_tx: peer_sig_tx,
-                data_dir: service.data_dir().to_path_buf(),
-            });
-            let _peer_guard = match start_peer_server(
-                service.data_dir(),
-                CoordinationPeerKind::Standalone,
-                peer_handler,
-            )
-            .await
-            {
-                Ok(g) => Some(g),
-                Err(e) => {
-                    push_log(format!("对等控制通道启动跳过: {e}"));
-                    None
-                }
-            };
-
             let emit_snapshot = |runtime_slot: &Option<ActiveRuntimeSlot>,
-                                 selected_mailbox_id: &Option<String>,
-                                 licoup_peer: &Option<PeerDescribeResult>| {
+                                 selected_mailbox_id: &Option<String>| {
                 match collect_snapshot(
                     &service,
                     custody.as_ref(),
                     runtime_slot,
                     selected_mailbox_id.as_deref(),
-                    licoup_peer.clone(),
                 ) {
                     Ok(snap) => push(WorkerEvent::Snapshot(Box::new(snap))),
                     Err(e) => push_log(format!("状态快照读取失败: {e}")),
                 }
             };
 
-            emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
+            emit_snapshot(&runtime_slot, &selected_mailbox_id);
 
             let mut live_tail_interval =
                 tokio::time::interval(std::time::Duration::from_millis(750));
             live_tail_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut peer_probe_interval =
-                tokio::time::interval(std::time::Duration::from_secs(3));
-            peer_probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 let should_poll_tail = runtime_slot
@@ -401,68 +289,7 @@ async fn worker_main(
                         if runtime_slot.is_none()
                             && service.runtime_running().unwrap_or(false)
                         {
-                            emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
-                        }
-                    }
-                    _ = peer_probe_interval.tick() => {
-                        let probed = probe_peer(service.data_dir(), CoordinationPeerKind::LicoupPlugin).await;
-                        if probed != licoup_peer {
-                            licoup_peer = probed;
-                            emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
-                        }
-                    }
-                    Some(sig) = peer_sig_rx.recv() => {
-                        match sig {
-                            PeerSignal::Describe(reply) => {
-                                let coord = load_coordination(service.data_dir()).unwrap_or_default();
-                                let endpoint_id = service.config().ok().flatten().and_then(|c| c.endpoint_id);
-                                let carrier_active = runtime_slot.is_some();
-                                if reply.send(PeerDescribeResult {
-                                    peer: CoordinationPeerKind::Standalone,
-                                    pid: std::process::id(),
-                                    carrier_active,
-                                    forwarding_to_licoup: carrier_active
-                                        && coord.auto_forward_to_licoup
-                                        && licoup_peer.is_some(),
-                                    in_flight_stage: None,
-reload_on_sighup: Some(false),
-                                    coordination_revision: coord.revision,
-                                    last_checkpoint_seq: latest_checkpoint_seq(service.data_dir()),
-                                    endpoint_id,
-                                }).is_err() { tracing::debug!("peer query cancelled"); }
-                            }
-                            PeerSignal::CoordinationChanged => {
-                                licoup_peer = probe_peer(service.data_dir(), CoordinationPeerKind::LicoupPlugin).await;
-                                send_notice(&event_tx, NoticeTone::Info, "已同步 LicoUp 插件协同配置变更");
-                                emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
-                            }
-                            PeerSignal::HandoffRequest(reply) => {
-                                if let Some(slot) = runtime_slot.as_mut() {
-                                    slot.stopping = true;
-                                    slot.stop.store(true, Ordering::SeqCst);
-                                    slot.control.reload_config();
-                                    pending_handoff_replies.push(reply);
-                                    send_notice(
-                                        &event_tx,
-                                        NoticeTone::Info,
-                                        "收到 LicoUp 平滑接管请求，正在排空执行并移交连接…",
-                                    );
-                                    emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
-                                } else {
-                                    let endpoint_id = service.config().ok().flatten().and_then(|c| c.endpoint_id);
-                                    if reply.send(Ok(HandoffReadyResult {
-                                        endpoint_id,
-                                        last_checkpoint_seq: latest_checkpoint_seq(service.data_dir()),
-                                        drained: true,
-                                        transition: "shutdown".to_string(),
-                                    })).is_err() {
-                                        tracing::trace!("handoff reply waiter dropped");
-                                    }
-                                    if event_tx.send(WorkerEvent::ShutdownRequested).is_err() {
-    tracing::trace!("worker event receiver dropped");
-}
-                                }
-                            }
+                            emit_snapshot(&runtime_slot, &selected_mailbox_id);
                         }
                     }
                     result = async {
@@ -485,7 +312,7 @@ reload_on_sighup: Some(false),
                             Ok(Err(e)) => send_notice(&event_tx, NoticeTone::Error, format!("桌面登录失败：{e}")),
                             Err(_) => send_notice(&event_tx, NoticeTone::Error, "桌面登录任务中断"),
                         }
-                        emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
+                        emit_snapshot(&runtime_slot, &selected_mailbox_id);
                     }
                     finished = async {
                         match runtime_slot.as_mut() {
@@ -506,24 +333,7 @@ reload_on_sighup: Some(false),
                         if let Some(w) = watched.as_mut() {
                             drain_spool_into_ui(&service, w, &event_tx);
                         }
-                        if !pending_handoff_replies.is_empty() {
-                            let endpoint_id = service.config().ok().flatten().and_then(|c| c.endpoint_id);
-                            let seq = latest_checkpoint_seq(service.data_dir());
-                            for tx in pending_handoff_replies.drain(..) {
-                                if tx.send(Ok(HandoffReadyResult {
-                                    endpoint_id: endpoint_id.clone(),
-                                    last_checkpoint_seq: seq,
-                                    drained: true,
-                                    transition: "shutdown".to_string(),
-                                })).is_err() {
-                                    tracing::trace!("handoff reply waiter dropped");
-                                }
-                            }
-                            if event_tx.send(WorkerEvent::ShutdownRequested).is_err() {
-    tracing::trace!("worker event receiver dropped");
-}
-                        }
-                        emit_snapshot(&runtime_slot, &selected_mailbox_id, &licoup_peer);
+                        emit_snapshot(&runtime_slot, &selected_mailbox_id);
                     }
                     cmd = cmd_rx.recv() => {
                         let Some(cmd) = cmd else {
@@ -542,7 +352,6 @@ reload_on_sighup: Some(false),
                             &mut runtime_slot,
                             &mut watched,
                             &mut selected_mailbox_id,
-                            &mut licoup_peer,
                             &event_tx,
                         ).await;
                     }
@@ -629,7 +438,6 @@ async fn handle_command(
     runtime_slot: &mut Option<ActiveRuntimeSlot>,
     watched: &mut Option<WatchedStream>,
     selected_mailbox_id: &mut Option<String>,
-    licoup_peer: &mut Option<PeerDescribeResult>,
     event_tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
     let custody = custody_handle.as_ref();
@@ -1153,59 +961,14 @@ async fn handle_command(
                 Err(e) => send_notice(event_tx, NoticeTone::Error, format!("调度参数不合法: {e}")),
             }
         }
-        WorkerCommand::SetCoordinationFlags {
-            auto_takeover_by_licoup,
-            auto_forward_to_licoup,
-        } => {
-            match update_and_notify_coordination(
-                service.data_dir(),
-                CoordinationPeerKind::Standalone,
-                None,
-                auto_takeover_by_licoup,
-                auto_forward_to_licoup,
-            )
-            .await
-            {
-                Ok(updated) => {
-                    *licoup_peer =
-                        probe_peer(service.data_dir(), CoordinationPeerKind::LicoupPlugin).await;
-                    send_notice(
-                        event_tx,
-                        NoticeTone::Success,
-                        format!("已同步 LicoUp 协同设置 (rev {})", updated.revision),
-                    );
-                }
-                Err(e) => send_notice(
-                    event_tx,
-                    NoticeTone::Error,
-                    format!("更新协同设置失败: {e}"),
-                ),
-            }
-        }
-        WorkerCommand::HandoffToLicoup => {
-            if let Some(slot) = runtime_slot.as_mut() {
-                slot.stopping = true;
-                slot.stop.store(true, Ordering::SeqCst);
-                slot.control.reload_config();
-                send_notice(
-                    event_tx,
-                    NoticeTone::Info,
-                    "正在排空在途阶段并平滑移交连接给 LicoUp…",
-                );
-            } else {
-                send_notice(event_tx, NoticeTone::Info, "当前未持有运行中连接");
-            }
-        }
     }
 
     if need_snapshot {
-        *licoup_peer = probe_peer(service.data_dir(), CoordinationPeerKind::LicoupPlugin).await;
         match collect_snapshot(
             service,
             custody,
             runtime_slot,
             selected_mailbox_id.as_deref(),
-            licoup_peer.clone(),
         ) {
             Ok(snap) => {
                 if event_tx
@@ -1263,7 +1026,6 @@ fn collect_snapshot(
     custody: &dyn CustodyAdapter,
     runtime_slot: &Option<ActiveRuntimeSlot>,
     selected_mailbox_id: Option<&str>,
-    licoup_peer: Option<PeerDescribeResult>,
 ) -> anyhow::Result<BackendSnapshot> {
     let mut status = service.status()?;
     let gui_owns_runtime = runtime_slot.is_some();
@@ -1272,7 +1034,6 @@ fn collect_snapshot(
     }
     let stopping_runtime = runtime_slot.as_ref().is_some_and(|s| s.stopping);
     let config = service.config()?.unwrap_or_default();
-    let coordination = load_coordination(service.data_dir()).unwrap_or_default();
     let sandbox_posture = service.sandbox_posture();
     let tasks = service.tasks().unwrap_or_default();
     let (active_task_ids, pending_permissions) = match runtime_slot {
@@ -1307,8 +1068,6 @@ fn collect_snapshot(
         gui_owns_runtime,
         stopping_runtime,
         config,
-        coordination,
-        licoup_peer,
         sandbox_posture,
         tasks,
         active_task_ids,

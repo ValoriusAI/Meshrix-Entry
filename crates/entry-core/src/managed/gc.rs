@@ -153,11 +153,88 @@ pub fn cleanup_terminal_task_spool(data_dir: &Path, task_id: &str) -> bool {
     }
 
     let spool = task_spool_dir(data_dir, task_id);
+    if let Err(e) = finish_runner(
+        data_dir,
+        &spool,
+        outcome.state == ManagedTaskOutcomeState::Succeeded,
+        record.workspace_id.is_some(),
+    ) {
+        tracing::warn!(code=%e.code(),"runner cleanup failed");
+        return false;
+    }
     let mut removed_any = false;
     for sub in ["work", "tmp", "home", "ro-stubs"] {
         removed_any |= remove_owned_subdir_if_present(&spool.join(sub));
     }
     removed_any
+}
+
+/// Release the private per-turn LayerFS store only after publication and replay fences clear.
+pub(super) fn finish_runner(
+    data_dir: &Path,
+    spool: &Path,
+    succeeded: bool,
+    bound: bool,
+) -> crate::Result<()> {
+    use orditela_sdk::{layerfs::GcPolicy, runner::CoreRunner};
+    let home = spool.join("runner");
+    if !home.try_exists()? {
+        return Ok(());
+    }
+    crate::private_fs::ensure_owned_dir(data_dir, &home)?;
+    orditela_sdk::defense::cleanup_protected_path_shims(&home.join("defense-shims")).map_err(
+        |e| {
+            crate::error::entry_error("managed_defense_failed", "Cannot release shims").caused_by(e)
+        },
+    )?;
+    if home.join("layers/index.sqlite").is_file() {
+        let runner =
+            CoreRunner::open(&home, PathBuf::new()).map_err(super::defense::runner_error)?;
+        // A bound Agent has no publication bridge. Keep its private snapshot with
+        // the terminal record, without writing back into the user's live checkout.
+        let retain = bound && succeeded;
+        if retain {
+            let mut store = orditela_sdk::layerfs::LayerStore::open(&home)
+                .map_err(|e| super::defense::runner_error(e.into()))?;
+            let work = home.join("cow/turn/workspace");
+            if home.join("base-head").is_file() {
+                let base = std::fs::read_to_string(home.join("base-head"))?;
+                let head = super::pipeline::inspect_worktree_git(&work)?;
+                if head.head_sha != base {
+                    let output = super::publication::local_git()
+                        .arg("-C")
+                        .arg(&work)
+                        .args(["bundle", "create"])
+                        .arg(spool.join("result.bundle"))
+                        .arg(format!("{base}..HEAD"))
+                        .output()?;
+                    if !output.status.success() {
+                        return Err(crate::error::entry_error(
+                            "managed_workspace_unavailable",
+                            "Cannot retain bound Git output",
+                        ));
+                    }
+                }
+            }
+            store
+                .commit_checkpoint("turn", "bound task output")
+                .map_err(|e| super::defense::runner_error(e.into()))?;
+        }
+        let checkpoint = runner
+            .finish_layerfs_workspace("turn", succeeded, GcPolicy::immediate())
+            .map_err(super::defense::runner_error)?;
+        if retain {
+            if checkpoint.is_none() {
+                return Err(crate::error::entry_error(
+                    "managed_workspace_unavailable",
+                    "Missing final snapshot",
+                ));
+            }
+            return Ok(());
+        }
+    }
+    std::fs::remove_dir_all(home)?;
+    Ok(())
 }
 
 fn entry_mtime(path: &Path) -> SystemTime {

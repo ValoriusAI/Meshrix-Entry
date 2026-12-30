@@ -93,7 +93,7 @@ fn render_mailbox_master(
                 .p(px(16.0))
                 .text_size(px(12.0))
                 .text_color(t.fg_subtle)
-                .child("当前筛选条件下暂无持久化信箱条目。本地定时 Agent 可通过 `meshrix-entry mailbox list --json` 或 `mailbox mcp` 主动扫描。")
+                .child("当前筛选条件下暂无持久化信箱条目。本地定时 Agent 可通过 `meshrix-entry mailbox list --json` 主动扫描。")
                 .into_any_element(),
         );
     } else {
@@ -265,7 +265,7 @@ fn render_mailbox_detail(
                     .text_size(px(11.5))
                     .font_family(mono_font_family())
                     .text_color(t.fg_subtle)
-                    .child("CLI / MCP 主动扫描入口: meshrix-entry mailbox list --json | meshrix-entry mailbox mcp"),
+                    .child("CLI 主动扫描入口: meshrix-entry mailbox list --json"),
             )
             .into_any_element();
     };

@@ -17,6 +17,8 @@ local-agent-runtime = [
 ]
 
 [dependencies]
+orditela-sdk.workspace = true
+notify = "8"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

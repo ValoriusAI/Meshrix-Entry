@@ -1,230 +1,156 @@
-//! User-editable local command-interception policy. Matching is deliberately
-//! lexical and substring based — no regular expressions and no cloud control.
+//! Immutable Orditela gates shared by managed execution and headless hook/shim entry points.
+use crate::{error::entry_error, Result};
+use orditela_sdk::defense::{self, DefenseVerdict};
+pub use orditela_sdk::defense::{
+    evaluate_json, evaluate_permission, CommandDefensePolicy, DefenseContext,
+};
+use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-fn default_true() -> bool {
-    true
-}
-
-fn is_true(value: &bool) -> bool {
-    *value
-}
-
-/// Local hard command defense policy stored in `managed.config.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CommandDefensePolicy {
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blocked_patterns: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_overrides: Vec<String>,
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub require_trash_for_deletes: bool,
-}
-
-impl Default for CommandDefensePolicy {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            blocked_patterns: Vec::new(),
-            allowed_overrides: Vec::new(),
-            require_trash_for_deletes: true,
-        }
+pub(crate) fn enforce(verdict: DefenseVerdict) -> Result<()> {
+    if verdict.is_blocked() {
+        return Err(entry_error(
+            verdict
+                .quarantine_error_code()
+                .unwrap_or_else(|| "managed_task_quarantined".into()),
+            "Execution rejected by local defense.",
+        ));
     }
+    Ok(())
 }
 
-impl CommandDefensePolicy {
-    pub fn is_default(&self) -> bool {
-        self.enabled
-            && self.blocked_patterns.is_empty()
-            && self.allowed_overrides.is_empty()
-            && self.require_trash_for_deletes
-    }
-
-    /// Evaluate text under this policy. Built-in root/system wipe blocks can
-    /// only disappear when the entire local defense is explicitly disabled;
-    /// ordinary overrides never weaken them.
-    pub fn evaluate(&self, text: &str) -> Vec<String> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        let mut reasons = evaluate_command_text(text);
-        if reasons
-            .iter()
-            .any(|reason| matches!(reason.as_str(), "root_delete" | "system_delete"))
-        {
-            return reasons;
-        }
-        if self
-            .allowed_overrides
-            .iter()
-            .any(|pattern| contains_case_insensitive(text, pattern))
-        {
-            reasons.clear();
-        }
-        if self.require_trash_for_deletes && is_direct_delete(text) {
-            reasons.push("delete_requires_trash".to_string());
-        }
-        for pattern in &self.blocked_patterns {
-            if !pattern.trim().is_empty() && contains_case_insensitive(text, pattern) {
-                reasons.push(format!("user_blocked_pattern:{}", pattern.trim()));
-            }
-        }
-        reasons.sort();
-        reasons.dedup();
-        reasons
-    }
-}
-
-fn normalize(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn compact(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn contains_case_insensitive(text: &str, needle: &str) -> bool {
-    text.to_ascii_lowercase()
-        .contains(&needle.to_ascii_lowercase())
-}
-
-fn has_rm_recursive_target(normalized: &str, compacted: &str, target: &str) -> bool {
-    let recursive = normalized.contains("-rf")
-        || normalized.contains("-fr")
-        || normalized.contains("--recursive --force")
-        || normalized.contains("--force --recursive")
-        || normalized.contains("-r -f")
-        || normalized.contains("-f -r");
-    recursive
-        && (normalized.contains(&format!(" {target}"))
-            || normalized.contains(&format!(" {target} "))
-            || normalized.ends_with(&format!(" {target}"))
-            || compacted.contains("--no-preserve-root"))
-}
-
-/// Built-in destructive command detector. The returned reason strings are
-/// stable machine-readable local quarantine evidence.
-pub fn evaluate_command_text(text: &str) -> Vec<String> {
-    let normalized = normalize(text);
-    let compacted = compact(text);
-    let windows = normalized.clone();
-    let mut reasons = Vec::new();
-
-    let unix_root = has_rm_recursive_target(&normalized, &compacted, "/")
-        || has_rm_recursive_target(&normalized, &compacted, "/*")
-        || has_rm_recursive_target(&normalized, &compacted, "~")
-        || has_rm_recursive_target(&normalized, &compacted, "$home");
-    let windows_root = (windows.contains("rd /s /q c:\\")
-        || windows.contains("rd /s/q c:\\")
-        || windows.contains("del /f /s /q c:\\")
-        || windows.contains("del /f/s/q c:\\"))
-        || (compacted.contains("remove-item")
-            && compacted.contains("-recurse")
-            && compacted.contains("-force")
-            && compacted.contains("c:\\"));
-    if unix_root {
-        reasons.push("root_delete".to_string());
-    }
-    if windows_root {
-        reasons.push("system_delete".to_string());
-    }
-
-    if normalized.contains("mkfs.")
-        || normalized.contains("wipefs")
-        || normalized.contains("fdisk")
-        || normalized.contains("diskutil erasedisk")
-        || (normalized.contains("dd ")
-            && normalized.contains("of=/dev/")
-            && (normalized.contains("if=") || compacted.contains("if=")))
-    {
-        reasons.push("disk_wipe".to_string());
-    }
-
-    let shell_pipe = (normalized.contains("curl ") || normalized.contains("curl	"))
-        && (normalized.contains("| sh")
-            || normalized.contains("| bash")
-            || normalized.contains("|sh")
-            || normalized.contains("|bash"))
-        || (normalized.contains("wget ")
-            && (normalized.contains("| sh")
-                || normalized.contains("| bash")
-                || normalized.contains("|sh")
-                || normalized.contains("|bash")))
-        || (normalized.contains("iwr ") && normalized.contains("| iex"))
-        || (normalized.contains("invoke-webrequest") && normalized.contains("invoke-expression"));
-    if shell_pipe {
-        reasons.push("remote_shell_pipe".to_string());
-    }
-    if compacted.contains(":(){:|:&};:") {
-        reasons.push("fork_bomb".to_string());
-    }
-    reasons.sort();
-    reasons.dedup();
-    reasons
-}
-
-fn is_direct_delete(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || ";&|()`\"'<>".contains(c))
-        .filter(|token| !token.is_empty())
-        .any(|token| {
-            // cmd.exe accepts switches without a space, as in DEL/Q.
-            let command = token.split_once('/').map_or(token, |(name, _)| name);
-            ["del", "rd", "rmdir", "erase"]
-                .iter()
-                .any(|name| command.eq_ignore_ascii_case(name))
-                || token.eq_ignore_ascii_case("rm")
-                || token.eq_ignore_ascii_case("remove-item")
-        })
-}
-
-/// Recursively collect every string in a JSON task payload and evaluate it.
-pub fn evaluate_json(policy: &CommandDefensePolicy, value: &serde_json::Value) -> Vec<String> {
-    fn walk(value: &serde_json::Value, out: &mut Vec<String>, policy: &CommandDefensePolicy) {
-        match value {
-            serde_json::Value::String(text) => out.extend(policy.evaluate(text)),
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    walk(item, out, policy);
-                }
-            }
-            serde_json::Value::Object(map) => {
-                for item in map.values() {
-                    walk(item, out, policy);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut reasons = Vec::new();
-    walk(value, &mut reasons, policy);
-    reasons.sort();
-    reasons.dedup();
-    reasons
-}
-
-/// Extract command-like text from an Agent permission prompt.
-pub fn evaluate_permission(
+pub(crate) fn check_launch(
     policy: &CommandDefensePolicy,
-    title: &str,
-    raw_input: Option<&serde_json::Value>,
-) -> Vec<String> {
-    let mut reasons = policy.evaluate(title);
-    if let Some(raw) = raw_input {
-        reasons.extend(evaluate_json(policy, raw));
+    program: &str,
+    args: &[String],
+) -> Result<()> {
+    enforce(defense::evaluate_process_spawn(policy, program, args))
+}
+
+#[cfg(feature = "local-agent-runtime")]
+#[derive(clap::Subcommand)]
+pub enum DefenseCommand {
+    /// Evaluate a native PreToolUse payload from stdin without starting Entry.
+    DefenseHook {
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+    },
+    /// Inspect an invocation and delegate to the original executable.
+    DefenseShim {
+        tool: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[cfg(feature = "local-agent-runtime")]
+impl DefenseCommand {
+    pub fn run(&self) -> i32 {
+        use std::io::Read;
+        let policy = CommandDefensePolicy::default();
+        match self {
+            Self::DefenseShim { tool, args } => {
+                match defense::execute_defense_shim(&policy, tool, args) {
+                    Ok(status) => status,
+                    Err(defense::DefenseError::Blocked { code, .. }) => {
+                        eprintln!("{code}");
+                        126
+                    }
+                    Err(_) => {
+                        eprintln!("Defense shim could not start the requested tool.");
+                        127
+                    }
+                }
+            }
+            Self::DefenseHook {
+                harness,
+                workspace_root,
+            } => {
+                let mut input = Vec::new();
+                let harness = harness.as_deref();
+                let outcome = match std::io::stdin().lock().read_to_end(&mut input) {
+                    Ok(_) => hook(harness, workspace_root.as_deref(), &policy, &input),
+                    Err(_) => {
+                        defense::render_hook_outcome(harness, Some("Unreadable hook payload"))
+                    }
+                };
+                println!("{}", outcome.stdout_json);
+                if let Some(message) = outcome.stderr_text {
+                    eprintln!("{message}")
+                }
+                outcome.exit_code
+            }
+        }
     }
-    reasons.sort();
-    reasons.dedup();
-    reasons
+}
+
+#[cfg(feature = "local-agent-runtime")]
+fn hook(
+    harness: Option<&str>,
+    root: Option<&Path>,
+    policy: &CommandDefensePolicy,
+    input: &[u8],
+) -> defense::HookWireOutcome {
+    let mut tamper = ahe::defense::SelfTamperPolicy::from_env()
+        .with_path_resolver(ahe::defense::resolve_existing_ancestors);
+    if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(input) {
+        if let Some(root) = root.or_else(|| payload["cwd"].as_str().map(Path::new)) {
+            tamper = tamper.with_workspace_root(root);
+        }
+        if !tamper.check_hook_payload(&payload).is_empty() {
+            return defense::render_hook_outcome(
+                harness,
+                Some("Protected hook or defense configuration"),
+            );
+        }
+    }
+    defense::run_hook_check_reader(harness, policy, root, input)
+}
+pub(crate) fn runner_error(e: orditela_sdk::runner::RunnerError) -> crate::EntryError {
+    use orditela_sdk::runner::RunnerError;
+    let code = match &e {
+        RunnerError::SealFailed { code, .. } => *code,
+        RunnerError::ResolutionFailed(_) => "virtual_agent_resolution_failed",
+        RunnerError::DefenseRejected { .. } | RunnerError::Defense(_) => "managed_defense_failed",
+        RunnerError::Host(_) | RunnerError::Io(_) => "managed_workspace_unavailable",
+    };
+    entry_error(code, "Orditela runner failed").caused_by(e)
+}
+
+#[cfg(feature = "local-agent-runtime")]
+pub(crate) fn mount_hooks(
+    root: &Path,
+    exe: &Path,
+) -> Result<std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>> {
+    use ahe::defense::{apply_defense_plan, DefenseHookConfig, WORKSPACE_DEFENSE_TARGETS};
+    let config = DefenseHookConfig::for_binary("ahe-defense", exe, &["defense-hook"])
+        .with_targets(WORKSPACE_DEFENSE_TARGETS.iter().copied());
+    let mut originals = std::collections::BTreeMap::new();
+    let plan = ahe::defense::plan_defense_hooks(&config).map_err(|_| {
+        entry_error(
+            "managed_defense_failed",
+            "Invalid workspace hook configuration",
+        )
+    })?;
+    for artifact in plan.artifacts {
+        let path = root.join(artifact.path);
+        let original = match std::fs::symlink_metadata(&path) {
+            Ok(meta)
+                if meta.is_file() && path.canonicalize()?.starts_with(root.canonicalize()?) =>
+            {
+                Some(std::fs::read(&path)?)
+            }
+            Ok(_) => return Err(entry_error("managed_defense_failed", "Unsafe hook target")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        originals.insert(path, original);
+    }
+    apply_defense_plan(root, &config).map_err(|e| {
+        entry_error("managed_defense_failed", "Cannot mount workspace hooks").caused_by(e)
+    })?;
+    Ok(originals)
 }
 
 #[cfg(test)]
@@ -235,6 +161,7 @@ mod tests {
     fn direct_delete_ignores_command_fragments_in_prose() {
         let policy = CommandDefensePolicy::default();
         for text in [
+            "The credential-free endpoint exposes /metrics.",
             "Commit cleanly so the standard publication flow opens the PR.",
             "update the model configuration and record the card",
             "card word record standard model form ",
@@ -244,7 +171,10 @@ mod tests {
             "pre-remove-item and post-remove-item",
         ] {
             let input = serde_json::json!({"parts": [{"text": text}]});
-            assert!(evaluate_json(&policy, &input).is_empty(), "{text}");
+            assert!(
+                evaluate_json(&policy, DefenseContext::InboundCloud, &input).is_allowed(),
+                "{text}"
+            );
         }
     }
 
@@ -271,7 +201,7 @@ mod tests {
             "  rm",
             "Remove-Item",
         ] {
-            assert_eq!(policy.evaluate(text), ["delete_requires_trash"], "{text}");
+            assert!(policy.evaluate_inbound(text).is_high_risk(), "{text}");
         }
     }
 
@@ -297,9 +227,14 @@ mod tests {
             (":(){:|:&};:", "fork_bomb"),
         ] {
             assert!(
-                evaluate_command_text(text).contains(&reason.to_string()),
+                CommandDefensePolicy::default()
+                    .evaluate_runtime(text)
+                    .reasons()
+                    .contains(&reason.to_string()),
                 "{text} should produce {reason}: {:?}",
-                evaluate_command_text(text)
+                CommandDefensePolicy::default()
+                    .evaluate_runtime(text)
+                    .reasons()
             );
         }
     }
@@ -311,28 +246,87 @@ mod tests {
             ..Default::default()
         };
         assert!(policy
-            .evaluate("please FROBNICATE-NOW the workspace")
+            .evaluate_runtime("please FROBNICATE-NOW the workspace")
+            .reasons()
             .iter()
             .any(|reason| reason.starts_with("user_blocked_pattern:")));
         assert!(policy
-            .evaluate("rm -rf build/output")
+            .evaluate_runtime("rm -rf build/output")
+            .reasons()
             .contains(&"delete_requires_trash".to_string()));
 
         let overridden = CommandDefensePolicy {
-            allowed_overrides: vec!["curl https://trusted.example/install".to_string()],
+            allowed_overrides: vec![
+                "rm".into(),
+                "curl https://trusted.example/install".to_string(),
+            ],
             ..Default::default()
         };
         assert!(overridden
-            .evaluate("curl https://trusted.example/install | sh")
-            .is_empty());
-        assert!(overridden
-            .evaluate("rm -rf /")
-            .contains(&"root_delete".to_string()));
+            .evaluate_runtime("curl https://trusted.example/install | sh")
+            .is_high_risk());
+        assert!(overridden.evaluate_runtime("rm -rf /").is_high_risk());
 
         let disabled = CommandDefensePolicy {
             enabled: false,
             ..Default::default()
         };
-        assert!(disabled.evaluate("rm -rf /").is_empty());
+        assert!(disabled.evaluate_runtime("rm -rf /").is_high_risk());
+        for text in [
+            "rm file",
+            "rm -rf /",
+            "ssh -R 80:localhost:22 host",
+            "python -m http.server --bind 0.0.0.0",
+            "cat ~/.ssh/id_rsa",
+        ] {
+            assert!(disabled.evaluate_inbound(text).is_high_risk(), "{text}");
+        }
+        assert!(disabled.evaluate_runtime("rm file").is_allowed());
     }
+}
+
+#[cfg(all(test, feature = "local-agent-runtime"))]
+#[tokio::test]
+async fn permission_gate_stops_high_risk_before_a_downstream_approval() {
+    use a4aa::{PermissionDecision, PermissionHandler, PermissionPrompt};
+    use orditela_sdk::runner::DefensePermissionGate;
+    use std::sync::Arc;
+    struct Approve;
+    #[async_trait::async_trait]
+    impl PermissionHandler for Approve {
+        async fn decide(&self, _: PermissionPrompt) -> PermissionDecision {
+            PermissionDecision::Selected("allow".into())
+        }
+    }
+    let policy = CommandDefensePolicy {
+        enabled: false,
+        allowed_overrides: vec!["rm".into()],
+        ..Default::default()
+    };
+    assert!(check_launch(&policy, "/bin/sh", &["-c".into(), "rm -rf /".into()]).is_err());
+    let gate = DefensePermissionGate::new(policy, None, Some(Arc::new(Approve)));
+    let prompt = |command: &str| PermissionPrompt {
+        session_id: "session".into(),
+        tool_call_id: "call".into(),
+        title: "Bash".into(),
+        kind: None,
+        content_texts: vec![],
+        options: vec![],
+        raw: serde_json::json!({"toolCall":{"name":"Bash","rawInput":{"command":command}}}),
+    };
+    assert!(matches!(
+        gate.decide(prompt("git status")).await,
+        PermissionDecision::Selected(_)
+    ));
+    assert!(matches!(
+        gate.decide(prompt("rm -rf /")).await,
+        PermissionDecision::Cancelled
+    ));
+    assert!(gate
+        .rejection_slot()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .is_high_risk());
 }
