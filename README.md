@@ -7,8 +7,9 @@ registers with the organization's Meshrix server, publishes its capabilities,
 parks on the hibernating WebSocket wake channel `/api/endpoints/worker/wake`
 with zero idle requests (falling back to bounded HTTP polling only when
 WebSocket upgrade is unavailable), synchronizes durable inbound Mailbox items,
-executes claimed tasks and `meshrix.policy.v2` pipelines locally inside an OS
-sandbox and durably reports coalesced progress, stage checkpoints and results.
+executes claimed tasks locally inside an OS sandbox and durably reports
+coalesced progress and results. The core library also exposes a separate
+multi-stage pipeline runner with a local checkpoint ledger.
 The native client delegates local Agent discovery, role-binding fallback and
 tamper-evident `registry.seal.json` seal checks to `Virtual-Agent`, uses A4AA
 for Agent adaptation, AwP for behavior profiles, and AHE for hook evaluation.
@@ -24,20 +25,29 @@ Meshrix.js monorepo's `apps/entry-native` tree with its history intact.
 
 ## Managed Agent tasks and `meshrix.policy.v2` pipelines
 
-`agent.task.dispatch`, `agent.task.verify` and `agent.task.review` require a
-valid `ML-DSA-87` (`pq-mldsa87-v1`) RFC 8785 JCS multi-signature envelope
-(`signatures: 1..4`, FIPS 204 pure mode `ctx = b""`, constant-time caller-pinned
-public key verification) over `meshrix.task-authorization.v1\0` and the six
-string claims: `taskId`, `organizationId`, `endpointId`, `capabilityId`,
-`workspaceId` (empty when unbound) and `inputDigest` (unpadded base64url of
-SHA-256 over the canonical JSON input). Raw `input` and extra claims are not
-accepted.
+The worker poll returns a detached `ManagedSignature` with `algorithm`
+(`ml-dsa-87`), `keyId`, `payload` and `signature`. For ordinary
+`agent.task.dispatch`, `agent.task.verify` and `agent.task.review` tasks, the
+signature covers the UTF-8 JCS payload directly, without a domain prefix.
+Exactly six string claims are required — `taskId`, `organizationId`,
+`endpointId`, `capabilityId`, `workspaceId` (empty when unbound) and
+`inputDigest` (unpadded base64url of SHA-256 over the JCS input). Signing
+and hashing use the safe-integer JSON subset. Legacy custom capabilities
+retain their separate compatibility checks.
 
-Multi-stage `meshrix.policy.v2` carriers and `meshrix.dispatch.v2` commands
-use the same `pq-mldsa87-v1` JCS multi-signature envelope with domain tags
-`meshrix.policy.v2\0` and `meshrix.dispatch.v2\0`, binding `policyDigest`
-across policy and dispatch and enforcing stage anti-escalation invariants:
-ordered stages (`worker` [isolated-no-push] → `verifier` [readonly] →
+For a v2 poll payload, the detached signature covers `meshrix.dispatch.v2\0`
+followed by the UTF-8 JCS dispatch core. Mailbox and library callers use
+`pq-mldsa87-v1` envelopes with 1–4 signatures over the same dispatch bytes
+or a policy core prefixed by `meshrix.policy.v2\0`. Both carriers require
+a trusted ML-DSA-87 signature, a current dispatch (inclusive validity
+window, maximum 24 hours), and a verified policy matching `policyDigest`,
+organization, policy, pipeline and repository scope. Local pins win over
+organization keys, which participate only with advisory policy enabled.
+Poll also binds the task, endpoint, capability, workspace and exact input.
+Poll admits only single-worker policies. Multi-stage policies require
+explicit invocation of the core library's `execute_or_resume_pipeline`.
+
+The library enforces these ordered stages (`worker` [isolated-no-push] → `verifier` [readonly] →
 `privacy-gate` [local privacy-audit command producing a signed `ML-DSA-87`
 `auditReceipt` envelope] → `approval-publish` [pushing exclusively to
 `refs/heads/cand/<task-id>` with `force: false` only after verifying a signed
@@ -45,9 +55,18 @@ ordered stages (`worker` [isolated-no-push] → `verifier` [readonly] →
 `Virtual-Agent` `registry.seal.json` tamper-evident seal before every stage
 (failing closed on mismatch), appends durable `EndpointStageCheckpoint`
 records (`stageSeq`, `headSha`, `treeSha`, receipt digests), and builds
-`EndpointPipelineReconcileRequest` payloads so disconnected or restarted
-pipelines resume from the next incomplete stage without replaying completed
-stages.
+`EndpointPipelineReconcileRequest` payloads for the current lease only.
+Historical checkpoints retain their execution lease. Local resume checks
+the dispatch, policy and clean Git worktree before reusing stage results.
+The GUI shows offline evidence. The managed runtime recovers its task
+journal only and does not negotiate pipeline resume with the server.
+
+Local Mailbox `Acked` items remain pending until a successful mailbox poll
+returns a valid `items` array, including an empty array. The protocol has
+no per-item receipt, so this client treats that response as acceptance of
+the submitted batch (up to 128, oldest ACK first). Unsupported routes,
+malformed responses and transport errors leave ACKs pending. Legacy records
+without `remoteConfirmed` can be resent idempotently after upgrade.
 
 An ordinary `agent.task.dispatch` accepts a nonblank prompt and optional `model`, `effort`, `resume`
 and `workContext` fields. To continue a native conversation, submit a new
@@ -427,7 +446,11 @@ worker for immediate changes while it is parked on a WebSocket.
 | `publication.timeoutSecs` | none | Positive seconds; sampled immediately before the publisher starts |
 | `outputPreviewBytes` | 16384 | 1–65536 per stream; full output stays in the private spool |
 
-`security`, `commands`, `agentProfiles` (also accepted as `agents`) and
+Configuration writes use `agentProfiles` and `maxConcurrentTasks`. The legacy
+spellings `agents` and `concurrency` are read-only aliases. Stop the runtime
+before editing `virtualAgentHome` and restart it to use the new directory.
+
+`security`, `commands`, `agentProfiles` and
 `workspaces` can change without restarting. Published catalog changes are
 sent automatically. Running tasks keep their executable, workspace and
 sandbox; lowering capacity limits new admissions rather than stopping work.
@@ -467,7 +490,7 @@ focused views and a reflowing settings side panel:
   signed approval envelopes with claim/ack state.
 - **Pipeline & Terminal (`流水线与终端`)** — active `meshrix.policy.v2` ordered
   stage progress (`worker` → `verifier` → `privacy-gate` → `approval-publish`),
-  append-only stage checkpoint & `reconcile` ledger, durable managed task
+  local checkpoint history and offline reconciliation for the selected `taskId`, durable managed task
   journal, read-only ANSI-safe live terminal stream, inline local operator
   approval/denial, and process-tree Kill-Switch.
 - **Endpoint & Boundary (`接入与边界`)** — endpoint enrollment & `/wake`

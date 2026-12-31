@@ -25,6 +25,7 @@ use crate::keys::{
 };
 
 use super::config::{managed_dir, ManagedSecuritySettings};
+use super::policy_v2::{self, EndpointDispatchCoreV2, EndpointExecutionPolicyCoreV2};
 use super::wire::{ManagedSignature, ManagedTaskAssignment};
 
 pub const MAX_SIGNATURE_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -151,15 +152,27 @@ pub fn load_signature_policy_state(data_dir: &Path) -> Result<PolicyCacheState> 
     Ok(PolicyCacheState::Present(parsed))
 }
 
-/// Load the cached organization signature policy sheet, if any.
-pub fn load_signature_policy(data_dir: &Path) -> Result<Option<Value>> {
-    match load_signature_policy_state(data_dir)? {
-        PolicyCacheState::Missing => Ok(None),
-        PolicyCacheState::Present(policy) => Ok(policy),
-    }
+pub(super) async fn sync_signature_policy(
+    data_dir: &Path,
+    transport: &super::transport::ManagedTransport,
+) -> Result<Option<Value>> {
+    let policy = transport.signature_policy().await?.policy;
+    let dir = data_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        save_signature_policy(&dir, policy.as_ref())?;
+        Ok(policy)
+    })
+    .await
+    .map_err(|e| {
+        entry_error(
+            "managed_signature_policy_write_failed",
+            "Policy persistence failed.",
+        )
+        .caused_by(e)
+    })?
 }
 
-/// Persist the organization's signature policy sheet atomically (`None` clears).
+/// Persist the authenticated response atomically, including an explicit null.
 pub fn save_signature_policy(data_dir: &Path, policy: Option<&Value>) -> Result<()> {
     super::config::ensure_managed_root(data_dir)?;
     if let Some(doc) = policy {
@@ -169,15 +182,15 @@ pub fn save_signature_policy(data_dir: &Path, policy: Option<&Value>) -> Result<
                 "The organization signature policy must be a JSON object.",
             ));
         }
-        let encoded = serde_json::to_vec(doc)?;
-        if encoded.len() > MAX_SIGNATURE_POLICY_BYTES {
-            return Err(entry_error(
-                "managed_signature_policy_invalid",
-                "The organization signature policy exceeds the 64 KiB protocol bound.",
-            ));
-        }
+        parse_org_keys(doc)?;
     }
-    let body = serde_json::to_vec_pretty(&policy)?;
+    let body = serde_json::to_vec(&policy)?;
+    if body.len() > MAX_SIGNATURE_POLICY_BYTES {
+        return Err(entry_error(
+            "managed_signature_policy_invalid",
+            "The organization signature policy exceeds the 64 KiB protocol bound.",
+        ));
+    }
     crate::private_fs::private_write_atomic(&policy_path(data_dir), &body).map_err(|e| {
         entry_error(
             "managed_signature_policy_write_failed",
@@ -189,52 +202,8 @@ pub fn save_signature_policy(data_dir: &Path, policy: Option<&Value>) -> Result<
 
 /// Canonical deterministic JSON bytes (RFC 8785 JCS UTF-16 sorted object keys,
 /// no insignificant whitespace) used as the detached `ML-DSA-87` signing input.
-pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
-    if let Ok(jcs) = jcs_canonicalize(value) {
-        return jcs.into_bytes();
-    }
-    let mut out = String::new();
-    write_canonical_json(value, &mut out);
-    out.into_bytes()
-}
-
-fn write_canonical_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            if let Ok(encoded) = serde_json::to_string(s) {
-                out.push_str(&encoded);
-            }
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-            for (i, key) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                if let Ok(encoded_key) = serde_json::to_string(key.as_str()) {
-                    out.push_str(&encoded_key);
-                }
-                out.push(':');
-                write_canonical_json(&map[*key], out);
-            }
-            out.push('}');
-        }
-    }
+pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>> {
+    jcs_canonicalize(value).map(String::into_bytes)
 }
 
 /// Resolve `(alg, keyId)` against a slice of pinned `TrustedSigningKey` entries
@@ -265,7 +234,7 @@ pub fn resolve_pinned_key_from_slice(
 /// operator explicitly accepts it as advisory input.
 ///
 /// Canonical Agent tasks always require a trusted `ML-DSA-87` signature over all
-/// six claims, even if local policy permits unsigned custom capabilities.
+/// six claims or a fully bound v2 dispatch, even under optional local policy.
 /// Zero `Ed25519`, `P-256`, or unpinned self-attested fallback is permitted.
 pub fn verify_assignment_signature(
     assignment: &ManagedTaskAssignment,
@@ -293,23 +262,11 @@ pub fn verify_assignment_signature_with_data_dir(
     capability_is_mutating: bool,
 ) -> Result<SignatureVerificationStatus> {
     let use_org_policy = local_security.accept_advisory_org_policy;
-    let (policy_missing, org_policy) = match (use_org_policy, policy_state) {
-        (true, PolicyCacheState::Missing) => (true, None),
-        (true, PolicyCacheState::Present(pol)) => (false, pol.as_ref()),
-        (false, _) => (false, None),
-    };
-
-    let org_requires = if !use_org_policy {
-        false
-    } else {
-        match policy_state {
-            PolicyCacheState::Missing => false,
-            PolicyCacheState::Present(pol) => match parse_policy_requirement(pol.as_ref()) {
-                SignatureRequirement::Required => true,
-                SignatureRequirement::MutatingOnly => capability_is_mutating,
-                SignatureRequirement::Optional => false,
-            },
-        }
+    let trust = EffectiveTrust::resolve(policy_state, local_security)?;
+    let org_requires = match trust.requirement {
+        SignatureRequirement::Required => true,
+        SignatureRequirement::MutatingOnly => capability_is_mutating,
+        SignatureRequirement::Optional => false,
     };
     let agent_task = assignment.capability_id == "agent.task.dispatch"
         || super::schema::is_evaluator_capability(&assignment.capability_id);
@@ -323,9 +280,9 @@ pub fn verify_assignment_signature_with_data_dir(
         || capability_requires_signature
         || org_requires
         || default_enrolled_requires;
-    let unsynced_blocks_unsigned = policy_missing && !local_security.allow_unsigned_without_policy;
+    let unsynced_blocks_unsigned = trust.missing && !local_security.allow_unsigned_without_policy;
 
-    let trusted_keys = collect_trusted_keys(org_policy, local_security)?;
+    let trusted_keys = &trust.keys;
 
     let Some(sig) = &assignment.signature else {
         if must_verify {
@@ -355,8 +312,9 @@ pub fn verify_assignment_signature_with_data_dir(
         ));
     }
 
+    let is_v2 = is_v2_dispatch_core(&sig.payload);
     let Some(verifying_key) = trusted_keys.get(&sig.key_id) else {
-        if must_verify || !trusted_keys.is_empty() {
+        if must_verify || !trusted_keys.is_empty() || is_v2 {
             return Err(entry_error(
                 "managed_signature_untrusted",
                 format!(
@@ -376,25 +334,23 @@ pub fn verify_assignment_signature_with_data_dir(
     };
 
     let raw_sig = decode_signature_bytes(&sig.signature)?;
-    let canonical_bytes = canonical_json_bytes(&sig.payload);
-
-    let verified = if is_v2_dispatch_core(&sig.payload) {
-        let mut domain_input = Vec::with_capacity(
-            super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.len() + canonical_bytes.len(),
-        );
-        domain_input
-            .extend_from_slice(super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.as_bytes());
-        domain_input.extend_from_slice(&canonical_bytes);
-        verify_mldsa87_bool(verifying_key, &domain_input, &raw_sig)
-    } else if agent_task {
-        verify_mldsa87_bool(verifying_key, &canonical_bytes, &raw_sig)
+    let signing_input = if is_v2 {
+        crate::envelope::encode_envelope_signing_input(
+            policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+            &sig.payload,
+            false,
+        )?
+        .2
     } else {
-        verify_mldsa87_bool(verifying_key, &canonical_bytes, &raw_sig) || {
-            let exact_bytes = serde_json::to_vec(&sig.payload).unwrap_or_default();
-            !constant_time_bytes_eq(&exact_bytes, &canonical_bytes)
-                && verify_mldsa87_bool(verifying_key, &exact_bytes, &raw_sig)
-        }
+        canonical_json_bytes(&sig.payload)?
     };
+    let verified = verify_mldsa87_bool(verifying_key, &signing_input, &raw_sig)
+        || (!is_v2 && !agent_task && {
+            // The historical custom command format is only tried after successful JCS.
+            let exact_bytes = serde_json::to_vec(&sig.payload)?;
+            !constant_time_bytes_eq(&exact_bytes, &signing_input)
+                && verify_mldsa87_bool(verifying_key, &exact_bytes, &raw_sig)
+        });
 
     if !verified {
         return Err(entry_error(
@@ -403,16 +359,20 @@ pub fn verify_assignment_signature_with_data_dir(
         ));
     }
 
-    if is_v2_dispatch_core(&sig.payload) {
-        validate_v2_dispatch_payload_claims(
-            &sig.payload,
-            assignment,
-            data_dir,
-            org_policy,
-            &trusted_keys,
-        )?;
+    if is_v2 {
+        let now = super::mailbox::now_epoch_ms();
+        let core = policy_v2::validate_dispatch_at(&sig.payload, Some(now))?;
+        let dispatch =
+            trust.bind_dispatch(core, data_dir, now, DispatchTarget::Assignment(assignment))?;
+        if !matches!(dispatch.policy.stages.as_slice(), [stage] if stage.kind == policy_v2::EndpointStageKind::Worker)
+        {
+            return Err(entry_error(
+                "endpoint_dispatch_pipeline_required",
+                "Poll assignments support a single worker stage only.",
+            ));
+        }
     } else if agent_task {
-        if sig.payload != agent_task_payload(assignment) {
+        if sig.payload != agent_task_payload(assignment)? {
             return Err(entry_error(
                 "managed_signature_invalid",
                 "Signed Agent task payload must match the six canonical assignment claims.",
@@ -428,9 +388,7 @@ pub fn verify_assignment_signature_with_data_dir(
 }
 
 fn is_v2_dispatch_core(payload: &Value) -> bool {
-    payload.get("v").and_then(Value::as_i64) == Some(2)
-        && payload.get("cryptoSuite").and_then(Value::as_str)
-            == Some(crate::envelope::PQ_CRYPTO_SUITE_MLDSA87_V1)
+    payload.get("v").and_then(Value::as_i64) == Some(2) || payload.get("dispatchId").is_some()
 }
 
 fn extract_input_repository_slug(input: &Value) -> Option<String> {
@@ -458,25 +416,98 @@ fn extract_input_repository_slug(input: &Value) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-fn resolve_verified_v2_policy_for_dispatch(
-    policy_digest: &str,
-    now_ms: i64,
-    data_dir: Option<&Path>,
-    org_policy: Option<&Value>,
-    trusted_keys: &BTreeMap<String, Vec<u8>>,
-) -> Result<super::policy_v2::EndpointExecutionPolicyCoreV2> {
-    let lookup_key = |alg: &str, kid: &str| -> PinnedKeyLookup {
-        if alg != SIGNATURE_ALG_ML_DSA_87 {
-            return PinnedKeyLookup::Unpinned;
-        }
-        match trusted_keys.get(kid) {
-            Some(bytes) => PinnedKeyLookup::RawBytes(bytes.clone()),
-            None => PinnedKeyLookup::Unpinned,
-        }
-    };
+/// Only produced after signature, time, device, input and policy checks.
+pub(super) struct VerifiedDispatch {
+    pub core: EndpointDispatchCoreV2,
+    pub policy: EndpointExecutionPolicyCoreV2,
+}
 
-    let try_verify_candidate =
-        |candidate: &Value| -> Option<Result<super::policy_v2::EndpointExecutionPolicyCoreV2>> {
+pub(super) enum DispatchTarget<'a> {
+    Assignment(&'a ManagedTaskAssignment),
+    Mailbox(Option<&'a super::config::ManagedConfig>),
+    Pipeline(&'a super::config::ManagedConfig, &'a Value),
+}
+
+impl EffectiveTrust<'_> {
+    pub fn verify_dispatch_envelope(
+        &self,
+        payload: &Value,
+        dir: &Path,
+        now: i64,
+        target: DispatchTarget<'_>,
+    ) -> Result<(VerifiedDispatch, Vec<String>)> {
+        let verified =
+            policy_v2::verify_signed_dispatch_v2(payload, None, Some(now), |alg, kid| {
+                self.lookup(alg, kid)
+            })?;
+        let dispatch = self.bind_dispatch(verified.payload, Some(dir), now, target)?;
+        Ok((
+            dispatch,
+            verified
+                .verified_signatures
+                .into_iter()
+                .map(|s| s.key_id)
+                .collect(),
+        ))
+    }
+
+    fn bind_dispatch(
+        &self,
+        core: EndpointDispatchCoreV2,
+        dir: Option<&Path>,
+        now: i64,
+        target: DispatchTarget<'_>,
+    ) -> Result<VerifiedDispatch> {
+        let explicit_policy = match target {
+            DispatchTarget::Assignment(task) => {
+                validate_assignment_binding(&core, task)?;
+                None
+            }
+            DispatchTarget::Mailbox(config) => {
+                if let Some(cfg) = config {
+                    validate_device_binding(&core, cfg)?;
+                }
+                None
+            }
+            DispatchTarget::Pipeline(config, policy) => {
+                validate_device_binding(&core, config)?;
+                Some(policy)
+            }
+        };
+        if let Some(input) = &core.parameters {
+            validate_repository_binding(&core, input)?;
+        }
+        let policy = self.resolve_policy(&core.policy_digest, now, dir, explicit_policy)?;
+        // Resolve the library's implicit candidate before checking allowed and protected refs.
+        let mut core = core;
+        if explicit_policy.is_some() && core.target_candidate_ref.is_none() {
+            core.target_candidate_ref = Some(format!("refs/heads/cand/{}", core.task_id));
+        }
+        policy_v2::check_dispatch_against_policy(&policy, &core.policy_digest, &core)?;
+        Ok(VerifiedDispatch { core, policy })
+    }
+
+    fn resolve_policy(
+        &self,
+        policy_digest: &str,
+        now_ms: i64,
+        data_dir: Option<&Path>,
+        explicit: Option<&Value>,
+    ) -> Result<EndpointExecutionPolicyCoreV2> {
+        let lookup_key = |alg: &str, kid: &str| self.lookup(alg, kid);
+        // An explicitly supplied pipeline policy is a pin, never a fallback hint.
+        if let Some(doc) = explicit {
+            if policy_v2::compute_endpoint_policy_digest(doc)? != policy_digest {
+                return Err(entry_error(
+                    "endpoint_dispatch_policy_digest_mismatch",
+                    "The supplied policy does not match policyDigest.",
+                ));
+            }
+            return Ok(policy_v2::verify_signed_policy_v2(doc, Some(now_ms), lookup_key)?.payload);
+        }
+        let try_verify_candidate = |candidate: &Value| -> Option<
+            Result<super::policy_v2::EndpointExecutionPolicyCoreV2>,
+        > {
             let obj = candidate.as_object()?;
             if !obj.contains_key("stages")
                 || !obj.contains_key("policyId")
@@ -497,59 +528,80 @@ fn resolve_verified_v2_policy_for_dispatch(
             )
         };
 
-    if let Some(doc) = org_policy {
-        if let Some(res) = try_verify_candidate(doc) {
-            return res;
-        }
-        for key in ["activePolicy", "executionPolicy", "policy"] {
-            if let Some(sub) = doc.get(key) {
-                if let Some(res) = try_verify_candidate(sub) {
-                    return res;
+        if let Some(doc) = self.org_policy {
+            if let Some(res) = try_verify_candidate(doc) {
+                return res;
+            }
+            for key in ["activePolicy", "executionPolicy", "policy"] {
+                if let Some(sub) = doc.get(key) {
+                    if let Some(res) = try_verify_candidate(sub) {
+                        return res;
+                    }
+                }
+            }
+            if let Some(items) = doc.get("policies").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(res) = try_verify_candidate(item) {
+                        return res;
+                    }
                 }
             }
         }
-        if let Some(items) = doc.get("policies").and_then(Value::as_array) {
-            for item in items {
-                if let Some(res) = try_verify_candidate(item) {
-                    return res;
+
+        if let Some(dir) = data_dir {
+            let store = super::mailbox::MailboxStore::open(dir)?;
+            if let Some(record) = store.find_policy_by_digest(policy_digest)? {
+                let digest =
+                    policy_v2::compute_endpoint_policy_digest(&record.payload).map_err(|e| {
+                        entry_error("mailbox_corrupt", "Invalid persisted policy.").caused_by(e)
+                    })?;
+                if digest != policy_digest {
+                    return Err(entry_error(
+                        "mailbox_corrupt",
+                        "Persisted v2 policy record does not match its indexed policyDigest.",
+                    ));
                 }
+                let verified = super::policy_v2::verify_signed_policy_v2(
+                    &record.payload,
+                    Some(now_ms),
+                    lookup_key,
+                )?;
+                return Ok(verified.payload);
             }
         }
-    }
 
-    if let Some(dir) = data_dir {
-        let store = super::mailbox::MailboxStore::open(dir)?;
-        if let Some(record) = store.find_policy_by_digest(policy_digest)? {
-            let digest = super::policy_v2::compute_endpoint_policy_digest(&record.payload)?;
-            if digest != policy_digest {
-                return Err(entry_error(
-                    "endpoint_dispatch_policy_digest_mismatch",
-                    "Persisted v2 policy record does not match its indexed policyDigest.",
-                ));
-            }
-            let verified = super::policy_v2::verify_signed_policy_v2(
-                &record.payload,
-                Some(now_ms),
-                lookup_key,
-            )?;
-            return Ok(verified.payload);
-        }
+        Err(entry_error(
+            "endpoint_dispatch_policy_missing",
+            "Signed v2 dispatch references an unknown or unverified execution policy digest.",
+        ))
     }
-
-    Err(entry_error(
-        "endpoint_dispatch_policy_missing",
-        "Signed v2 dispatch references an unknown or unverified execution policy digest.",
-    ))
 }
 
-fn validate_v2_dispatch_payload_claims(
-    payload: &Value,
-    assignment: &ManagedTaskAssignment,
-    data_dir: Option<&Path>,
-    org_policy: Option<&Value>,
-    trusted_keys: &BTreeMap<String, Vec<u8>>,
+fn validate_device_binding(
+    core: &EndpointDispatchCoreV2,
+    config: &super::config::ManagedConfig,
 ) -> Result<()> {
-    let parsed = super::policy_v2::validate_dispatch_core_v2(payload)?;
+    if config
+        .organization_id
+        .as_ref()
+        .is_some_and(|org| org != &core.organization_id)
+        || config
+            .endpoint_id
+            .as_ref()
+            .is_some_and(|ep| core.endpoint_id.as_ref() != Some(ep))
+    {
+        return Err(entry_error(
+            "endpoint_dispatch_foreign",
+            "Dispatch must bind this organization and enrolled endpoint.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_assignment_binding(
+    parsed: &EndpointDispatchCoreV2,
+    assignment: &ManagedTaskAssignment,
+) -> Result<()> {
     if parsed.task_id != assignment.task_id {
         return Err(entry_error(
             "managed_signature_invalid",
@@ -560,30 +612,6 @@ fn validate_v2_dispatch_payload_claims(
         return Err(entry_error(
             "managed_signature_invalid",
             "Signed v2 organizationId does not match this device's organization.",
-        ));
-    }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    if now_ms > parsed.expires_at {
-        return Err(entry_error(
-            "managed_signature_expired",
-            "Signed v2 dispatch has expired (expiresAt).",
-        ));
-    }
-    if now_ms + 30_000 < parsed.issued_at {
-        return Err(entry_error(
-            "managed_signature_invalid",
-            "Signed v2 dispatch is not yet valid (issuedAt).",
-        ));
-    }
-    if parsed.expires_at.saturating_sub(parsed.issued_at)
-        > super::policy_v2::ENDPOINT_DISPATCH_MAX_LIFETIME_MS
-    {
-        return Err(entry_error(
-            "managed_signature_invalid",
-            "Signed v2 dispatch lifetime exceeds the 24-hour maximum window.",
         ));
     }
     if parsed.endpoint_id.as_deref() != Some(assignment.endpoint_id.as_str()) {
@@ -612,13 +640,17 @@ fn validate_v2_dispatch_payload_claims(
             "Signed v2 dispatch must commit to assignment input in parameters.",
         ));
     };
-    if canonical_json_bytes(signed_params) != canonical_json_bytes(&assignment.input) {
+    if canonical_json_bytes(signed_params)? != canonical_json_bytes(&assignment.input)? {
         return Err(entry_error(
             "managed_signature_invalid",
             "Signed v2 parameters do not match assignment input.",
         ));
     }
-    if let Some(input_repo) = extract_input_repository_slug(&assignment.input) {
+    Ok(())
+}
+
+fn validate_repository_binding(parsed: &EndpointDispatchCoreV2, input: &Value) -> Result<()> {
+    if let Some(input_repo) = extract_input_repository_slug(input) {
         let Some(ref signed_repo) = parsed.repository else {
             return Err(entry_error(
                 "managed_signature_invalid",
@@ -634,8 +666,7 @@ fn validate_v2_dispatch_payload_claims(
     }
     if let (Some(signed_base), Some(input_base)) = (
         parsed.base_sha.as_deref(),
-        assignment
-            .input
+        input
             .pointer("/workContext/resource/baseCommit")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -650,8 +681,7 @@ fn validate_v2_dispatch_payload_claims(
     }
     if let (Some(signed_ref), Some(input_cand_ref)) = (
         parsed.target_candidate_ref.as_deref(),
-        assignment
-            .input
+        input
             .pointer("/workContext/resource/candidateRef")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -670,14 +700,6 @@ fn validate_v2_dispatch_payload_claims(
         }
     }
 
-    let policy_core = resolve_verified_v2_policy_for_dispatch(
-        &parsed.policy_digest,
-        now_ms,
-        data_dir,
-        org_policy,
-        trusted_keys,
-    )?;
-    super::policy_v2::check_dispatch_against_policy(&policy_core, &parsed.policy_digest, &parsed)?;
     Ok(())
 }
 
@@ -757,9 +779,7 @@ fn validate_signature_envelope(sig: &ManagedSignature) -> Result<()> {
             .signature
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'));
-    let payload_len = serde_json::to_vec(&sig.payload)
-        .map(|b| b.len())
-        .unwrap_or(usize::MAX);
+    let payload_len = serde_json::to_vec(&sig.payload)?.len();
 
     if !alg_ok || !key_ok || !val_ok || payload_len > MAX_SIGNATURE_PAYLOAD_BYTES {
         return Err(entry_error(
@@ -770,15 +790,15 @@ fn validate_signature_envelope(sig: &ManagedSignature) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn agent_task_payload(assignment: &ManagedTaskAssignment) -> Value {
-    serde_json::json!({
+pub(super) fn agent_task_payload(assignment: &ManagedTaskAssignment) -> Result<Value> {
+    Ok(serde_json::json!({
         "taskId": assignment.task_id,
         "organizationId": assignment.organization_id,
         "endpointId": assignment.endpoint_id,
         "capabilityId": assignment.capability_id,
         "workspaceId": assignment.workspace_id.as_deref().unwrap_or_default(),
-        "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input))),
-    })
+        "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input)?)),
+    }))
 }
 
 fn validate_legacy_payload_claims(
@@ -830,7 +850,7 @@ fn validate_legacy_payload_claims(
         ));
     }
     if let Some(signed_input) = signed_input {
-        if canonical_json_bytes(signed_input) != canonical_json_bytes(&assignment.input) {
+        if canonical_json_bytes(signed_input)? != canonical_json_bytes(&assignment.input)? {
             return Err(entry_error(
                 "managed_signature_invalid",
                 "Signed input does not match the task assignment input.",
@@ -838,7 +858,7 @@ fn validate_legacy_payload_claims(
         }
     }
     if let Some(digest) = signed_input_digest {
-        let actual = b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input)));
+        let actual = b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input)?));
         if digest != actual {
             return Err(entry_error(
                 "managed_signature_invalid",
@@ -931,71 +951,129 @@ fn parse_policy_requirement(org_policy: Option<&Value>) -> SignatureRequirement 
     }
 }
 
-fn collect_trusted_keys(
-    org_policy: Option<&Value>,
-    local_security: &ManagedSecuritySettings,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    if let Some(obj) = org_policy.and_then(Value::as_object) {
-        if let Some(keys_val) = obj.get("trustedKeys").or_else(|| obj.get("keys")) {
-            match keys_val {
-                Value::Array(items) => {
-                    for item in items {
-                        let alg_ok = item
-                            .get("alg")
-                            .and_then(Value::as_str)
-                            .is_none_or(|a| a == SIGNATURE_ALG_ML_DSA_87);
-                        if !alg_ok {
-                            continue;
-                        }
-                        if let (Some(kid), Some(pk)) = (
-                            item.get("keyId").and_then(Value::as_str),
-                            item.get("publicKey").and_then(Value::as_str),
-                        ) {
-                            if let Ok(vk) = parse_verifying_key(pk) {
-                                out.insert(kid.to_string(), vk);
-                            }
-                        }
-                    }
-                }
-                Value::Object(map) => {
-                    for (kid, val) in map {
-                        let alg_ok = val
-                            .get("alg")
-                            .and_then(Value::as_str)
-                            .is_none_or(|a| a == SIGNATURE_ALG_ML_DSA_87);
-                        if !alg_ok {
-                            continue;
-                        }
-                        let pk_opt = val
-                            .as_str()
-                            .or_else(|| val.get("publicKey").and_then(Value::as_str));
-                        if let Some(pk) = pk_opt {
-                            if let Ok(vk) = parse_verifying_key(pk) {
-                                out.insert(kid.clone(), vk);
-                            }
-                        }
-                    }
-                }
-                _ => {}
+/// A single trust snapshot per task, mailbox batch, pipeline or patch.
+pub(super) struct EffectiveTrust<'a> {
+    org_policy: Option<&'a Value>,
+    keys: BTreeMap<String, Vec<u8>>,
+    requirement: SignatureRequirement,
+    missing: bool,
+}
+
+impl<'a> EffectiveTrust<'a> {
+    pub fn resolve(state: &'a PolicyCacheState, local: &ManagedSecuritySettings) -> Result<Self> {
+        let org_policy = match state {
+            PolicyCacheState::Present(doc) if local.accept_advisory_org_policy => doc.as_ref(),
+            _ => None,
+        };
+        let mut trust = Self::from_pins(&local.trusted_keys)?;
+        trust.missing =
+            local.accept_advisory_org_policy && matches!(state, PolicyCacheState::Missing);
+        trust.requirement = parse_policy_requirement(org_policy);
+        trust.org_policy = org_policy;
+        if let Some(doc) = org_policy {
+            for (id, bytes) in parse_org_keys(doc)? {
+                trust.keys.entry(id).or_insert(bytes);
             }
         }
+        Ok(trust)
     }
-    // Local operator-pinned keys take precedence over organization keys on collision.
-    for key in &local_security.trusted_keys {
-        if key.alg != SIGNATURE_ALG_ML_DSA_87 {
-            return Err(entry_error(
-                "managed_signature_key_invalid",
-                format!(
-                    "Unsupported trusted signing key algorithm '{}'; expected 'ml-dsa-87'.",
-                    key.alg
-                ),
-            ));
+
+    pub fn from_pins(pins: &[TrustedSigningKey]) -> Result<Self> {
+        let mut keys = BTreeMap::new();
+        for key in pins {
+            insert_key(&mut keys, &key.key_id, &key.alg, &key.public_key)?;
         }
-        let vk = parse_verifying_key(&key.public_key)?;
-        out.insert(key.key_id.clone(), vk);
+        Ok(Self {
+            org_policy: None,
+            keys,
+            requirement: SignatureRequirement::Optional,
+            missing: false,
+        })
     }
-    Ok(out)
+
+    pub fn requires_workflow_signature(&self, local: &ManagedSecuritySettings) -> bool {
+        !local.allow_unsigned_without_policy
+            || local.require_signature
+            || !self.keys.is_empty()
+            || self.requirement != SignatureRequirement::Optional
+    }
+
+    pub fn lookup(&self, alg: &str, kid: &str) -> PinnedKeyLookup {
+        match self.keys.get(kid) {
+            Some(bytes) if alg == SIGNATURE_ALG_ML_DSA_87 => {
+                PinnedKeyLookup::RawBytes(bytes.clone())
+            }
+            _ => PinnedKeyLookup::Unpinned,
+        }
+    }
+}
+
+fn insert_key(
+    keys: &mut BTreeMap<String, Vec<u8>>,
+    kid: &str,
+    alg: &str,
+    public: &str,
+) -> Result<()> {
+    if kid.trim().is_empty() || alg != SIGNATURE_ALG_ML_DSA_87 {
+        return Err(entry_error(
+            "managed_signature_key_invalid",
+            "Expected an identified ML-DSA-87 key.",
+        ));
+    }
+    let bytes = parse_verifying_key(public)?;
+    if keys.get(kid).is_some_and(|old| old != &bytes) {
+        return Err(entry_error(
+            "managed_signature_key_invalid",
+            "Conflicting public keys for one keyId.",
+        ));
+    }
+    keys.insert(kid.to_owned(), bytes);
+    Ok(())
+}
+
+fn parse_org_keys(doc: &Value) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut keys = BTreeMap::new();
+    let invalid = || {
+        entry_error(
+            "managed_signature_key_invalid",
+            "Malformed organization trust key set.",
+        )
+    };
+    let mut add = |id: Option<&str>, value: &Value| -> Result<()> {
+        let embedded = value
+            .get("keyId")
+            .map(|v| v.as_str().ok_or_else(invalid))
+            .transpose()?;
+        if id.zip(embedded).is_some_and(|(a, b)| a != b) {
+            return Err(invalid());
+        }
+        let kid = id.or(embedded).ok_or_else(invalid)?;
+        let alg = value
+            .get("alg")
+            .map(|v| v.as_str().ok_or_else(invalid))
+            .transpose()?
+            .unwrap_or(SIGNATURE_ALG_ML_DSA_87);
+        let public = value
+            .as_str()
+            .or_else(|| value.get("publicKey")?.as_str())
+            .ok_or_else(invalid)?;
+        insert_key(&mut keys, kid, alg, public)
+    };
+    match doc.get("trustedKeys").or_else(|| doc.get("keys")) {
+        Some(Value::Array(entries)) => {
+            for item in entries {
+                add(None, item)?;
+            }
+        }
+        Some(Value::Object(entries)) => {
+            for (id, item) in entries {
+                add(Some(id), item)?;
+            }
+        }
+        Some(_) => return Err(invalid()),
+        None => {}
+    }
+    Ok(keys)
 }
 
 #[cfg(all(test, feature = "local-agent-runtime"))]
@@ -1061,7 +1139,7 @@ mod tests {
         });
         crate::managed::schema::validate_agent_input_for("agent.task.dispatch", &input).unwrap();
         assert_eq!(
-            b64u_encode(&Sha256::digest(canonical_json_bytes(&input))),
+            b64u_encode(&Sha256::digest(canonical_json_bytes(&input).unwrap())),
             INPUT_DIGEST
         );
 
@@ -1073,7 +1151,7 @@ mod tests {
             "taskId": TASK_ID,
             "workspaceId": "ws_fixture_repo"
         });
-        let sig_b64 = b64_std_encode(&signer.sign(&canonical_json_bytes(&payload)));
+        let sig_b64 = b64_std_encode(&signer.sign(&canonical_json_bytes(&payload).unwrap()));
         assert_eq!(sig_b64.len(), ML_DSA_87_SIGNATURE_BASE64_CHARS);
 
         let assignment = ManagedTaskAssignment {
@@ -1095,7 +1173,7 @@ mod tests {
             }),
         };
         let signature = assignment.signature.as_ref().unwrap();
-        assert_eq!(signature.payload, agent_task_payload(&assignment));
+        assert_eq!(signature.payload, agent_task_payload(&assignment).unwrap());
         assert_eq!(signature.payload.as_object().unwrap().len(), 6);
 
         let security = ManagedSecuritySettings {
@@ -1171,7 +1249,7 @@ mod tests {
                 "endpointId": task.endpoint_id,
                 "capabilityId": capability,
                 "workspaceId": "",
-                "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&task.input))),
+                "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&task.input).unwrap())),
             });
             task.signature = Some(fixture_signature(claims.clone()));
             assert_eq!(
@@ -1241,10 +1319,10 @@ mod tests {
         let mut task = sample_assignment("agent.task.dispatch");
         task.workspace_id = None;
         task.input.as_object_mut().unwrap().remove("resume");
-        task.signature = Some(fixture_signature(agent_task_payload(&task)));
+        task.signature = Some(fixture_signature(agent_task_payload(&task).unwrap()));
         task.input["publicationOnlyCommit"] = json!("a".repeat(40));
         assert_eq!(verify(&task).unwrap_err().code, "managed_signature_invalid");
-        task.signature = Some(fixture_signature(agent_task_payload(&task)));
+        task.signature = Some(fixture_signature(agent_task_payload(&task).unwrap()));
         verify(&task).unwrap();
         task.input["publicationOnlyCommit"] = json!("b".repeat(40));
         assert_eq!(verify(&task).unwrap_err().code, "managed_signature_invalid");
@@ -1270,7 +1348,7 @@ mod tests {
                 "taskId": task.task_id,
                 "capabilityId": task.capability_id,
                 "capabilityRevision": task.capability_revision,
-                "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&task.input))),
+                "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&task.input).unwrap())),
             }),
         ] {
             task.signature = Some(fixture_signature(payload));
@@ -1302,9 +1380,9 @@ mod tests {
             "endpointId": "end_01",
             "capabilityId": "agent.task.dispatch",
             "workspaceId": "repo.main",
-            "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input))),
+            "inputDigest": b64u_encode(&Sha256::digest(canonical_json_bytes(&assignment.input).unwrap())),
         });
-        let sig_bytes = signing_key.sign(&canonical_json_bytes(&payload));
+        let sig_bytes = signing_key.sign(&canonical_json_bytes(&payload).unwrap());
         assignment.signature = Some(ManagedSignature {
             algorithm: SIGNATURE_ALG_ML_DSA_87.to_string(),
             key_id: SIGNER_KEY_ID.to_string(),
@@ -1516,7 +1594,8 @@ mod tests {
             "input": legacy_task.input,
             "expiresAtMs": 1_000_000u64,
         });
-        let legacy_sig = b64_std_encode(&signer.sign(&canonical_json_bytes(&legacy_payload)));
+        let legacy_sig =
+            b64_std_encode(&signer.sign(&canonical_json_bytes(&legacy_payload).unwrap()));
         legacy_task.signature = Some(ManagedSignature {
             algorithm: SIGNATURE_ALG_ML_DSA_87.to_string(),
             key_id: "k_exp_1".to_string(),
@@ -1564,7 +1643,7 @@ mod tests {
             "issuedAt": 1_000_000i64,
             "expiresAt": 1_000_500i64,
         });
-        let canonical = canonical_json_bytes(&v2_payload);
+        let canonical = canonical_json_bytes(&v2_payload).unwrap();
         let mut domain_input = Vec::with_capacity(
             super::super::policy_v2::ENDPOINT_DISPATCH_SIGNING_DOMAIN.len() + canonical.len(),
         );
@@ -1613,6 +1692,21 @@ mod tests {
                 "default ManagedSecuritySettings must fail closed for {cap}"
             );
         }
+    }
+
+    #[test]
+    fn strict_json_and_explicit_policy_presence_are_required() {
+        for value in [json!(1.25), json!(9_007_199_254_740_992_u64)] {
+            assert!(canonical_json_bytes(&value).is_err());
+        }
+        use super::super::wire::ManagedSignaturePolicyResponse;
+        assert!(serde_json::from_value::<ManagedSignaturePolicyResponse>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<ManagedSignaturePolicyResponse>(json!({"policy":null}))
+                .unwrap()
+                .policy
+                .is_none()
+        );
     }
 
     #[test]
@@ -1701,7 +1795,7 @@ mod tests {
         );
 
         let sign_v2_detached = |payload: Value| -> ManagedSignature {
-            let canonical = canonical_json_bytes(&payload);
+            let canonical = canonical_json_bytes(&payload).unwrap();
             let mut domain_input =
                 Vec::with_capacity(ENDPOINT_DISPATCH_SIGNING_DOMAIN.len() + canonical.len());
             domain_input.extend_from_slice(ENDPOINT_DISPATCH_SIGNING_DOMAIN.as_bytes());
@@ -1767,6 +1861,52 @@ mod tests {
                 key_id: key_id.to_string()
             }
         );
+
+        // Both carriers must reach the same time and scope checks.
+        let as_wire = |core: &Value| MailboxWireItem {
+            item_id: None,
+            payload: sign_mldsa87_envelope(
+                ENDPOINT_DISPATCH_SIGNING_DOMAIN,
+                core.as_object().unwrap().clone(),
+                key_id,
+                &signer,
+            )
+            .unwrap(),
+        };
+        store
+            .ingest_wire_item(&as_wire(&valid_v2_payload), &cfg)
+            .unwrap();
+        for (field, value, expected) in [
+            ("expiresAt", json!(now - 100), "managed_signature_expired"),
+            ("issuedAt", json!(now + 60_000), "managed_signature_invalid"),
+            (
+                "expiresAt",
+                json!(now + ENDPOINT_DISPATCH_MAX_LIFETIME_MS),
+                "managed_signature_invalid",
+            ),
+            (
+                "pipelineId",
+                json!("pipe_other"),
+                "endpoint_dispatch_scope_mismatch",
+            ),
+        ] {
+            let mut core = valid_v2_payload.clone();
+            core[field] = value;
+            let mut task = base_task.clone();
+            task.signature = Some(sign_v2_detached(core.clone()));
+            let detached = verify_assignment_signature_with_data_dir(
+                Some(dir.path()),
+                &task,
+                &PolicyCacheState::Missing,
+                &security,
+                true,
+                true,
+            )
+            .unwrap_err();
+            let envelope = store.ingest_wire_item(&as_wire(&core), &cfg).unwrap_err();
+            assert_eq!(detached.code(), expected);
+            assert_eq!(envelope.code(), expected);
+        }
 
         // 1. Tampering prompt in assignment.input fails closed.
         let mut tampered_prompt = base_task.clone();

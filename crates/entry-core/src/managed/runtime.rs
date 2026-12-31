@@ -1266,7 +1266,7 @@ impl Lane {
             Ok(Some(config)) if config.same_enrollment(&self.config) => config,
             Ok(_) => {
                 tracing::warn!(
-                    "managed configuration reload rejected: missing or changed enrollment"
+                    "managed configuration reload rejected: missing configuration or changed enrollment, transport or virtualAgentHome (restart required)"
                 );
                 return false;
             }
@@ -1495,7 +1495,7 @@ impl Lane {
             return Ok(());
         }
 
-        // Verify detached Ed25519 signature policy BEFORE start_gate or spawn
+        // Verify detached ML-DSA-87 signature policy BEFORE start_gate or spawn
         // so rejected assignments never consume server start or local effects.
         let cap_policy = self.config.capability_policy(&assignment.capability_id);
         let policy_dir = self.data_dir.clone();
@@ -4400,21 +4400,9 @@ impl ManagedRuntime {
     /// succeeds. Fetch or save errors are returned cleanly without claiming
     /// synced so task admission fails closed if no authenticated policy exists.
     pub(crate) async fn sync_signature_policy(&self) -> Result<bool> {
-        let resp = self.transport.signature_policy().await?;
-        let has_policy = resp.policy.is_some();
-        let dd = self.data_dir.clone();
-        let pol = resp.policy;
-        let saved = tokio::task::spawn_blocking(move || {
-            signature::save_signature_policy(&dd, pol.as_ref())
-        })
-        .await
-        .map_err(|e| {
-            entry_error(
-                "managed_signature_policy_write_failed",
-                format!("Signature policy persistence worker failed: {e}"),
-            )
-        })?;
-        saved?;
+        let has_policy = signature::sync_signature_policy(&self.data_dir, &self.transport)
+            .await?
+            .is_some();
         self.control
             .emit(ManagedRuntimeEvent::PolicySynced { has_policy });
         Ok(has_policy)
@@ -4424,76 +4412,14 @@ impl ManagedRuntime {
     /// durably persist verified policies, dispatches, step-ready events, verdicts,
     /// unified text patches, and approval conclusions.
     pub async fn sync_mailbox(&self) -> Result<usize> {
-        let cfg = self.config.current();
-        let dd = self.data_dir.clone();
-        let acked = tokio::task::spawn_blocking(move || {
-            super::mailbox::MailboxStore::open(&dd).and_then(|s| s.acked_item_ids(128))
-        })
-        .await
-        .map_err(|e| entry_error("mailbox_sync_failed", "Mailbox scan failed").caused_by(e))??;
-
-        let req = super::mailbox::MailboxPollRequest {
-            batch_size: 32,
-            acknowledged_item_ids: acked,
-        };
-        let Some(resp) = self.transport.poll_mailbox(&req).await? else {
-            return Ok(0);
-        };
-        if resp.items.is_empty() {
-            return Ok(0);
-        }
-        let dd = self.data_dir.clone();
-        let items = resp.items;
-        let cfg_owned = (*cfg).clone();
-        let ingested = tokio::task::spawn_blocking(move || -> Result<usize> {
-            let store = super::mailbox::MailboxStore::open(&dd)?;
-            store.ingest_wire_batch(&items, &cfg_owned)
-        })
-        .await
-        .map_err(|e| {
-            entry_error(
-                "mailbox_sync_failed",
-                format!("Mailbox sync worker failed: {e}"),
-            )
-        })??;
+        let ingested =
+            super::mailbox::sync_mailbox(&self.data_dir, &self.transport, &self.config.current())
+                .await?;
         if ingested > 0 {
             self.control
                 .emit(ManagedRuntimeEvent::MailboxSynced { ingested });
         }
         Ok(ingested)
-    }
-
-    /// Reconcile any persisted local `meshrix.policy.v2` pipeline stage ledgers
-    /// with the server across restarts or wake disconnects.
-    pub async fn reconcile_pipelines(&self) -> Result<usize> {
-        let dd = self.data_dir.clone();
-        let ledgers =
-            tokio::task::spawn_blocking(move || super::pipeline::list_pipeline_ledgers(&dd))
-                .await
-                .map_err(|e| {
-                    entry_error(
-                        "pipeline_reconcile_failed",
-                        format!("Pipeline ledger reader failed: {e}"),
-                    )
-                })??;
-        let mut reconciled = 0usize;
-        for ledger in ledgers {
-            if let Ok(req) = ledger.to_reconcile_request() {
-                match self.transport.reconcile_pipeline(&req).await {
-                    Ok(_) => reconciled += 1,
-                    Err(err)
-                        if matches!(
-                            err.code(),
-                            "managed_request_denied_404" | "managed_request_denied_405"
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-        Ok(reconciled)
     }
 
     // Serialize catalog writes independently of polls and permissions. After
@@ -5457,6 +5383,12 @@ mod recovery_tests {
             task.lease.period(&task.live_config.current()),
             Duration::from_millis(500)
         );
+
+        let mut moved = config.clone();
+        moved.virtual_agent_home = Some(dir.path().join("other-home").display().to_string());
+        save_managed_config(dir.path(), &moved).unwrap();
+        assert!(!lane.refresh_config(&mut stamp, true).await);
+        assert_eq!(*task.live_config.current(), config);
 
         let mut invalid = serde_json::to_value(&config).unwrap();
         invalid["wake"]["readSliceMs"] = json!(0);

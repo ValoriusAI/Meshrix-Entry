@@ -26,7 +26,7 @@ use meshrix_entry_core::managed::runtime::{
     ManagedRuntimeEvent,
 };
 use meshrix_entry_core::managed::service::{ManagedService, ManagedServiceStatus};
-use meshrix_entry_core::managed::signature::TrustedSigningKey;
+use meshrix_entry_core::managed::signature::{PolicyCacheState, TrustedSigningKey};
 use meshrix_entry_core::sandbox::SandboxPostureReport;
 use tokio::sync::mpsc;
 
@@ -46,6 +46,8 @@ pub struct BackendSnapshot {
     pub mailbox_items: Vec<MailboxSummary>,
     pub selected_mailbox_record: Option<MailboxRecord>,
     pub pipelines: Vec<PipelineLedgerRecord>,
+    pub policy_cache: PolicyCacheState,
+    pub restart_required: bool,
     pub virtual_agent_custody: VirtualAgentCustodySummary,
 }
 
@@ -203,6 +205,7 @@ pub fn spawn_worker(
 }
 
 struct ActiveRuntimeSlot {
+    virtual_agent_home: Option<String>,
     handle: tokio::task::JoinHandle<meshrix_entry_core::Result<()>>,
     stop: Arc<AtomicBool>,
     control: ManagedRuntimeControl,
@@ -403,6 +406,7 @@ fn start_runtime_slot(
     });
     let handle = tokio::task::spawn_local(async move { runtime.run().await });
     Ok(ActiveRuntimeSlot {
+        virtual_agent_home: config.virtual_agent_home,
         handle,
         stop,
         control,
@@ -617,7 +621,7 @@ async fn handle_command(
             Ok(None) => send_notice(
                 event_tx,
                 NoticeTone::Success,
-                "服务端未配置组织签名策略，已清空缓存",
+                "已同步，组织明确未配置签名策略",
             ),
             Err(e) => send_notice(
                 event_tx,
@@ -950,8 +954,7 @@ async fn handle_command(
             heartbeat_ms,
         } => {
             let res = mutate_managed_config(service, runtime_slot, |config| {
-                config.max_concurrent_tasks = None;
-                config.concurrency = concurrency;
+                config.max_concurrent_tasks = concurrency;
                 config.poll_wait_ms = poll_wait_ms;
                 config.heartbeat_ms = heartbeat_ms;
                 Ok(())
@@ -1057,8 +1060,16 @@ fn collect_snapshot(
         _ => None,
     };
 
-    let pipelines = service.pipelines().unwrap_or_default();
-    let virtual_agent_custody = service.virtual_agent_custody_status()?;
+    let pipelines = service.pipelines()?;
+    let policy_cache = service.signature_policy()?;
+    let restart_required = runtime_slot
+        .as_ref()
+        .is_some_and(|slot| slot.virtual_agent_home != config.virtual_agent_home);
+    let home = match runtime_slot {
+        Some(slot) => &slot.virtual_agent_home,
+        None => &config.virtual_agent_home,
+    };
+    let virtual_agent_custody = ManagedService::custody_status_at(home.as_deref());
 
     Ok(BackendSnapshot {
         data_dir: service.data_dir().to_path_buf(),
@@ -1075,6 +1086,8 @@ fn collect_snapshot(
         mailbox_items,
         selected_mailbox_record,
         pipelines,
+        policy_cache,
+        restart_required,
         virtual_agent_custody,
     })
 }

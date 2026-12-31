@@ -272,7 +272,7 @@ impl Walker {
                     }
                     let mut seen = std::collections::BTreeSet::new();
                     for variant in variants {
-                        if !seen.insert(canonical_json(variant)) {
+                        if !seen.insert(schema_enum_key(variant)) {
                             return Err(schema_error("'enum' values must be unique."));
                         }
                     }
@@ -436,9 +436,9 @@ impl Walker {
     }
 }
 
-/// JSON-semantic canonical form for enum uniqueness: finite numbers
+/// Schema comparison only, never a signing or digest input. Finite numbers
 /// normalize (1 and 1.0 are equal) and object keys sort recursively.
-fn canonical_json(value: &Value) -> String {
+fn schema_enum_key(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),
@@ -451,7 +451,7 @@ fn canonical_json(value: &Value) -> String {
             "[{}]",
             items
                 .iter()
-                .map(canonical_json)
+                .map(schema_enum_key)
                 .collect::<Vec<_>>()
                 .join(",")
         ),
@@ -465,7 +465,7 @@ fn canonical_json(value: &Value) -> String {
                         format!(
                             "{}:{}",
                             serde_json::to_string(k.as_str()).unwrap_or_default(),
-                            canonical_json(&map[*k])
+                            schema_enum_key(&map[*k])
                         )
                     })
                     .collect::<Vec<_>>()

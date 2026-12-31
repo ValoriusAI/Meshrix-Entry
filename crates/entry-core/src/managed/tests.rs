@@ -51,7 +51,7 @@ pub(super) fn agent_signer_key() -> super::signature::TrustedSigningKey {
 }
 
 pub(super) fn fixture_signature(payload: Value) -> ManagedSignature {
-    let signature = AGENT_SIGNER.sign(&super::signature::canonical_json_bytes(&payload));
+    let signature = AGENT_SIGNER.sign(&super::signature::canonical_json_bytes(&payload).unwrap());
     ManagedSignature {
         algorithm: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
         key_id: SIGNER_KEY_ID.to_string(),
@@ -61,9 +61,9 @@ pub(super) fn fixture_signature(payload: Value) -> ManagedSignature {
 }
 
 fn sign_agent_task(task: &mut ManagedTaskAssignment) {
-    task.signature = Some(fixture_signature(super::signature::agent_task_payload(
-        task,
-    )));
+    task.signature = Some(fixture_signature(
+        super::signature::agent_task_payload(task).unwrap(),
+    ));
 }
 
 fn dispatch_task(input: Value) -> ManagedTaskAssignment {
@@ -198,8 +198,7 @@ pub(super) fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
         commands: vec![],
         agent_profiles: vec![],
         workspaces: vec![],
-        concurrency: Some(2),
-        max_concurrent_tasks: None,
+        max_concurrent_tasks: Some(2),
         output_preview_bytes: None,
         poll_wait_ms: Some(15),
         heartbeat_ms: Some(25),
@@ -819,7 +818,7 @@ async fn check_slot_release(during_reload: bool) {
     }));
     let mut config = config_at(dir.path(), &server.origin);
     config.commands = vec![command_spec("cat")];
-    config.concurrency = Some(1);
+    config.max_concurrent_tasks = Some(1);
     config.heartbeat_ms = None;
     config.lease_timeout_ms = Some(90_000);
     let runtime = runtime(dir.path(), &config);
@@ -888,7 +887,7 @@ async fn managed_catalog_revocation_drains_live_task_during_poll_backoff() {
         _ => (404, json!({})),
     }));
     let mut config = config_at(dir.path(), &server.origin);
-    config.concurrency = Some(1);
+    config.max_concurrent_tasks = Some(1);
     config.commands = vec![command_spec("cat")];
     config.upload_retry_ms = Some(60_000);
     let runtime = runtime(dir.path(), &config);
@@ -987,7 +986,7 @@ async fn managed_reload_keeps_running_work_and_rejects_invalid_snapshots() {
     }));
     let mut config = config_at(dir.path(), &server.origin);
     config.commands = vec![command_spec("cat")];
-    config.concurrency = Some(1);
+    config.max_concurrent_tasks = Some(1);
     config.heartbeat_ms = None;
     service.save_config(&config).unwrap();
     let runtime = runtime(dir.path(), &config);
@@ -1004,7 +1003,6 @@ async fn managed_reload_keeps_running_work_and_rejects_invalid_snapshots() {
             assert_eq!(polls.recv().await.unwrap()["batchSize"], 1);
             assert_eq!(polls.recv().await.unwrap()["batchSize"], 0);
             assert!(service.registration_lock().is_err());
-            config.concurrency = None;
             config.max_concurrent_tasks = Some(2);
             config.mailbox.poll_interval_ms = Some(1_000);
             config.lease_timeout_ms = Some(90_000);
@@ -1150,7 +1148,7 @@ async fn managed_reload_interrupts_idle_wait_without_replacing_the_wake_connecti
             for field in ["wake", "backoff"] {
                 let mut invalid = serde_json::to_value(&config).unwrap();
                 invalid[field] = json!([1]);
-                invalid["concurrency"] = json!(4);
+                invalid["maxConcurrentTasks"] = json!(4);
                 crate::private_fs::private_write_atomic(
                     &path,
                     &serde_json::to_vec(&invalid).unwrap(),
@@ -1166,7 +1164,7 @@ async fn managed_reload_interrupts_idle_wait_without_replacing_the_wake_connecti
             crate::private_fs::private_write_atomic(&path, &serde_json::to_vec(&config).unwrap())
                 .unwrap();
             for capacity in [3, 1] {
-                config.concurrency = Some(capacity);
+                config.max_concurrent_tasks = Some(capacity);
                 service.save_config(&config).unwrap();
                 control.reload_config();
                 let poll = polls.recv().await.unwrap();
@@ -4164,7 +4162,7 @@ async fn managed_dispatch_refuses_signed_legacy_claims_before_start() {
         &mut config,
         Box::new(|_| panic!("unbound claims must not reach the Agent")),
     );
-    let mut claims = super::signature::agent_task_payload(&task);
+    let mut claims = super::signature::agent_task_payload(&task).unwrap();
     claims.as_object_mut().unwrap().remove("organizationId");
     task.signature = Some(fixture_signature(claims));
     rt.execute_assignment(&task).await.unwrap();
@@ -4738,7 +4736,7 @@ fn managed_config_and_journal_rules() {
 
     // Configuration bound checks fail closed at save.
     let mut bad = config_at(dir.path(), "https://meshrix.example.org");
-    bad.concurrency = Some(9);
+    bad.max_concurrent_tasks = Some(9);
     assert!(save_managed_config(dir.path(), &bad).is_err());
     let mut bad = config_at(dir.path(), "https://meshrix.example.org");
     bad.heartbeat_ms = Some(0);
@@ -6879,7 +6877,7 @@ async fn managed_signature_policy_rejects_unsigned_before_start_and_accepts_mlds
         "organizationId": "org_0000000001",
         "taskId": "task_00000000000000000002"
     });
-    let canonical = super::signature::canonical_json_bytes(&payload);
+    let canonical = super::signature::canonical_json_bytes(&payload).unwrap();
     let sig = signing_key.sign(&canonical);
     signed.signature = Some(super::wire::ManagedSignature {
         algorithm: crate::envelope::SIGNATURE_ALG_ML_DSA_87.to_string(),
@@ -7325,6 +7323,7 @@ fn managed_live_saves_pin_enrollment_and_transport() {
         ),
         ("allowInsecureLoopbackHttp", json!(false)),
         ("privateCaPem", json!("different")),
+        ("virtualAgentHome", json!(dir.path().join("alternate-home"))),
     ] {
         let mut candidate = serde_json::to_value(&config).unwrap();
         candidate[field] = value;
@@ -7356,10 +7355,20 @@ fn managed_timing_settings_accept_zero_wait_and_clamp_short_leases() {
     assert!(defaults.get("wake").is_none());
     assert!(defaults.get("backoff").is_none());
 
-    let mut ambiguous = config.clone();
-    ambiguous.concurrency = Some(2);
-    ambiguous.max_concurrent_tasks = Some(4);
-    assert!(super::config::validate_config(&ambiguous).is_err());
+    let mut legacy = defaults.clone();
+    legacy["concurrency"] = json!(4);
+    legacy["agents"] = legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("agentProfiles")
+        .unwrap();
+    let decoded: ManagedConfig = serde_json::from_value(legacy.clone()).unwrap();
+    let encoded = serde_json::to_value(decoded).unwrap();
+    assert_eq!(encoded["maxConcurrentTasks"], 4);
+    assert_eq!(encoded["agentProfiles"], json!([]));
+    assert!(encoded.get("agents").is_none() && encoded.get("concurrency").is_none());
+    legacy["maxConcurrentTasks"] = json!(2);
+    assert!(serde_json::from_value::<ManagedConfig>(legacy).is_err());
 
     config.poll_wait_ms = Some(0);
     config.progress_flush_ms = Some(0);
@@ -9174,7 +9183,7 @@ printf '{{"status":"published","commitSha":"%s"}}\n' "$MESHRIX_PUBLICATION_COMMI
     }));
 
     let mut config = config_at(dir.path(), &server.origin);
-    config.concurrency = Some(1);
+    config.max_concurrent_tasks = Some(1);
     config.agent_profiles = vec![ManagedAgentSpec {
         capability_id: DISPATCH.to_string(),
         profile_id: "profile.fake".to_string(),
@@ -9997,7 +10006,14 @@ index 8baef1b..c20f91a 100644
 
         let mut config = config_at(dir.path(), "http://127.0.0.1:9");
         config.virtual_agent_home = Some(va_home.display().to_string());
-        config.security.trusted_keys = vec![policy_trust];
+        config.security.accept_advisory_org_policy = true;
+        crate::managed::signature::save_signature_policy(
+            dir.path(),
+            Some(&json!({
+                "keys": { (policy_trust.key_id): policy_trust.public_key }
+            })),
+        )
+        .unwrap();
         config.privacy_gate = PrivacyGateSettings {
             enabled: true,
             command: Some(helper_cmd.clone()),
@@ -10226,6 +10242,16 @@ index 8baef1b..c20f91a 100644
                 .await
                 .unwrap();
                 assert_eq!(completed_ledger.state, PipelineRunState::Succeeded);
+                assert!(completed_ledger
+                    .stage_history
+                    .starts_with(&mid_ledger.stage_history));
+                let renewed = completed_ledger.to_reconcile_request().unwrap();
+                assert_eq!(renewed.lease_id, "lease_00000002");
+                assert_eq!(renewed.checkpoints.len(), 3);
+                assert!(renewed
+                    .checkpoints
+                    .iter()
+                    .all(|cp| cp.lease_id == renewed.lease_id && cp.stage_seq != 1));
                 assert_eq!(worker_calls.load(Ordering::SeqCst), 1);
                 assert_eq!(verifier_calls.load(Ordering::SeqCst), 2);
                 let first_cand_sha = completed_ledger.published_head_sha.clone().unwrap();
@@ -10796,7 +10822,7 @@ async fn managed_drain_restart_once_finishes_in_flight_claims_zero_new_and_exits
     }));
 
     let mut config = config_at(dir.path(), &server.origin);
-    config.concurrency = Some(2);
+    config.max_concurrent_tasks = Some(2);
     config.agent_profiles.push(ManagedAgentSpec {
         capability_id: DISPATCH.to_owned(),
         profile_id: "profile.fake".into(),
@@ -11078,6 +11104,48 @@ mod store_errors {
         .unwrap();
 
         (trusted, signed_policy, policy_digest, signed_dispatch)
+    }
+
+    #[test]
+    fn mailbox_resolves_org_keys_and_requires_verified_policy_even_for_reordered_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (trusted, policy, _, dispatch) =
+            make_signed_policy_and_dispatch("org.signer:detached01", [0x38; 32]);
+        let mut cfg = config_at(dir.path(), "https://example.test");
+        cfg.security.accept_advisory_org_policy = true;
+        crate::managed::signature::save_signature_policy(
+            dir.path(),
+            Some(&json!({
+                "trustedKeys": { (trusted.key_id.clone()): { "publicKey": trusted.public_key } }
+            })),
+        )
+        .unwrap();
+        let store = MailboxStore::open(dir.path()).unwrap();
+        let dispatch = MailboxWireItem {
+            item_id: None,
+            payload: dispatch,
+        };
+        let policy = MailboxWireItem {
+            item_id: None,
+            payload: policy,
+        };
+        assert_eq!(
+            store.ingest_wire_item(&dispatch, &cfg).unwrap_err().code(),
+            "endpoint_dispatch_policy_missing"
+        );
+        assert_eq!(
+            store
+                .ingest_wire_batch(&[dispatch.clone(), policy], &cfg)
+                .unwrap(),
+            2
+        );
+        cfg.endpoint_id = Some("end_other".into());
+        assert_eq!(
+            store.ingest_wire_item(&dispatch, &cfg).unwrap_err().code(),
+            "endpoint_dispatch_foreign"
+        );
+        cfg.security.accept_advisory_org_policy = false;
+        assert!(store.ingest_wire_item(&dispatch, &cfg).is_err());
     }
 
     #[test]
@@ -11593,7 +11661,7 @@ async fn runtime_poll_enforces_default_signature_and_auto_shields_sibling_worksp
         "issuedAt": now - 500,
         "expiresAt": now + 600_000
     });
-    let canonical = super::signature::canonical_json_bytes(&v2_payload);
+    let canonical = super::signature::canonical_json_bytes(&v2_payload).unwrap();
     let mut domain_input =
         Vec::with_capacity(ENDPOINT_DISPATCH_SIGNING_DOMAIN.len() + canonical.len());
     domain_input.extend_from_slice(ENDPOINT_DISPATCH_SIGNING_DOMAIN.as_bytes());
@@ -11711,5 +11779,78 @@ async fn runtime_poll_enforces_default_signature_and_auto_shields_sibling_worksp
     assert_eq!(
         signed_done["state"], "succeeded",
         "expected v2 signed task to succeed while sibling ws.beta is unreadable: {signed_done}"
+    );
+}
+
+#[tokio::test]
+async fn mailbox_pending_acks_survive_restart_failure_and_legacy_migration() {
+    use super::mailbox::MailboxStore;
+    let dir = tempfile::tempdir().unwrap();
+    let store = MailboxStore::open(dir.path()).unwrap();
+    let verdict = json!({
+        "kind":"verdict", "workflowId":"wf_review_01", "stepId":"step_review_01",
+        "baseSha":"a".repeat(40), "headSha":"b".repeat(40),
+        "verdict":"pass", "summary":"Checks passed.", "submittedAt":super::mailbox::now_epoch_ms()
+    });
+    for n in 0..135 {
+        let id = format!("ack.item.{n:03}");
+        store
+            .ingest_raw(Some(&id), &verdict, &[], None, None)
+            .unwrap();
+        let rec = store.ack(&id, None, None, None, None).unwrap();
+        // Old records have no confirmation field. Invert receipt and ACK order.
+        let mut legacy = serde_json::to_value(rec).unwrap();
+        legacy["ack"]
+            .as_object_mut()
+            .unwrap()
+            .remove("remoteConfirmed");
+        legacy["ack"]["ackedAtMs"] = json!(n + 1);
+        legacy["receivedAtMs"] = json!(n);
+        let file = managed_dir(dir.path())
+            .join("mailbox/items")
+            .join(format!("{}.json", crate::b64::b64u_encode(id.as_bytes())));
+        crate::private_fs::private_write_atomic(&file, &serde_json::to_vec(&legacy).unwrap())
+            .unwrap();
+    }
+    let round = std::sync::atomic::AtomicUsize::new(0);
+    let server = FakeServer::start(Arc::new(move |_, _| {
+        match round.fetch_add(1, Ordering::SeqCst) {
+            0 => (503, json!({})),
+            1 => (404, json!({})),
+            2 => (200, json!({})),
+            _ => (200, json!({"items":[]})),
+        }
+    }));
+    let config = config_at(dir.path(), &server.origin);
+    let rt = runtime(dir.path(), &config);
+    assert!(rt.sync_mailbox().await.is_err());
+    assert_eq!(rt.sync_mailbox().await.unwrap(), 0);
+    assert!(rt.sync_mailbox().await.is_err());
+    assert_eq!(store.acked_item_ids(200).unwrap().len(), 135);
+    rt.sync_mailbox().await.unwrap();
+    drop(rt);
+    let reopened = MailboxStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.acked_item_ids(128).unwrap().len(), 7);
+    let rt = runtime(dir.path(), &config);
+    rt.sync_mailbox().await.unwrap();
+    rt.sync_mailbox().await.unwrap();
+    let polls = server.hits("/api/endpoints/worker/mailbox/poll");
+    assert_eq!(polls.len(), 6);
+    assert_eq!(polls[0], polls[3]);
+    assert_eq!(
+        polls[3]["acknowledgedItemIds"].as_array().unwrap().len(),
+        128
+    );
+    assert_eq!(polls[3]["acknowledgedItemIds"][0], "ack.item.000");
+    assert_eq!(polls[4]["acknowledgedItemIds"][0], "ack.item.128");
+    assert!(polls[5].get("acknowledgedItemIds").is_none());
+    assert!(reopened.acked_item_ids(128).unwrap().is_empty());
+    assert!(
+        reopened
+            .ack("ack.item.000", None, None, None, None)
+            .unwrap()
+            .ack
+            .unwrap()
+            .remote_confirmed
     );
 }

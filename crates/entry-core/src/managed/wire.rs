@@ -86,7 +86,7 @@ pub enum ManagedEndpointState {
 
 /// Detached task attestation relayed byte-for-byte from the submitting
 /// authority; verified on the device against the organization policy sheet
-/// and pinned local Ed25519 keys.
+/// and pinned local ML-DSA-87 keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedSignature {
@@ -99,6 +99,8 @@ pub struct ManagedSignature {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedSignaturePolicyResponse {
+    // Missing must not be treated as an authenticated explicit null.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub policy: Option<Value>,
 }
 

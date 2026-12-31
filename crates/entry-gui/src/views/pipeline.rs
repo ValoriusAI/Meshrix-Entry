@@ -77,7 +77,6 @@ fn render_pipeline_master(
     let active_ids = ws.snapshot.active_task_ids.clone();
     let pending_perms = ws.snapshot.pending_permissions.clone();
     let selected_task_id = ws.selected_task_id.clone();
-    let selected_pipe_tid = ws.selected_pipeline_task_id.clone();
     let hover_bg = t.hover_bg;
 
     let mut list_items: Vec<AnyElement> = Vec::new();
@@ -95,8 +94,7 @@ fn render_pipeline_master(
         );
         for (idx, pipe) in pipelines.iter().enumerate() {
             let tid = pipe.task_id.clone();
-            let is_selected = selected_pipe_tid.as_deref() == Some(tid.as_str())
-                || selected_task_id.as_deref() == Some(tid.as_str());
+            let is_selected = selected_task_id.as_deref() == Some(tid.as_str());
             let (p_tone, p_lbl) = pipeline_state_badge(pipe.state);
             let latest_seq = pipe
                 .stage_history
@@ -123,7 +121,6 @@ fn render_pipeline_master(
                     .cursor(CursorStyle::PointingHand)
                     .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_pipeline_task_id = Some(tid_click.clone());
                         this.select_task(tid_click.clone(), cx);
                     }))
                     .child(
@@ -314,11 +311,11 @@ fn render_pipeline_stage_banner(t: &ThemeTokens, ledger: &PipelineLedgerRecord) 
     let (p_tone, p_lbl) = pipeline_state_badge(ledger.state);
     let reconcile_summary = match ledger.to_reconcile_request() {
         Ok(req) => format!(
-            "reconcile latestStageSeq={} · checkpoints={}",
+            "当前租约 · 最新阶段 {} · 检查点 {}",
             req.latest_stage_seq,
             req.checkpoints.len()
         ),
-        Err(_) => format!("checkpoints={}", ledger.stage_history.len()),
+        Err(err) => format!("对账数据无效 ({})", err.code()),
     };
 
     let stage_chips: Vec<AnyElement> = if ledger.stage_history.is_empty() {
@@ -421,14 +418,17 @@ fn render_pipeline_detail(
         .cloned();
 
     let active_ledger = ws
-        .selected_pipeline_task_id
+        .selected_task_id
         .as_ref()
-        .or(ws.selected_task_id.as_ref())
         .and_then(|tid| ws.snapshot.pipelines.iter().find(|p| &p.task_id == tid))
-        .or_else(|| ws.snapshot.pipelines.first())
         .cloned();
 
-    let global_pending = ws.snapshot.pending_permissions.first().cloned();
+    let global_pending = ws
+        .snapshot
+        .pending_permissions
+        .iter()
+        .find(|req| Some(&req.task_id) == ws.selected_task_id.as_ref())
+        .cloned();
 
     let Some(record) = selected_record else {
         let mut pane = div()
@@ -989,10 +989,14 @@ fn render_audit_surface(
         sig_rows.push(kv_row(t, "签名密钥 ID", sig.key_id.clone(), true));
     }
 
-    let reconcile_json = ledger
-        .and_then(|l| l.to_reconcile_request().ok())
-        .and_then(|req| serde_json::to_string_pretty(&req).ok())
-        .unwrap_or_else(|| "当前任务未关联多阶段 policy.v2 检查点账本".to_string());
+    let reconcile_json = match ledger {
+        None => "当前任务未关联多阶段 policy.v2 检查点账本".to_string(),
+        Some(ledger) => match ledger.to_reconcile_request() {
+            Ok(req) => serde_json::to_string_pretty(&req)
+                .unwrap_or_else(|e| format!("无法显示对账记录 ({e})")),
+            Err(err) => format!("对账数据无效 ({})", err.code()),
+        },
+    };
 
     let outcome_pretty = record
         .outcome

@@ -57,6 +57,12 @@ fn render_master_nav(
     let status = &ws.snapshot.status;
     let posture = &ws.snapshot.sandbox_posture;
     let va = &ws.snapshot.virtual_agent_custody;
+    use meshrix_entry_core::managed::signature::PolicyCacheState;
+    let policy_label = match &ws.snapshot.policy_cache {
+        PolicyCacheState::Missing => "组织策略未同步",
+        PolicyCacheState::Present(None) => "组织未配置策略",
+        PolicyCacheState::Present(Some(_)) => "组织策略已缓存",
+    };
     let key_count = ws.snapshot.config.security.trusted_keys.len();
     let ws_count = ws.snapshot.config.workspaces.len();
 
@@ -151,7 +157,7 @@ fn render_master_nav(
         nav_card(
             "eb-nav-keys",
             "ML-DSA-87 信任密钥",
-            format!("已固定 {key_count} 把抗量子验签密钥"),
+            format!("本地密钥 {key_count} 把 · {policy_label}"),
             (
                 if ws.snapshot.config.security.require_signature {
                     CapsuleTone::Active
@@ -1219,7 +1225,11 @@ fn render_virtual_agent_readonly(ws: &EntryWorkspace, t: &ThemeTokens) -> AnyEle
                 .border_color(t.accent.opacity(0.4))
                 .text_size(px(11.5))
                 .text_color(t.fg)
-                .child("职责边界说明：Agent 画像、可用性时间窗、冷却降级链与防篡改封印完全由 Virtual-Agent 托管维护；Meshrix Entry 仅作只读核验并在每次阶段执行前强制校验 registry.seal.json（失配即闭锁拒执）。"),
+                .child(if ws.snapshot.restart_required {
+                    "virtualAgentHome 已变更。请重启运行时以应用新配置。下方显示当前运行目录。"
+                } else {
+                    "更改 virtualAgentHome 后需重启运行时。此页只读检查 Virtual-Agent 托管目录和封印状态。"
+                }),
         )
         .child(
             div()

@@ -27,14 +27,17 @@ use crate::keys::sha256_hex;
 
 use super::config::{ensure_managed_root, managed_dir, ApprovalGateSettings, ManagedConfig};
 use super::policy_v2::{
-    check_dispatch_against_policy, compute_endpoint_policy_digest, valid_candidate_branch_ref,
-    valid_git_object_sha, valid_policy_id, validate_policy_core_v2, validate_workflow_step_ready,
-    validate_workflow_step_submission, verify_signed_dispatch_v2, verify_signed_policy_v2,
-    WorkflowStepSubmission, WORKFLOW_MAILBOX_OUTER_JSON_MAX_BYTES, WORKFLOW_PATCH_SIGNING_DOMAIN,
-    WORKFLOW_STEP_READY_MAX_BYTES, WORKFLOW_STEP_READY_SIGNING_DOMAIN,
-    WORKFLOW_STEP_VERDICT_MAX_BYTES, WORKFLOW_VERDICT_SIGNING_DOMAIN,
+    compute_endpoint_policy_digest, valid_candidate_branch_ref, valid_git_object_sha,
+    valid_policy_id, validate_workflow_step_ready, validate_workflow_step_submission,
+    verify_signed_policy_v2, WorkflowStepSubmission, WORKFLOW_MAILBOX_OUTER_JSON_MAX_BYTES,
+    WORKFLOW_PATCH_SIGNING_DOMAIN, WORKFLOW_STEP_READY_MAX_BYTES,
+    WORKFLOW_STEP_READY_SIGNING_DOMAIN, WORKFLOW_STEP_VERDICT_MAX_BYTES,
+    WORKFLOW_VERDICT_SIGNING_DOMAIN,
 };
-use super::signature::{resolve_pinned_key_from_slice, TrustedSigningKey};
+use super::signature::{
+    load_signature_policy_state, resolve_pinned_key_from_slice, DispatchTarget, EffectiveTrust,
+    TrustedSigningKey,
+};
 
 pub const DEFAULT_MAILBOX_CLAIM_LEASE_MS: u64 = 300_000;
 pub const MAX_MAILBOX_CLAIM_LEASE_MS: u64 = 3_600_000;
@@ -127,6 +130,9 @@ impl std::fmt::Debug for MailboxClaimInfo {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MailboxAckInfo {
     pub acked_at_ms: i64,
+    /// Missing on older records. They remain queued until a successful poll.
+    #[serde(default)]
+    pub remote_confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,7 +260,6 @@ pub struct MailboxWireItem {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MailboxPollResponse {
-    #[serde(default)]
     pub items: Vec<MailboxWireItem>,
 }
 
@@ -306,6 +311,14 @@ fn refresh_expired_claim(record: &mut MailboxRecord, now_ms: i64) -> bool {
 #[derive(Debug, Clone)]
 pub struct MailboxStore {
     data_dir: PathBuf,
+}
+
+struct MailboxVerification<'a> {
+    trust: &'a EffectiveTrust<'a>,
+    config: Option<&'a ManagedConfig>,
+    approval_settings: Option<&'a ApprovalGateSettings>,
+    verify_at_ms: Option<i64>,
+    require_workflow_signatures: bool,
 }
 
 impl MailboxStore {
@@ -387,9 +400,20 @@ impl MailboxStore {
         items: &[MailboxWireItem],
         config: &ManagedConfig,
     ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let state = load_signature_policy_state(&self.data_dir)?;
+        let trust = EffectiveTrust::resolve(&state, &config.security)?;
         let mut count = 0;
-        for item in items {
-            match self.ingest_wire_item(item, config) {
+        // Resolve dependencies even if a dispatch precedes its policy in this poll.
+        let is_policy = |item: &&MailboxWireItem| item.payload.get("stages").is_some();
+        for item in items
+            .iter()
+            .filter(is_policy)
+            .chain(items.iter().filter(|item| !is_policy(item)))
+        {
+            match self.ingest_trusted_wire(item, config, &trust) {
                 Ok(_) => count += 1,
                 Err(err)
                     if matches!(
@@ -418,51 +442,27 @@ impl MailboxStore {
         wire: &MailboxWireItem,
         config: &ManagedConfig,
     ) -> Result<MailboxRecord> {
-        let mut effective_keys = config.security.trusted_keys.clone();
-        if config.security.accept_advisory_org_policy {
-            if let Ok(Some(Value::Object(org_pol))) =
-                super::signature::load_signature_policy(&self.data_dir)
-            {
-                if let Some(Value::Array(items)) =
-                    org_pol.get("trustedKeys").or_else(|| org_pol.get("keys"))
-                {
-                    for item in items {
-                        let alg = item
-                            .get("alg")
-                            .and_then(Value::as_str)
-                            .unwrap_or(crate::envelope::SIGNATURE_ALG_ML_DSA_87);
-                        if alg != crate::envelope::SIGNATURE_ALG_ML_DSA_87 {
-                            continue;
-                        }
-                        if let (Some(kid), Some(pk)) = (
-                            item.get("keyId").and_then(Value::as_str),
-                            item.get("publicKey").and_then(Value::as_str),
-                        ) {
-                            if !effective_keys.iter().any(|k| k.key_id == kid)
-                                && super::signature::parse_verifying_key(pk).is_ok()
-                            {
-                                effective_keys.push(TrustedSigningKey {
-                                    key_id: kid.to_string(),
-                                    alg: alg.to_string(),
-                                    public_key: pk.to_string(),
-                                    label: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let require_workflow_signatures = !config.security.allow_unsigned_without_policy
-            || config.security.require_signature
-            || !effective_keys.is_empty();
-        self.ingest_raw_checked(
+        let state = load_signature_policy_state(&self.data_dir)?;
+        let trust = EffectiveTrust::resolve(&state, &config.security)?;
+        self.ingest_trusted_wire(wire, config, &trust)
+    }
+
+    fn ingest_trusted_wire(
+        &self,
+        wire: &MailboxWireItem,
+        config: &ManagedConfig,
+        trust: &EffectiveTrust<'_>,
+    ) -> Result<MailboxRecord> {
+        self.ingest(
             wire.item_id.as_deref(),
             &wire.payload,
-            &effective_keys,
-            Some(&config.approval_gate),
-            Some(now_epoch_ms()),
-            require_workflow_signatures,
+            MailboxVerification {
+                trust,
+                config: Some(config),
+                approval_settings: Some(&config.approval_gate),
+                verify_at_ms: Some(now_epoch_ms()),
+                require_workflow_signatures: trust.requires_workflow_signature(&config.security),
+            },
         )
     }
 
@@ -496,6 +496,32 @@ impl MailboxStore {
         verify_at_ms: Option<i64>,
         require_workflow_signatures: bool,
     ) -> Result<MailboxRecord> {
+        self.ingest(
+            explicit_item_id,
+            payload,
+            MailboxVerification {
+                trust: &EffectiveTrust::from_pins(trusted_policy_keys)?,
+                config: None,
+                approval_settings,
+                verify_at_ms,
+                require_workflow_signatures,
+            },
+        )
+    }
+
+    fn ingest(
+        &self,
+        explicit_item_id: Option<&str>,
+        payload: &Value,
+        verification: MailboxVerification<'_>,
+    ) -> Result<MailboxRecord> {
+        let MailboxVerification {
+            trust,
+            config,
+            approval_settings,
+            verify_at_ms,
+            require_workflow_signatures,
+        } = verification;
         let obj = payload.as_object().ok_or_else(|| {
             entry_error(
                 "mailbox_payload_not_object",
@@ -510,9 +536,8 @@ impl MailboxStore {
                                         max_bytes: usize|
          -> Result<(Value, Vec<String>)> {
             if obj.contains_key("signatures") {
-                let mut opts = VerifyEnvelopeOptions::new(domain, |alg, kid| {
-                    resolve_pinned_key_from_slice(trusted_policy_keys, alg, kid)
-                });
+                let mut opts =
+                    VerifyEnvelopeOptions::new(domain, |alg, kid| trust.lookup(alg, kid));
                 opts.max_serialized_bytes = max_bytes;
                 let verified = verify_envelope(payload, &opts)?;
                 let mut stripped = verified.core;
@@ -537,9 +562,8 @@ impl MailboxStore {
         let (derived_id, kind, metadata, decoded_patch_text) = if obj.contains_key("stages")
             && obj.contains_key("policyId")
         {
-            let verified = verify_signed_policy_v2(payload, verify_at_ms, |alg, kid| {
-                resolve_pinned_key_from_slice(trusted_policy_keys, alg, kid)
-            })?;
+            let verified =
+                verify_signed_policy_v2(payload, verify_at_ms, |alg, kid| trust.lookup(alg, kid))?;
             let digest = compute_endpoint_policy_digest(payload)?;
             let key_ids = verified
                 .verified_signatures
@@ -556,44 +580,22 @@ impl MailboxStore {
             };
             (id, MailboxItemKind::Policy, meta, None)
         } else if obj.contains_key("dispatchId") && obj.contains_key("policyDigest") {
-            let verified = verify_signed_dispatch_v2(payload, None, verify_at_ms, |alg, kid| {
-                resolve_pinned_key_from_slice(trusted_policy_keys, alg, kid)
-            })?;
-            if let Some(existing_policy) =
-                self.find_policy_by_digest(&verified.payload.policy_digest)?
-            {
-                let mut core_copy = existing_policy.payload.clone();
-                if let Some(m) = core_copy.as_object_mut() {
-                    m.remove("signatures");
-                }
-                let corrupt = || entry_error("mailbox_corrupt", "Invalid local policy record");
-                if compute_endpoint_policy_digest(&core_copy).map_err(|_| corrupt())?
-                    != verified.payload.policy_digest
-                {
-                    return Err(corrupt());
-                }
-                let policy_core = validate_policy_core_v2(&core_copy).map_err(|_| corrupt())?;
-                check_dispatch_against_policy(
-                    &policy_core,
-                    &verified.payload.policy_digest,
-                    &verified.payload,
-                )?;
-            }
-            let key_ids = verified
-                .verified_signatures
-                .iter()
-                .map(|m| m.key_id.clone())
-                .collect();
-            let id = format!("dispatch.{}", verified.payload.dispatch_id);
+            let (verified, key_ids) = trust.verify_dispatch_envelope(
+                payload,
+                &self.data_dir,
+                verify_at_ms.unwrap_or_else(now_epoch_ms),
+                DispatchTarget::Mailbox(config),
+            )?;
+            let id = format!("dispatch.{}", verified.core.dispatch_id);
             let meta = MailboxItemMetadata {
-                policy_id: Some(verified.payload.policy_id),
-                policy_digest: Some(verified.payload.policy_digest),
-                dispatch_id: Some(verified.payload.dispatch_id),
-                pipeline_id: Some(verified.payload.pipeline_id),
-                task_id: Some(verified.payload.task_id),
-                repository: verified.payload.repository,
-                candidate_ref: verified.payload.target_candidate_ref,
-                base_sha: verified.payload.base_sha,
+                policy_id: Some(verified.core.policy_id),
+                policy_digest: Some(verified.core.policy_digest),
+                dispatch_id: Some(verified.core.dispatch_id),
+                pipeline_id: Some(verified.core.pipeline_id),
+                task_id: Some(verified.core.task_id),
+                repository: verified.core.repository,
+                candidate_ref: verified.core.target_candidate_ref,
+                base_sha: verified.core.base_sha,
                 verified_key_ids: key_ids,
                 ..Default::default()
             };
@@ -1109,6 +1111,7 @@ impl MailboxStore {
         record.claim = None;
         record.ack = Some(MailboxAckInfo {
             acked_at_ms: now_ms,
+            remote_confirmed: false,
             acked_by,
             note: note.map(str::to_string),
             applied_commit_sha: applied_commit_sha.map(str::to_string),
@@ -1117,14 +1120,86 @@ impl MailboxStore {
         Ok(record)
     }
 
-    /// Return acknowledged item IDs (bounded up to `max_items`) for upstream poll
-    /// acknowledgement.
+    /// Local ACK is durable before any network request. Filter before bounding
+    /// the batch so confirmed records never displace pending ones.
     pub fn acked_item_ids(&self, max_items: usize) -> Result<Vec<String>> {
-        let items = self.list(&MailboxListFilter {
+        let mut items = self.list(&MailboxListFilter {
             state: Some(MailboxItemState::Acked),
-            limit: Some(max_items),
             ..Default::default()
         })?;
-        Ok(items.into_iter().map(|i| i.item_id).collect())
+        items.retain(|item| !item.ack.as_ref().is_some_and(|ack| ack.remote_confirmed));
+        items.sort_by_key(|item| {
+            (
+                item.ack.as_ref().map(|ack| ack.acked_at_ms),
+                item.received_at_ms,
+            )
+        });
+        Ok(items
+            .into_iter()
+            .take(max_items)
+            .map(|item| item.item_id)
+            .collect())
     }
+
+    fn confirm_acks(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.acquire_lock()?;
+        for id in ids {
+            let invalid =
+                || entry_error("mailbox_corrupt", "Missing local ACK during confirmation.");
+            let mut record = self
+                .load_unlocked(id)?
+                .filter(|r| r.state == MailboxItemState::Acked)
+                .ok_or_else(invalid)?;
+            // Legacy Acked records may lack optional audit metadata.
+            let ack = record.ack.get_or_insert(MailboxAckInfo {
+                acked_at_ms: record.received_at_ms,
+                remote_confirmed: false,
+                acked_by: None,
+                note: None,
+                applied_commit_sha: None,
+            });
+            if !ack.remote_confirmed {
+                ack.remote_confirmed = true;
+                self.save_unlocked(&record)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A typed successful poll acknowledges exactly the submitted batch, including
+/// an empty inbox. Unsupported endpoints and failed requests leave it pending.
+pub(super) async fn sync_mailbox(
+    data_dir: &Path,
+    transport: &super::transport::ManagedTransport,
+    config: &ManagedConfig,
+) -> Result<usize> {
+    let dir = data_dir.to_owned();
+    let (store, acknowledged_item_ids) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = MailboxStore::open(&dir)?;
+        let ids = store.acked_item_ids(128)?;
+        Ok((store, ids))
+    })
+    .await
+    .map_err(|e| entry_error("mailbox_sync_failed", "Mailbox scan failed").caused_by(e))??;
+    let req = MailboxPollRequest {
+        batch_size: 32,
+        acknowledged_item_ids,
+    };
+    let Some(response) = transport.poll_mailbox(&req).await? else {
+        return Ok(0);
+    };
+    if req.acknowledged_item_ids.is_empty() && response.items.is_empty() {
+        return Ok(0);
+    }
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        store.confirm_acks(&req.acknowledged_item_ids)?;
+        store.ingest_wire_batch(&response.items, &config)
+    })
+    .await
+    .map_err(|e| entry_error("mailbox_sync_failed", "Mailbox persistence failed").caused_by(e))?
 }

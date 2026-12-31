@@ -888,6 +888,34 @@ pub fn validate_dispatch_core_v2(core_value: &Value) -> Result<EndpointDispatchC
     Ok(parsed)
 }
 
+pub(super) fn validate_dispatch_at(
+    core: &Value,
+    now: Option<i64>,
+) -> Result<EndpointDispatchCoreV2> {
+    let dispatch = validate_dispatch_core_v2(core)?;
+    if dispatch.expires_at - dispatch.issued_at > ENDPOINT_DISPATCH_MAX_LIFETIME_MS {
+        return Err(entry_error(
+            "managed_signature_invalid",
+            "Dispatch lifetime exceeds 24 hours.",
+        ));
+    }
+    if let Some(now) = now {
+        if now > dispatch.expires_at {
+            return Err(entry_error(
+                "managed_signature_expired",
+                "Dispatch has expired.",
+            ));
+        }
+        if now < dispatch.issued_at {
+            return Err(entry_error(
+                "managed_signature_invalid",
+                "Dispatch is not yet valid.",
+            ));
+        }
+    }
+    Ok(dispatch)
+}
+
 /// Verify a signed `meshrix.dispatch.v2\0` task dispatch envelope, enforcing
 /// optional `expected_policy_digest` binding.
 pub fn verify_signed_dispatch_v2<F>(
@@ -903,20 +931,12 @@ where
     opts.allowed_core_keys = Some(ENDPOINT_DISPATCH_CORE_KEYS);
     opts.max_serialized_bytes = ENDPOINT_DISPATCH_MAX_BYTES;
     let verified = verify_envelope(envelope, &opts)?;
-    let payload = validate_dispatch_core_v2(&Value::Object(verified.core))?;
+    let payload = validate_dispatch_at(&Value::Object(verified.core), verify_at_ms)?;
     if let Some(expected_digest) = expected_policy_digest {
         if payload.policy_digest != expected_digest {
             return Err(entry_error(
                 "endpoint_dispatch_policy_digest_mismatch",
                 "Dispatch policyDigest does not match the pinned execution policy digest.",
-            ));
-        }
-    }
-    if let Some(now_ms) = verify_at_ms {
-        if now_ms < payload.issued_at || now_ms > payload.expires_at {
-            return Err(entry_error(
-                "endpoint_dispatch_expired_or_not_yet_valid",
-                "Signed dispatch is outside its [issuedAt, expiresAt] validity window.",
             ));
         }
     }

@@ -518,11 +518,12 @@ pub struct ManagedConfig {
     pub workspaces: Vec<ManagedWorkspaceSpec>,
     /// Maximum concurrent local executions; polling switches to
     /// control-only (batchSize 0) at capacity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "concurrency",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_concurrent_tasks: Option<u32>,
-    /// Original configuration spelling. Do not combine with `maxConcurrentTasks`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub concurrency: Option<u32>,
     /// Rendered UTF-8 bytes per output stream, independent of the private spool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_preview_bytes: Option<usize>,
@@ -592,7 +593,6 @@ impl Default for ManagedConfig {
             agent_profiles: Vec::new(),
             workspaces: Vec::new(),
             max_concurrent_tasks: None,
-            concurrency: None,
             output_preview_bytes: None,
             poll_wait_ms: None,
             heartbeat_ms: None,
@@ -632,7 +632,7 @@ impl ManagedConfig {
     }
 
     pub fn concurrency(&self) -> usize {
-        self.max_concurrent_tasks.or(self.concurrency).unwrap_or(2) as usize
+        self.max_concurrent_tasks.unwrap_or(2) as usize
     }
 
     pub fn output_preview_bytes(&self) -> usize {
@@ -648,6 +648,7 @@ impl ManagedConfig {
             && self.credential_ref == other.credential_ref
             && self.allow_insecure_loopback_http == other.allow_insecure_loopback_http
             && self.private_ca_pem == other.private_ca_pem
+            && self.virtual_agent_home == other.virtual_agent_home
     }
 
     pub fn poll_wait_ms(&self) -> u64 {
@@ -793,7 +794,7 @@ pub(super) fn save_config_checked(
     {
         return Err(entry_error(
             "managed_runtime_busy",
-            "Enrollment and transport settings cannot change while the runtime is running.",
+            "Stop the runtime before changing enrollment, transport or virtualAgentHome. Restart to apply changes.",
         ));
     }
     // A persisted origin, credential reference or bound enrollment cannot
@@ -1011,11 +1012,6 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
             .any(|k| k.is_empty() || k.contains('=') || k.contains('\0'))
     {
         return Err(invalid("approvalGate args and env must not contain NUL"));
-    }
-    if config.concurrency.is_some() && config.max_concurrent_tasks.is_some() {
-        return Err(invalid(
-            "set only one of concurrency and maxConcurrentTasks",
-        ));
     }
     if !(1..=8).contains(&config.concurrency()) {
         return Err(invalid("concurrency must be within 1..=8"));

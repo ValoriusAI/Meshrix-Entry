@@ -42,15 +42,16 @@ use super::config::{
 };
 use super::mailbox::{now_epoch_ms, MailboxItemKind, MailboxStore};
 use super::policy_v2::{
-    check_dispatch_against_policy, compute_endpoint_policy_digest, valid_candidate_branch_ref,
-    valid_git_object_sha, validate_mailbox_text_patch, validate_reconcile_request,
-    validate_stage_checkpoint, verify_signed_dispatch_v2, verify_signed_policy_v2,
-    EndpointDispatchCoreV2, EndpointExecutionPolicyCoreV2, EndpointPipelineReconcileRequest,
-    EndpointPolicyStage, EndpointStageCheckpoint, EndpointStageExecutionState, EndpointStageKind,
-    MailboxTextPatchInput, WorkflowStepSubmission,
+    check_dispatch_against_policy, valid_candidate_branch_ref, valid_git_object_sha,
+    valid_lease_id, validate_mailbox_text_patch, validate_reconcile_request,
+    validate_stage_checkpoint, EndpointDispatchCoreV2, EndpointExecutionPolicyCoreV2,
+    EndpointPipelineReconcileRequest, EndpointPolicyStage, EndpointStageCheckpoint,
+    EndpointStageExecutionState, EndpointStageKind, MailboxTextPatchInput, WorkflowStepSubmission,
 };
 use super::publication::{local_git, MAX_REPLY_BYTES};
-use super::signature::resolve_pinned_key_from_slice;
+use super::signature::{
+    load_signature_policy_state, resolve_pinned_key_from_slice, DispatchTarget, EffectiveTrust,
+};
 
 const PIPELINE_LOCK_NAME: &str = "pipeline.owner.lock";
 const PIPELINE_LEDGER_FILE: &str = "ledger.json";
@@ -129,7 +130,7 @@ pub struct PipelineLedgerRecord {
 
 impl PipelineLedgerRecord {
     /// Build a canonical `EndpointPipelineReconcileRequest` containing the latest
-    /// checkpoint per `stageSeq` in strictly increasing `stageSeq` order.
+    /// checkpoint per `stageSeq` for the current lease only. Prior leases remain in stage_history.
     pub fn to_reconcile_request(&self) -> Result<EndpointPipelineReconcileRequest> {
         let mut by_seq: BTreeMap<u32, EndpointStageCheckpoint> = BTreeMap::new();
         for cp in &self.stage_history {
@@ -166,19 +167,13 @@ impl PipelineLedgerRecord {
         Ok(req)
     }
 
-    /// True if `stage_seq` already succeeded on the current commit (`current_head_sha`)
-    /// under this `(pipeline_id, task_id, lease_id)` tuple and can be skipped on resume.
+    /// Reuse success across renewed leases only for this ledger and commit.
     pub fn stage_succeeded_for_current_head(&self, stage: &EndpointPolicyStage) -> bool {
-        let mut by_seq: BTreeMap<u32, &EndpointStageCheckpoint> = BTreeMap::new();
-        for cp in &self.stage_history {
-            if cp.pipeline_id == self.pipeline_id
+        let Some(latest) = self.stage_history.iter().rev().find(|cp| {
+            cp.pipeline_id == self.pipeline_id
                 && cp.task_id == self.task_id
-                && cp.lease_id == self.lease_id
-            {
-                by_seq.insert(cp.stage_seq, cp);
-            }
-        }
-        let Some(latest) = by_seq.get(&stage.stage_seq) else {
+                && cp.stage_seq == stage.stage_seq
+        }) else {
             return false;
         };
         if latest.state != EndpointStageExecutionState::Succeeded
@@ -187,7 +182,13 @@ impl PipelineLedgerRecord {
             return false;
         }
         match stage.kind {
-            EndpointStageKind::Worker => latest.head_sha.is_some(),
+            // A locally committed mailbox patch supersedes the worker output.
+            // Downstream stages still require the patched head and fresh receipts.
+            EndpointStageKind::Worker => {
+                latest.head_sha.is_some()
+                    && (latest.head_sha == self.current_head_sha
+                        || !self.applied_patch_ids.is_empty())
+            }
             EndpointStageKind::Verifier => latest.head_sha == self.current_head_sha,
             EndpointStageKind::PrivacyGate => {
                 latest.head_sha == self.current_head_sha
@@ -424,39 +425,33 @@ pub fn apply_mailbox_patch_in_worktree(
         ));
     }
 
-    if let Ok(Some(cfg)) = super::config::load_managed_config(data_dir) {
-        let enforces_signatures = !cfg.security.allow_unsigned_without_policy
-            || cfg.security.require_signature
-            || !cfg.security.trusted_keys.is_empty();
-        if enforces_signatures && record.metadata.verified_key_ids.is_empty() {
-            return Err(entry_error(
-                "mailbox_patch_signature_required",
-                "Refusing to apply an unsigned mailbox patch on a signature-enforced endpoint.",
-            ));
-        }
-    }
+    let config = super::config::load_managed_config(data_dir)?;
+    let state = load_signature_policy_state(data_dir)?;
+    let local = config.as_ref().map(|cfg| &cfg.security);
+    let trust = match local {
+        Some(settings) => EffectiveTrust::resolve(&state, settings)?,
+        None => EffectiveTrust::from_pins(&[])?,
+    };
 
-    // Re-validate the stored submission byte-for-byte before touching the worktree.
+    // Recheck the actual stored envelope against current pins, never metadata alone.
     let mut core_payload = record.payload.clone();
-    if let Some(map) = core_payload.as_object_mut() {
-        if map.contains_key("signatures") {
-            if let Ok(Some(cfg)) = super::config::load_managed_config(data_dir) {
-                if !cfg.security.trusted_keys.is_empty() {
-                    let mut opts = VerifyEnvelopeOptions::new(
-                        super::policy_v2::WORKFLOW_PATCH_SIGNING_DOMAIN,
-                        |alg, kid| {
-                            resolve_pinned_key_from_slice(&cfg.security.trusted_keys, alg, kid)
-                        },
-                    );
-                    opts.max_serialized_bytes =
-                        super::policy_v2::WORKFLOW_MAILBOX_OUTER_JSON_MAX_BYTES;
-                    let _verified = verify_envelope(&record.payload, &opts)?;
-                }
-            }
-            map.remove("signatures");
-            map.remove("v");
-            map.remove("cryptoSuite");
-        }
+    if record.payload.get("signatures").is_some() {
+        let mut opts = VerifyEnvelopeOptions::new(
+            super::policy_v2::WORKFLOW_PATCH_SIGNING_DOMAIN,
+            |alg, kid| trust.lookup(alg, kid),
+        );
+        opts.max_serialized_bytes = super::policy_v2::WORKFLOW_MAILBOX_OUTER_JSON_MAX_BYTES;
+        let mut core = verify_envelope(&record.payload, &opts)?.core;
+        core.remove("v");
+        core.remove("cryptoSuite");
+        core_payload = Value::Object(core);
+    } else if local.is_some_and(|settings| trust.requires_workflow_signature(settings))
+        || !record.metadata.verified_key_ids.is_empty()
+    {
+        return Err(entry_error(
+            "mailbox_patch_signature_required",
+            "This mailbox patch requires a signed envelope.",
+        ));
     }
     let (submission, validated_opt) =
         super::policy_v2::validate_workflow_step_submission(&core_payload)?;
@@ -683,50 +678,34 @@ pub async fn execute_or_resume_pipeline(
     ensure_managed_root(params.data_dir)?;
     let now_ms = now_epoch_ms();
 
-    let verified_policy =
-        verify_signed_policy_v2(params.signed_policy, Some(now_ms), |alg, kid| {
-            resolve_pinned_key_from_slice(&params.config.security.trusted_keys, alg, kid)
-        })?;
-    let policy_digest = compute_endpoint_policy_digest(params.signed_policy)?;
-    let verified_dispatch = verify_signed_dispatch_v2(
+    let state = load_signature_policy_state(params.data_dir)?;
+    let trust = EffectiveTrust::resolve(&state, &params.config.security)?;
+    let (verified, _) = trust.verify_dispatch_envelope(
         params.signed_dispatch,
-        Some(&policy_digest),
-        Some(now_ms),
-        |alg, kid| resolve_pinned_key_from_slice(&params.config.security.trusted_keys, alg, kid),
+        params.data_dir,
+        now_ms,
+        DispatchTarget::Pipeline(params.config, params.signed_policy),
     )?;
-    let policy: EndpointExecutionPolicyCoreV2 = verified_policy.payload;
-    let dispatch: EndpointDispatchCoreV2 = verified_dispatch.payload;
-    check_dispatch_against_policy(&policy, &policy_digest, &dispatch)?;
-
-    if let (Some(ref dispatch_ep), Some(ref configured_ep)) =
-        (&dispatch.endpoint_id, &params.config.endpoint_id)
-    {
-        if dispatch_ep != configured_ep {
-            return Err(entry_error(
-                "endpoint_dispatch_foreign",
-                "Signed v2 dispatch endpointId does not match this enrolled device.",
-            ));
-        }
-    }
-    if let Some(ref configured_org) = params.config.organization_id {
-        if &dispatch.organization_id != configured_org {
-            return Err(entry_error(
-                "endpoint_dispatch_foreign",
-                "Signed v2 dispatch organizationId does not match this device's organization.",
-            ));
-        }
+    let policy = verified.policy;
+    let dispatch = verified.core;
+    let policy_digest = dispatch.policy_digest.clone();
+    if !valid_lease_id(params.lease_id) || params.lease_seq == 0 {
+        return Err(entry_error(
+            "pipeline_lease_invalid",
+            "A valid execution lease is required.",
+        ));
     }
 
     let target_candidate_ref = dispatch
         .target_candidate_ref
-        .clone()
-        .unwrap_or_else(|| format!("refs/heads/cand/{}", dispatch.task_id));
-    if !valid_candidate_branch_ref(&target_candidate_ref) {
-        return Err(entry_error(
-            "endpoint_ref_disallowed",
-            "Pipeline targetCandidateRef must match refs/heads/cand/<task-id>.",
-        ));
-    }
+        .as_deref()
+        .filter(|candidate| valid_candidate_branch_ref(candidate))
+        .ok_or_else(|| {
+            entry_error(
+                "endpoint_ref_disallowed",
+                "Pipeline targetCandidateRef must match refs/heads/cand/<task-id>.",
+            )
+        })?;
 
     if let Some(payload) = &dispatch.parameters {
         super::defense::enforce(super::defense::evaluate_json(
@@ -752,12 +731,13 @@ pub async fn execute_or_resume_pipeline(
         )
     })?;
 
-    let initial_git = inspect_worktree_git(params.worktree_dir).ok();
-    let default_base_sha = dispatch
-        .base_sha
-        .clone()
-        .or_else(|| initial_git.as_ref().map(|g| g.head_sha.clone()));
-
+    let initial_git = inspect_worktree_git(params.worktree_dir)?;
+    if !initial_git.clean {
+        return Err(entry_error(
+            "pipeline_worktree_dirty",
+            "A clean pipeline worktree is required.",
+        ));
+    }
     let mut ledger = match load_pipeline_ledger(params.data_dir, &dispatch.task_id)? {
         Some(mut existing) => {
             if existing.policy_digest != policy_digest || existing.pipeline_id != policy.pipeline_id
@@ -767,18 +747,49 @@ pub async fn execute_or_resume_pipeline(
                     "Existing pipeline ledger was bound to a different policyDigest or pipelineId.",
                 ));
             }
+            if existing.task_id != dispatch.task_id
+                || existing.dispatch_id != dispatch.dispatch_id
+                || existing.policy_id != dispatch.policy_id
+                || existing.repository != dispatch.repository
+                || existing.target_candidate_ref != target_candidate_ref
+                || Path::new(&existing.worktree_dir) != params.worktree_dir
+                || dispatch
+                    .base_sha
+                    .as_ref()
+                    .is_some_and(|sha| Some(sha) != existing.base_sha.as_ref())
+                || existing.current_head_sha.as_ref() != Some(&initial_git.head_sha)
+                || existing.current_tree_sha.as_ref() != Some(&initial_git.tree_sha)
+            {
+                return Err(entry_error(
+                    "pipeline_resume_mismatch",
+                    "Dispatch or worktree differs from the checkpoint ledger.",
+                ));
+            }
+            if params.lease_seq < existing.lease_seq
+                || (params.lease_seq == existing.lease_seq && params.lease_id != existing.lease_id)
+            {
+                return Err(entry_error(
+                    "pipeline_lease_invalid",
+                    "Cannot resume under a stale or conflicting lease.",
+                ));
+            }
             existing.lease_id = params.lease_id.to_string();
             existing.lease_seq = params.lease_seq;
-            // Rebind previous checkpoints to the active lease if resuming under a renewed lease
-            // so `to_reconcile_request()` reflects the full monotonic stage progression.
-            for cp in &mut existing.stage_history {
-                cp.lease_id = params.lease_id.to_string();
-            }
             existing.state = PipelineRunState::Running;
             existing.error_code = None;
             existing.error_detail = None;
             existing.updated_at_ms = now_epoch_ms();
             existing
+        }
+        None if dispatch
+            .base_sha
+            .as_ref()
+            .is_some_and(|sha| sha != &initial_git.head_sha) =>
+        {
+            return Err(entry_error(
+                "pipeline_resume_mismatch",
+                "Worktree does not match dispatch baseSha.",
+            ))
         }
         None => PipelineLedgerRecord {
             pipeline_id: policy.pipeline_id.clone(),
@@ -790,11 +801,11 @@ pub async fn execute_or_resume_pipeline(
             lease_seq: params.lease_seq,
             state: PipelineRunState::Running,
             repository: dispatch.repository.clone(),
-            target_candidate_ref: target_candidate_ref.clone(),
+            target_candidate_ref: target_candidate_ref.to_owned(),
             worktree_dir: params.worktree_dir.display().to_string(),
-            base_sha: default_base_sha,
-            current_head_sha: initial_git.as_ref().map(|g| g.head_sha.clone()),
-            current_tree_sha: initial_git.as_ref().map(|g| g.tree_sha.clone()),
+            base_sha: Some(initial_git.head_sha.clone()),
+            current_head_sha: Some(initial_git.head_sha),
+            current_tree_sha: Some(initial_git.tree_sha),
             audited_head_sha: None,
             latest_audit_receipt_digest: None,
             approved_head_sha: None,
@@ -866,7 +877,7 @@ pub async fn execute_or_resume_pipeline(
                     &policy,
                     &dispatch,
                     stage,
-                    &target_candidate_ref,
+                    target_candidate_ref,
                     &mut ledger,
                 )
                 .await

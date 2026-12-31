@@ -432,14 +432,19 @@ impl ManagedService {
     pub fn virtual_agent_custody_status(
         &self,
     ) -> Result<crate::agent::virtual_bridge::VirtualAgentCustodySummary> {
-        let root = self
-            .config()?
-            .and_then(|c| c.virtual_agent_home)
+        Ok(Self::custody_status_at(
+            self.config()?.and_then(|c| c.virtual_agent_home).as_deref(),
+        ))
+    }
+
+    #[cfg(feature = "local-agent-runtime")]
+    pub fn custody_status_at(
+        home: Option<&str>,
+    ) -> crate::agent::virtual_bridge::VirtualAgentCustodySummary {
+        let root = home
             .map(PathBuf::from)
             .unwrap_or_else(virtual_agent::Store::default_root);
-        Ok(crate::agent::virtual_bridge::inspect_virtual_agent_custody(
-            &root,
-        ))
+        crate::agent::virtual_bridge::inspect_virtual_agent_custody(&root)
     }
 
     /// Pull inbound Mailbox items from `/api/endpoints/worker/mailbox/poll` and
@@ -459,27 +464,12 @@ impl ManagedService {
         }
         let credential = device_credential(&config, custody)?;
         let transport = self.transport(&config, Some(&credential))?;
-        let store = self.mailbox()?;
-        let acked = store.acked_item_ids(128).unwrap_or_default();
-        let req = super::mailbox::MailboxPollRequest {
-            batch_size: 32,
-            acknowledged_item_ids: acked,
-        };
-        let Some(resp) = transport.poll_mailbox(&req).await? else {
-            return Ok(0);
-        };
-        let mut ingested = 0usize;
-        for item in &resp.items {
-            if store.ingest_wire_item(item, &config).is_ok() {
-                ingested += 1;
-            }
-        }
-        Ok(ingested)
+        super::mailbox::sync_mailbox(&self.data_dir, &transport, &config).await
     }
 
     /// Cached organization signature policy sheet stored on this device.
-    pub fn signature_policy(&self) -> Result<Option<serde_json::Value>> {
-        super::signature::load_signature_policy(&self.data_dir)
+    pub fn signature_policy(&self) -> Result<super::signature::PolicyCacheState> {
+        super::signature::load_signature_policy_state(&self.data_dir)
     }
 
     /// Fetch the organization's `signaturePolicy` sheet using the device
@@ -502,9 +492,7 @@ impl ManagedService {
         }
         let credential = device_credential(&config, custody)?;
         let transport = self.transport(&config, Some(&credential))?;
-        let response = transport.signature_policy().await?;
-        super::signature::save_signature_policy(&self.data_dir, response.policy.as_ref())?;
-        Ok(response.policy)
+        super::signature::sync_signature_policy(&self.data_dir, &transport).await
     }
 
     fn writer_lock(&self) -> Result<KernelFileLock> {

@@ -267,7 +267,6 @@ pub struct EntryWorkspace {
     pub selected_mailbox_id: Option<String>,
 
     pub selected_task_id: Option<String>,
-    pub selected_pipeline_task_id: Option<String>,
     pub task_detail_mode: TaskDetailViewMode,
     pub terminal_follow: bool,
     pub terminal_scroll: ScrollHandle,
@@ -334,6 +333,8 @@ impl EntryWorkspace {
             mailbox_items: Vec::new(),
             selected_mailbox_record: None,
             pipelines: Vec::new(),
+            policy_cache: meshrix_entry_core::managed::signature::PolicyCacheState::Missing,
+            restart_required: false,
             virtual_agent_custody: VirtualAgentCustodySummary {
                 va_home: data_dir,
                 seal_state: SealHealthState::NotInitialized,
@@ -360,7 +361,6 @@ impl EntryWorkspace {
             mailbox_filter: MailboxFilterState::All,
             selected_mailbox_id: None,
             selected_task_id: None,
-            selected_pipeline_task_id: None,
             task_detail_mode: TaskDetailViewMode::Stdout,
             terminal_follow: true,
             terminal_scroll: ScrollHandle::new(),
@@ -403,9 +403,6 @@ impl EntryWorkspace {
             _ => ManagedOutputStream::Stdout,
         };
         self.selected_task_id = Some(task_id.clone());
-        if self.snapshot.pipelines.iter().any(|p| p.task_id == task_id) {
-            self.selected_pipeline_task_id = Some(task_id.clone());
-        }
         self.terminal_buf = Some(TaskTerminalBuffer::new(task_id.clone(), stream));
         self.send_cmd(WorkerCommand::SelectWatchedTask {
             task_id: Some(task_id),
@@ -441,15 +438,20 @@ impl EntryWorkspace {
         cx.notify();
     }
 
-    pub fn current_terminal_lines(&self) -> Vec<TerminalLine> {
+    fn selected_terminal(&self) -> Option<&TaskTerminalBuffer> {
         self.terminal_buf
             .as_ref()
+            .filter(|buffer| self.selected_task_id.as_ref() == Some(&buffer.task_id))
+    }
+
+    pub fn current_terminal_lines(&self) -> Vec<TerminalLine> {
+        self.selected_terminal()
             .map(|b| b.sanitizer.rendered_lines())
             .unwrap_or_default()
     }
 
     pub fn current_terminal_total_bytes(&self) -> u64 {
-        self.terminal_buf.as_ref().map_or(0, |b| b.total_bytes)
+        self.selected_terminal().map_or(0, |b| b.total_bytes)
     }
 
     pub fn current_terminal_plain_text(&self) -> String {
@@ -564,14 +566,14 @@ impl EntryWorkspace {
                 }
 
                 if self.selected_task_id.is_none() {
-                    if let Some(first_task) = self.snapshot.tasks.first() {
-                        let tid = first_task.task_id.clone();
-                        self.select_task(tid, cx);
-                    }
-                }
-                if self.selected_pipeline_task_id.is_none() {
-                    if let Some(first_pipe) = self.snapshot.pipelines.first() {
-                        self.selected_pipeline_task_id = Some(first_pipe.task_id.clone());
+                    if let Some(tid) = self
+                        .snapshot
+                        .tasks
+                        .first()
+                        .map(|t| &t.task_id)
+                        .or_else(|| self.snapshot.pipelines.first().map(|p| &p.task_id))
+                    {
+                        self.select_task(tid.clone(), cx);
                     }
                 }
             }
